@@ -87,8 +87,9 @@ function runOnHostNode(entry) {
 
 function runOnVm(entry) {
   // The real Node v25.4.0 in NanoVM, seeded via a launcher that writes files.
-  const RUNNER = join(here, "..", "..", "test", "run.mjs");
-  const NODE_ELF = join(here, "..", "..", "images", "node");
+  // here = runners/node/test → repo root is three levels up.
+  const RUNNER = join(here, "..", "..", "..", "test", "run.mjs");
+  const NODE_ELF = join(here, "..", "..", "riscv", "images", "node");
   const seedJs = [];
   if (entry.seedDirs) for (const d of entry.seedDirs) seedJs.push(`require('fs').mkdirSync(${JSON.stringify(d)},{recursive:true});`);
   if (entry.seed) for (const [p, c] of Object.entries(entry.seed)) {

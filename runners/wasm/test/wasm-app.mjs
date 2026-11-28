@@ -23,7 +23,7 @@ async function test(name, fn) { current = name; const before = failed; try { awa
 
 if (!existsSync(RG_WASM)) {
   console.log(`  SKIP: apps/core/rg.wasm not built (run 'make build-rg')`);
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 const rgBytes = new Uint8Array(readFileSync(RG_WASM));
 

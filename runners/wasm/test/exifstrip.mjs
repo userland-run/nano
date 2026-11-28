@@ -26,7 +26,7 @@ async function test(name, fn) { current = name; const before = failed; try { awa
 
 if (!existsSync(WASM)) {
   console.log(`  SKIP: apps/core/exifstrip.wasm not built (run 'make build-exifstrip')`);
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 const wasmBytes = new Uint8Array(readFileSync(WASM));
 const fx = (n) => new Uint8Array(readFileSync(join(FIX, n)));

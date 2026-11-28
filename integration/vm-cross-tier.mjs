@@ -21,12 +21,12 @@ import { registerNodertDelegate } from "../runners/node/src/host/delegate.mjs";
 import { createVmDelegate } from "../runners/node/src/host/vm-delegate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const wasmPath = join(here, "..", "wasm", "nano.wasm");
+const wasmPath = process.env.NANOVM_WASM || join(here, "..", "wasm", "nano.wasm");
 const busyboxPath = join(here, "..", "runners", "riscv", "images", "busybox");
 
 if (!existsSync(wasmPath) || !existsSync(busyboxPath)) {
   console.log(`  SKIP: real-VM cross-tier (missing ${existsSync(wasmPath) ? "images/busybox" : "wasm/nano.wasm"})`);
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 
 const { NanoVM } = await import("../runners/riscv/host/nanovm.mjs");

@@ -86,7 +86,7 @@ function oracle(src) {
 }
 function runVm(src) {
   try {
-    const out = execFileSync(process.execPath, [join(dir, "..", "..", "test", "run.mjs"), join(dir, "..", "..", "images", "node"), "--cmd", "node", "-e", src],
+    const out = execFileSync(process.execPath, [join(dir, "..", "..", "..", "test", "run.mjs"), join(dir, "..", "..", "riscv", "images", "node"), "--cmd", "node", "-e", src],
       { encoding: "utf8", timeout: 180000, env: { ...process.env, NANOVM_RAM_MB: "1800" }, maxBuffer: 32 << 20 });
     return { out, code: 0 };
   } catch (e) { return { out: e.stdout ?? "", code: e.status ?? 1 }; }

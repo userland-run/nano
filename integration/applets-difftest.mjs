@@ -17,9 +17,9 @@ import { Kernel, registerBuiltinServices, registerKernelApplets } from "../kerne
 import { createVmDelegate } from "../runners/node/src/host/vm-delegate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const wasmPath = join(here, "..", "wasm", "nano.wasm");
+const wasmPath = process.env.NANOVM_WASM || join(here, "..", "wasm", "nano.wasm");
 const busyboxPath = join(here, "..", "runners", "riscv", "images", "busybox");
-if (!existsSync(busyboxPath)) { console.log("  SKIP: applet difftest (images/busybox not present)"); process.exit(0); }
+if (!existsSync(busyboxPath)) { console.log("  SKIP: applet difftest (images/busybox not present)"); process.exit(77); }
 
 const { NanoVM } = await import("../runners/riscv/host/nanovm.mjs");
 

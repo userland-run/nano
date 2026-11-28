@@ -31,7 +31,7 @@ const helloPath = join(here, "hello.elf");
 
 if (!existsSync(wasmPath) || !existsSync(busyboxPath)) {
   console.log("  SKIP: shipped-host tests (need wasm/nano.wasm + runners/riscv/images/busybox)");
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 
 const { NanoVM } = await import("../runners/riscv/host/nanovm.mjs");

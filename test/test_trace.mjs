@@ -26,7 +26,7 @@ const elfPath = resolve(__dirname, "hello.elf");
 
 if (!existsSync(minPath) || !existsSync(tracePath)) {
   console.log("SKIP test_trace: build the artifacts first → `make build-min build-trace`");
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 
 const elfBytes = readFileSync(elfPath);

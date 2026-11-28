@@ -20,7 +20,10 @@ import { runNode } from "../src/host/runtime.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CANDIDATES = [
-  join(here, "..", "..", "..", "sdk", "node_modules", "typescript", "lib"),
+  // CI: point at a pinned `npm install typescript` (see .github/workflows/test.yml).
+  ...(process.env.NODERT_TSC_LIB ? [process.env.NODERT_TSC_LIB] : []),
+  // Sibling checkout: <workspace>/{nano,sdk}; here = nano/runners/node/test.
+  join(here, "..", "..", "..", "..", "sdk", "node_modules", "typescript", "lib"),
   join(here, "..", "..", "node_modules", "typescript", "lib"),
   join(here, "..", "node_modules", "typescript", "lib"),
 ];
@@ -29,7 +32,7 @@ const libDir = CANDIDATES.find((d) => existsSync(join(d, "_tsc.js")));
 if (!libDir) {
   console.log("  SKIP: typescript lib not found (no sibling sdk/node_modules/typescript) — nano-only CI");
   console.log("\n=== nodert real-tool: tsc (SKIPPED) ===");
-  process.exit(0);
+  process.exit(77); // SKIP (run_tests.sh contract)
 }
 
 let passed = 0, failed = 0, current = "";

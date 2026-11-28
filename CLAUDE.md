@@ -43,7 +43,8 @@ cargo check --target wasm32-unknown-unknown
 Tests are in `test/` and run via Node.js:
 
 ```bash
-bash test/run_tests.sh              # Run tests (requires wasm/nano.wasm)
+bash test/run_tests.sh              # Run tests (emulator phases SKIP without wasm/nano.wasm)
+bash test/run_tests.sh --strict     # CI mode: an un-allow-listed SKIP fails (NANO_ALLOW_SKIP=<ERE>)
 bash test/run_tests.sh --build      # Build test ELFs first (requires cross-compiler)
 bash test/run_tests.sh --devenv     # Include devenv tool tests (requires bundled WASM + runners/riscv/images/node)
 

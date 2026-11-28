@@ -24,7 +24,7 @@ async function test(name, fn) { current = name; const before = failed; try { awa
 
 if (!existsSync(PHOTON_WASM)) {
   console.log(`  SKIP: apps/core/photon.wasm not built (run 'make build-photon')`);
-  process.exit(0);
+  process.exit(77); // SKIP
 }
 const photonBytes = new Uint8Array(readFileSync(PHOTON_WASM));
 const pngBytes = new Uint8Array(readFileSync(TINY_PNG));

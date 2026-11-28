@@ -21,14 +21,26 @@ import { runNode } from "../src/host/runtime.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OC = [
-  join(here, "..", "..", "..", "terminal", "public", "opencode"),
-  join(here, "..", "..", "..", "terminal", "dist", "opencode"),
+  // Sibling checkout: <workspace>/{nano,terminal}; here = nano/runners/node/test.
+  ...(process.env.NODERT_OPENCODE_DIR ? [process.env.NODERT_OPENCODE_DIR] : []),
+  join(here, "..", "..", "..", "..", "terminal", "public", "opencode"),
+  join(here, "..", "..", "..", "..", "terminal", "dist", "opencode"),
 ].find((d) => existsSync(join(d, "nano-files.json")));
 
 if (!OC) {
   console.log("  SKIP: opencode assets not found (terminal/public/opencode) — nano-only CI");
   console.log("\n=== nodert real-app: opencode (SKIPPED) ===");
-  process.exit(0);
+  process.exit(77); // SKIP (run_tests.sh contract)
+}
+// The tree is a gitignored terminal build output; a partial build (e.g. no
+// node_modules/) is a missing input, not an opencode-on-nodert failure.
+{
+  const listed = JSON.parse(readFileSync(join(OC, "nano-files.json"), "utf8"));
+  const missing = listed.filter((rel) => !existsSync(join(OC, rel)));
+  if (missing.length) {
+    console.log(`  SKIP: incomplete opencode tree at ${OC} (${missing.length}/${listed.length} listed files missing, e.g. ${missing[0]}) — rebuild it in terminal/`);
+    process.exit(77);
+  }
 }
 
 let passed = 0, failed = 0, current = "";

@@ -2,28 +2,51 @@
 # NanoVM comprehensive test runner
 # Runs all available test suites and reports results.
 #
-# Usage: bash test/run_tests.sh [--build] [--verbose] [--devenv]
+# Usage: bash test/run_tests.sh [--build] [--verbose] [--devenv] [--strict]
 #   --build   Build test ELFs before running (requires cross-compiler)
 #   --verbose Pass --verbose to ELF runner for instruction tracing
 #   --devenv  Include devenv tool tests (requires bundled WASM from 'make build')
+#   --strict  CI mode: a SKIP whose name doesn't match $NANO_ALLOW_SKIP (an ERE
+#             over suite names) fails the run, so a suite can't silently stop
+#             running because an input (LFS image, wasm build) went missing.
+#
+# Suite contract: exit 0 = PASS, exit 77 = SKIP (the automake convention; the
+# suite prints a "SKIP: <reason>" line), anything else = FAIL. A suite's stdout
+# streams through; its stderr is captured and printed only when it fails.
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-WASM="$PROJECT_ROOT/wasm/nano.wasm"
+# Every harness honours NANOVM_WASM; default to the `make build-minimal` output.
+WASM="${NANOVM_WASM:-$PROJECT_ROOT/wasm/nano.wasm}"
+export NANOVM_WASM="$WASM"
 RUNNER="$SCRIPT_DIR/run.mjs"
 
 BUILD=0
 VERBOSE=""
 DEVENV=0
+STRICT=0
 for arg in "$@"; do
     case "$arg" in
         --build)   BUILD=1 ;;
         --verbose) VERBOSE="--verbose" ;;
         --devenv)  DEVENV=1 ;;
+        --strict)  STRICT=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
+
+EXIT_SKIP=77
+SUITE_TIMEOUT="${SUITE_TIMEOUT:-600}"   # seconds per suite; a hang is a FAIL, not a stuck CI job
+LOGDIR="$(mktemp -d "${TMPDIR:-/tmp}/nano-tests.XXXXXX")"
+trap 'rm -rf "$LOGDIR"' EXIT
+
+# GNU timeout (Linux) or gtimeout (macOS coreutils); without either, suites run unbounded.
+if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN=timeout
+elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN=gtimeout
+else TIMEOUT_BIN=""; fi
+with_timeout() { local secs="$1"; shift; if [ -n "$TIMEOUT_BIN" ]; then "$TIMEOUT_BIN" "$secs" "$@"; else "$@"; fi; }
 
 PASS=0
 FAIL=0
@@ -43,10 +66,48 @@ NC='\033[0m' # No Color
 # When RESULTS_NDJSON is set, append one JSON line per assertion so
 # tools/harness-ledger-to-results.mjs can map it to a registry feature and
 # publish a `node-harness` suite to the userland.run status hub.
-record() { [ -n "${RESULTS_NDJSON:-}" ] && printf '{"name":"%s","status":"%s"}\n' "$1" "$2" >> "$RESULTS_NDJSON"; return 0; }
+json_str() { local v="${1//\\/\\\\}"; printf '%s' "${v//\"/\\\"}"; }
+record() { [ -n "${RESULTS_NDJSON:-}" ] && printf '{"name":"%s","status":"%s"}\n' "$(json_str "$1")" "$2" >> "$RESULTS_NDJSON"; return 0; }
+SKIPPED_NAMES=()
 ok()   { echo -e "  ${GREEN}PASS${NC}: $1"; PASS=$((PASS + 1)); record "$1" passed; }
-fail() { echo -e "  ${RED}FAIL${NC}: $1"; FAIL=$((FAIL + 1)); record "$1" failed; }
-skip() { echo -e "  ${YELLOW}SKIP${NC}: $1 ($2)"; SKIP=$((SKIP + 1)); record "$1" skipped; }
+# fail <name> [detail] — the ledger records <name> only, so feature mapping is stable.
+fail() { echo -e "  ${RED}FAIL${NC}: $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); record "$1" failed; }
+skip() { echo -e "  ${YELLOW}SKIP${NC}: $1 ($2)"; SKIP=$((SKIP + 1)); SKIPPED_NAMES+=("$1"); record "$1" skipped; }
+
+# show_log <file> [lines] — print the tail of a failed suite's captured stderr.
+show_log() {
+    local f="$1" n="${2:-40}"
+    [ -s "$f" ] || { echo "    (no stderr)"; return 0; }
+    echo "    --- stderr (last $n lines) ---"
+    tail -n "$n" "$f" | sed 's/^/    | /'
+}
+
+# elf_state <path> — "ok" for a real ELF, else why not (a Git LFS checkout
+# without `git lfs pull` leaves ~130-byte pointer files in place of the images).
+elf_state() {
+    local f="$1"
+    if [ ! -f "$f" ]; then echo "missing"; return; fi
+    if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then echo "ok"; return; fi
+    if head -c 40 "$f" | grep -q "git-lfs"; then echo "is a Git LFS pointer (run 'git lfs pull')"; return; fi
+    echo "is not an ELF"
+}
+
+# run_suite <name> <cmd...> — run one suite under the contract above.
+run_suite() {
+    local name="$1"; shift
+    local out="$LOGDIR/suite.out" err="$LOGDIR/suite.err"
+    with_timeout "$SUITE_TIMEOUT" "$@" 2>"$err" | tee "$out"
+    local rc=${PIPESTATUS[0]}
+    case "$rc" in
+        0) ok "$name" ;;
+        "$EXIT_SKIP")
+            local why
+            why="$(grep -m1 -oE 'SKIP[^:]*: .*' "$out" | sed -E 's/^SKIP[^:]*: //')"
+            skip "$name" "${why:-suite self-skipped}" ;;
+        124) fail "$name" "TIMEOUT ${SUITE_TIMEOUT}s"; show_log "$err" ;;
+        *) fail "$name" "exit $rc"; show_log "$err" ;;
+    esac
+}
 
 # ============================================================
 # Phase 0: Prerequisites
@@ -57,12 +118,15 @@ echo "  NanoVM Test Suite"
 echo "============================================"
 echo ""
 
-if [ ! -f "$WASM" ]; then
-    echo "ERROR: $WASM not found. Run 'make build' first."
-    exit 1
+# The pure-JS phases (MemFS, kernel, nodert, wasm tier, Boa) don't need the
+# emulator; without wasm/nano.wasm only the emulator phases SKIP.
+HAVE_WASM=0
+if [ -f "$WASM" ]; then
+    HAVE_WASM=1
+    echo "WASM: $WASM ($(wc -c < "$WASM" | tr -d ' ') bytes)"
+else
+    echo "WASM: $WASM not found - emulator phases will SKIP (run 'make build-minimal')"
 fi
-
-echo "WASM: $WASM ($(wc -c < "$WASM" | tr -d ' ') bytes)"
 echo ""
 
 # ============================================================
@@ -80,11 +144,7 @@ fi
 # ============================================================
 
 echo "--- MemFS Unit Tests ---"
-if node "$SCRIPT_DIR/test_memfs.mjs" 2>/dev/null; then
-    ok "MemFS unit tests"
-else
-    fail "MemFS unit tests"
-fi
+run_suite "MemFS unit tests" node "$SCRIPT_DIR/test_memfs.mjs"
 echo ""
 
 # ============================================================
@@ -92,11 +152,7 @@ echo ""
 # ============================================================
 
 echo "--- Net Bridge Unit Tests ---"
-if node "$SCRIPT_DIR/test_net.mjs" 2>/dev/null; then
-    ok "Net bridge streaming unit tests"
-else
-    fail "Net bridge streaming unit tests"
-fi
+run_suite "Net bridge streaming unit tests" node "$SCRIPT_DIR/test_net.mjs"
 echo ""
 
 # ============================================================
@@ -107,11 +163,7 @@ echo "--- Kernel Unit Tests ---"
 for kt in "$PROJECT_ROOT"/kernel/test/test_*.mjs; do
     [ -f "$kt" ] || continue
     kt_name="kernel/$(basename "$kt" .mjs)"
-    if node "$kt" 2>/dev/null; then
-        ok "$kt_name"
-    else
-        fail "$kt_name"
-    fi
+    run_suite "$kt_name" node "$kt"
 done
 echo ""
 
@@ -122,137 +174,56 @@ echo ""
 echo "--- nodert Tier (host engine) ---"
 NODERT_DIR="$PROJECT_ROOT/runners/node"
 if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
-    if node "$NODERT_DIR/test/smoke.mjs" 2>/dev/null; then
-        ok "nodert smoke (14 programs run on the host engine)"
-    else
-        fail "nodert smoke"
-    fi
+    run_suite "nodert smoke" node "$NODERT_DIR/test/smoke.mjs"
     # Differential vs host Node (pure-JS fidelity); --vm mode is @heavy (needs runners/riscv/images/node)
-    if node "$NODERT_DIR/test/differential.mjs" 2>/dev/null; then
-        ok "nodert differential (vs host-node oracle)"
-    else
-        fail "nodert differential"
-    fi
+    run_suite "nodert differential" node "$NODERT_DIR/test/differential.mjs"
     # Event-loop ordering harness (§16.2): phase/callback interleave, byte-exact vs oracle
-    if node "$NODERT_DIR/test/ordering.mjs" 2>/dev/null; then
-        ok "nodert ordering harness (event-loop phases vs host-node oracle)"
-    else
-        fail "nodert ordering harness"
-    fi
+    run_suite "nodert ordering harness" node "$NODERT_DIR/test/ordering.mjs"
     # Engine selector (§14): vm/nodert/auto policy + ERR_NODERT_UNSUPPORTED fallback + pins
-    if node "$NODERT_DIR/test/engine.mjs" 2>/dev/null; then
-        ok "nodert engine selector (vm/nodert/auto, fallback, routing pins)"
-    else
-        fail "nodert engine selector"
-    fi
+    run_suite "nodert engine selector" node "$NODERT_DIR/test/engine.mjs"
     # K9-browser: host loads the node-lib bundle (disk/brotli + gzip/fetch) → boot from bytes
-    if node "$NODERT_DIR/test/lib-loader.mjs" 2>/dev/null; then
-        ok "nodert lib-loader (browser bundle-in-init: gzip == brotli, boot from bytes)"
-    else
-        fail "nodert lib-loader"
-    fi
+    run_suite "nodert lib-loader" node "$NODERT_DIR/test/lib-loader.mjs"
     # Cross-tier spawn (nodert → nodert child_process, §12)
-    if node "$NODERT_DIR/test/cross-tier.mjs" 2>/dev/null; then
-        ok "nodert cross-tier spawn (child_process)"
-    else
-        fail "nodert cross-tier spawn"
-    fi
+    run_suite "nodert cross-tier spawn" node "$NODERT_DIR/test/cross-tier.mjs"
     # Real-tool proof: the actual TypeScript compiler on the host engine.
     # Self-skips if a typescript checkout isn't reachable (heaviest nodert phase).
-    if node "$NODERT_DIR/test/tsc.mjs" 2>/dev/null; then
-        ok "nodert real-tool: tsc (version + compile + type-check on the host engine)"
-    else
-        fail "nodert real-tool: tsc"
-    fi
+    run_suite "nodert real-tool: tsc" node "$NODERT_DIR/test/tsc.mjs"
     # Real-app proof: the actual opencode agent CLI (16MB minified ESM) on the
     # host engine. Self-skips if the opencode assets aren't present (terminal/).
-    if node "$NODERT_DIR/test/opencode.mjs" 2>/dev/null; then
-        ok "nodert real-app: opencode CLI (16MB ESM bundle runs on the host engine)"
-    else
-        fail "nodert real-app: opencode"
-    fi
+    run_suite "nodert real-app: opencode" node "$NODERT_DIR/test/opencode.mjs"
     # Upstream lib/*.js run verbatim (P2 fidelity)
-    if node "$NODERT_DIR/test/upstream.mjs" 2>/dev/null; then
-        ok "nodert upstream-verbatim (events/qs/punycode/string_decoder/assert/path/streams/util/console)"
-    else
-        fail "nodert upstream-verbatim"
-    fi
+    run_suite "nodert upstream-verbatim" node "$NODERT_DIR/test/upstream.mjs"
     # M1 net loopback + http server/client (§11)
-    if node "$NODERT_DIR/test/net-http.mjs" 2>/dev/null; then
-        ok "nodert net+http (loopback, server/client, ServeBridge reachable)"
-    else
-        fail "nodert net+http"
-    fi
+    run_suite "nodert net+http" node "$NODERT_DIR/test/net-http.mjs"
     # /dev/__net__ outbound device → Kernel fetch bridge → LLM bridge (nanoinfer)
-    if node "$NODERT_DIR/test/llm-bridge.mjs" 2>/dev/null; then
-        ok "nodert LLM bridge (/dev/__net__ → nanoinfer, incl. SSE streaming)"
-    else
-        fail "nodert LLM bridge"
-    fi
+    run_suite "nodert LLM bridge" node "$NODERT_DIR/test/llm-bridge.mjs"
     # WASM tier W-1: wasip1 apps as Kernel processes (runners/wasm, UL-SPEC/wasm-tier)
-    if node "$PROJECT_ROOT/runners/wasm/test/wasm.mjs" 2>/dev/null; then
-        ok "wasm tier (wasip1 apps, structural preopens, node→wasm spawn)"
-    else
-        fail "wasm tier"
-    fi
+    run_suite "wasm tier" node "$PROJECT_ROOT/runners/wasm/test/wasm.mjs"
     # WASM tier W-3: WASI service runner (wasm module as a svc.* Kernel Service)
-    if node "$PROJECT_ROOT/runners/wasm/test/wasi-service.mjs" 2>/dev/null; then
-        ok "WASI service runner (wasm-service over svc.* bus)"
-    else
-        fail "WASI service runner"
-    fi
+    run_suite "WASI service runner" node "$PROJECT_ROOT/runners/wasm/test/wasi-service.mjs"
     # First apps/core artifact: rg --files on wasm32-wasip1 (fd_readdir + wasm-app runner)
-    if node "$PROJECT_ROOT/runners/wasm/test/wasm-app.mjs" 2>/dev/null; then
-        ok "wasm-app runner (apps/core rg --files, fd_readdir)"
-    else
-        fail "wasm-app runner (rg)"
-    fi
+    run_suite "wasm-app runner (rg)" node "$PROJECT_ROOT/runners/wasm/test/wasm-app.mjs"
     # WASI p1 surface: pread/pwrite/rename/rmdir/readlink/…, open flags, "/" + cwd preopens
-    if node "$PROJECT_ROOT/runners/wasm/test/wasi-syscalls.mjs" 2>/dev/null; then
-        ok "WASI shim syscalls (full wasip1 surface, root + cwd preopens, stdin/env/bytes)"
-    else
-        fail "WASI shim syscalls"
-    fi
+    run_suite "WASI shim syscalls" node "$PROJECT_ROOT/runners/wasm/test/wasi-syscalls.mjs"
     # Real BusyBox sh exec()s a wasm-app: blocking, bridged stdio (pipes/redirects), exit status
-    if node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs" 2>/dev/null; then
-        ok "shell → wasm-app execve bridge (real BusyBox: pipes, redirects, exit codes)"
-    else
-        fail "shell → wasm-app execve bridge"
-    fi
+    run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs"
     # M2 ESM blob-URL loader (§9.2)
-    if node "$NODERT_DIR/test/esm.mjs" 2>/dev/null; then
-        ok "nodert ESM loader (import/export/TLA/dynamic/cycles/TS via SWC)"
-    else
-        fail "nodert ESM loader"
-    fi
+    run_suite "nodert ESM loader" node "$NODERT_DIR/test/esm.mjs"
     # M2 worker_threads + fs.watch (§10.3, §6.1)
-    if node "$NODERT_DIR/test/worker-watch.mjs" 2>/dev/null; then
-        ok "nodert worker_threads + fs.watch"
-    else
-        fail "nodert worker_threads + fs.watch"
-    fi
+    run_suite "nodert worker_threads + fs.watch" node "$NODERT_DIR/test/worker-watch.mjs"
     # M3 cross-tier chain (node → sh → node; npm lifecycle showcase §12.3)
-    if node "$NODERT_DIR/test/cross-tier-chain.mjs" 2>/dev/null; then
-        ok "nodert cross-tier chain (npm run build → sh → node)"
-    else
-        fail "nodert cross-tier chain"
-    fi
+    run_suite "nodert cross-tier chain" node "$NODERT_DIR/test/cross-tier-chain.mjs"
     # The REAL §12.3 showcase: live NanoVM (BusyBox) as the vm tier + nodert +
     # shared VFS. Needs wasm/nano.wasm + runners/riscv/images/busybox (skips otherwise).
-    if [ -f "$PROJECT_ROOT/runners/riscv/images/busybox" ]; then
-        if node "$PROJECT_ROOT/integration/vm-cross-tier.mjs" 2>/dev/null; then
-            ok "nodert ↔ real BusyBox cross-tier (§12.3 acceptance, shared VFS)"
-        else
-            fail "nodert ↔ real BusyBox cross-tier"
-        fi
-        # Kernel-native applets difftested byte-for-byte vs BusyBox (UL-SPEC/applets)
-        if node "$PROJECT_ROOT/integration/applets-difftest.mjs" 2>/dev/null; then
-            ok "kernel-native applets == BusyBox (difftest + S2 fallback)"
-        else
-            fail "kernel-native applets difftest"
-        fi
+    BB_IMG_STATE="$(elf_state "$PROJECT_ROOT/runners/riscv/images/busybox")"
+    if [ "$HAVE_WASM" -eq 0 ]; then
+        skip "real-VM cross-tier + applet difftest" "wasm/nano.wasm not built"
+    elif [ "$BB_IMG_STATE" != "ok" ]; then
+        skip "real-VM cross-tier + applet difftest" "runners/riscv/images/busybox $BB_IMG_STATE"
     else
-        skip "real-VM cross-tier + applet difftest" "runners/riscv/images/busybox not present"
+        run_suite "nodert ↔ real BusyBox cross-tier" node "$PROJECT_ROOT/integration/vm-cross-tier.mjs"
+        # Kernel-native applets difftested byte-for-byte vs BusyBox (UL-SPEC/applets)
+        run_suite "kernel-native applets difftest" node "$PROJECT_ROOT/integration/applets-difftest.mjs"
     fi
 else
     skip "nodert tier" "vendored node-lib bundle missing - run 'node runners/node/tools/vendor-node-lib.mjs'"
@@ -265,27 +236,34 @@ echo ""
 
 echo "--- ELF Execution Tests ---"
 
-# Test ELFs: name|expected_output
+# run_elf_test <name> <expected stdout substring>
 run_elf_test() {
     local name="$1" expected="$2"
     local elf="$SCRIPT_DIR/${name}.elf"
+    local err="$LOGDIR/elf.err"
 
+    if [ "$HAVE_WASM" -eq 0 ]; then
+        skip "$name" "wasm/nano.wasm not built"
+        return
+    fi
     if [ ! -f "$elf" ]; then
         skip "$name" "ELF not found - run with --build"
         return
     fi
 
     local output exit_code
-    output=$(timeout 10 node "$RUNNER" "$elf" $VERBOSE 2>/dev/null)
+    output=$(with_timeout 10 node "$RUNNER" "$elf" $VERBOSE 2>"$err")
     exit_code=$?
 
     if echo "$output" | grep -q "$expected"; then
         ok "$name"
     elif [ $exit_code -eq 124 ]; then
-        fail "$name (TIMEOUT)"
+        fail "$name" "TIMEOUT"
+        show_log "$err" 20
     else
-        fail "$name (expected: '$expected')"
+        fail "$name" "exit $exit_code, expected: '$expected'"
         echo "$output" | head -5 | sed 's/^/    /'
+        show_log "$err" 20
     fi
 }
 
@@ -304,29 +282,35 @@ echo ""
 
 echo "--- BusyBox Smoke Tests ---"
 BUSYBOX="$PROJECT_ROOT/runners/riscv/images/busybox"
+BB_STATE="$(elf_state "$BUSYBOX")"
 
-if [ ! -f "$BUSYBOX" ]; then
-    skip "BusyBox smoke tests" "busybox binary not found"
+if [ "$HAVE_WASM" -eq 0 ]; then
+    skip "BusyBox smoke tests" "wasm/nano.wasm not built"
+elif [ "$BB_STATE" != "ok" ]; then
+    skip "BusyBox smoke tests" "runners/riscv/images/busybox $BB_STATE"
 else
     run_bb_test() {
         local name="$1" expected="$2" check="$3"
         shift 3
         # remaining args are the command
+        local err="$LOGDIR/bb.err"
 
         local output exit_code
-        output=$(timeout 5 node "$RUNNER" "$BUSYBOX" --cmd "$@" 2>/dev/null)
+        output=$(with_timeout 5 node "$RUNNER" "$BUSYBOX" --cmd "$@" 2>"$err")
         exit_code=$?
 
-        if [ "$check" = "exit0" ]; then
-            [ $exit_code -eq 0 ] && ok "busybox $name" || fail "busybox $name (exit $exit_code)"
+        if [ $exit_code -eq 124 ]; then
+            fail "busybox $name" "TIMEOUT"; show_log "$err" 20
+        elif [ "$check" = "exit0" ]; then
+            if [ $exit_code -eq 0 ]; then ok "busybox $name"; else fail "busybox $name" "exit $exit_code"; show_log "$err" 20; fi
         elif [ "$check" = "exitnon0" ]; then
-            [ $exit_code -ne 0 ] && ok "busybox $name" || fail "busybox $name (expected non-zero)"
+            if [ $exit_code -ne 0 ]; then ok "busybox $name"; else fail "busybox $name" "expected non-zero exit"; fi
         elif echo "$output" | grep -q "$expected"; then
             ok "busybox $name"
-        elif [ $exit_code -eq 124 ]; then
-            fail "busybox $name (TIMEOUT)"
         else
-            fail "busybox $name"
+            fail "busybox $name" "exit $exit_code, expected: '$expected'"
+            echo "$output" | head -5 | sed 's/^/    /'
+            show_log "$err" 20
         fi
     }
 
@@ -358,12 +342,12 @@ echo ""
 # ============================================================
 
 echo "--- Shipped Host (nanovm.mjs) Tests ---"
-if [ ! -f "$BUSYBOX" ]; then
-    skip "shipped-host tests" "busybox binary not found"
-elif NANOVM_WASM="$WASM" timeout 300 node "$SCRIPT_DIR/test_nanovm_host.mjs" 2>/dev/null; then
-    ok "shipped host: paths, dup/fork offsets, fork+exec+resume, rename-into-self"
+if [ "$HAVE_WASM" -eq 0 ]; then
+    skip "shipped host" "wasm/nano.wasm not built"
+elif [ "$BB_STATE" != "ok" ]; then
+    skip "shipped host" "runners/riscv/images/busybox $BB_STATE"
 else
-    fail "shipped host (run: node test/test_nanovm_host.mjs)"
+    run_suite "shipped host" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_nanovm_host.mjs"
 fi
 
 echo ""
@@ -376,7 +360,8 @@ echo "--- Devenv Tool Tests ---"
 NODE_BIN="$PROJECT_ROOT/runners/riscv/images/node"
 
 # Devenv tests need: bundled WASM (>1MB) + node binary + --devenv flag
-WASM_SIZE=$(wc -c < "$WASM" | tr -d ' ')
+WASM_SIZE=0
+[ "$HAVE_WASM" -eq 1 ] && WASM_SIZE=$(wc -c < "$WASM" | tr -d ' ')
 HAS_BUNDLED=0
 if [ "$DEVENV" -eq 1 ] && [ "$WASM_SIZE" -gt 1000000 ]; then
     HAS_BUNDLED=1
@@ -384,85 +369,58 @@ fi
 
 if [ "$HAS_BUNDLED" -eq 0 ]; then
     skip "Devenv tool tests" "no bundled WASM - run 'make build' then use --devenv"
-elif [ ! -f "$NODE_BIN" ]; then
-    skip "Devenv tool tests" "runners/riscv/images/node binary not found"
+elif [ "$(elf_state "$NODE_BIN")" != "ok" ]; then
+    skip "Devenv tool tests" "runners/riscv/images/node $(elf_state "$NODE_BIN")"
 else
-    # Run a devenv tool via: node <js_path> --version
-    run_devenv_tool() {
-        local name="$1" js_path="$2" expected="$3"
-        local timeout_secs="${4:-120}"
+    # run_devenv <name> <expected ERE> <timeout> <node args...>
+    run_devenv() {
+        local name="$1" expected="$2" timeout_secs="$3"
+        shift 3
+        local err="$LOGDIR/devenv.err"
 
         local output exit_code
-        output=$(NANOVM_WASM="$WASM" NANOVM_RAM_MB=1800 timeout "$timeout_secs" node "$RUNNER" "$NODE_BIN" --cmd node "$js_path" --version 2>/dev/null)
+        output=$(NANOVM_WASM="$WASM" NANOVM_RAM_MB=1800 with_timeout "$timeout_secs" node "$RUNNER" "$NODE_BIN" --cmd node "$@" 2>"$err")
         exit_code=$?
 
         if [ $exit_code -eq 124 ]; then
-            fail "devenv $name (TIMEOUT ${timeout_secs}s)"
+            fail "devenv $name" "TIMEOUT ${timeout_secs}s"
         elif echo "$output" | grep -qE "$expected"; then
             ok "devenv $name"
         else
-            fail "devenv $name"
+            fail "devenv $name" "exit $exit_code"
             echo "$output" | tail -3 | sed 's/^/    /'
-        fi
-    }
-
-    # Run a devenv test via: node -e "<script>"
-    run_devenv_eval() {
-        local name="$1" script="$2" expected="$3"
-        local timeout_secs="${4:-120}"
-
-        local output exit_code
-        output=$(NANOVM_WASM="$WASM" NANOVM_RAM_MB=1800 timeout "$timeout_secs" node "$RUNNER" "$NODE_BIN" --cmd node -e "$script" 2>/dev/null)
-        exit_code=$?
-
-        if [ $exit_code -eq 124 ]; then
-            fail "devenv $name (TIMEOUT ${timeout_secs}s)"
-        elif echo "$output" | grep -qE "$expected"; then
-            ok "devenv $name"
-        else
-            fail "devenv $name"
-            echo "$output" | tail -3 | sed 's/^/    /'
+            show_log "$err" 20
         fi
     }
 
     # Tier 0: Node.js runtime
-    run_devenv_tool "node --version"  "--version" "^v[0-9]+"  60
+    run_devenv "node --version" "^v[0-9]+" 60 --version
 
     # Tier 1: Tools with direct JS entry points (use lib/ paths, not bin/ shell wrappers)
-    run_devenv_tool tsc       "/usr/local/lib/node_modules/typescript/lib/tsc.js"   "Version"    120
-    run_devenv_tool npm       "/usr/local/lib/node_modules/npm/bin/npm-cli.js"      "^[0-9]+\."  180
+    run_devenv tsc "Version"    120 /usr/local/lib/node_modules/typescript/lib/tsc.js --version
+    run_devenv npm "^[0-9]+\."  180 /usr/local/lib/node_modules/npm/bin/npm-cli.js --version
 
     # Tier 2: Tools loaded via node -e with absolute paths
-    run_devenv_eval "tsc (version)" \
-        "const ts=require('/usr/local/lib/node_modules/typescript/lib/typescript.js');console.log(ts.version)" \
-        "^[0-9]+\."  120
-    run_devenv_eval "eslint (version)" \
-        "const e=require('/usr/local/lib/node_modules/eslint');console.log(e.Linter.version)" \
-        "^[0-9]+\."  180
-    run_devenv_eval "prettier (version)" \
-        "const p=require('/usr/local/lib/node_modules/prettier');console.log(p.version)" \
-        "^[0-9]+\."  180
+    run_devenv "tsc (version)" "^[0-9]+\." 120 \
+        -e "const ts=require('/usr/local/lib/node_modules/typescript/lib/typescript.js');console.log(ts.version)"
+    run_devenv "eslint (version)" "^[0-9]+\." 180 \
+        -e "const e=require('/usr/local/lib/node_modules/eslint');console.log(e.Linter.version)"
+    run_devenv "prettier (version)" "^[0-9]+\." 180 \
+        -e "const p=require('/usr/local/lib/node_modules/prettier');console.log(p.version)"
 fi
 
 echo ""
 
 # ============================================================
-# Phase: Scripting layer (Boa / boa.wasm)
+# Phase 6: Scripting layer (Boa / boa.wasm)
 # ============================================================
-echo "Phase: Scripting layer (Boa)"
+
+echo "--- Scripting Layer (Boa) ---"
 BOA_WASM="$PROJECT_ROOT/wasm/boa.wasm"
 if [ ! -f "$BOA_WASM" ]; then
-    skip "scripting tests" "wasm/boa.wasm not found (run 'make build-boa')"
+    skip "scripting" "wasm/boa.wasm not found (run 'make build-boa')"
 else
-    boa_output=$(node "$PROJECT_ROOT/runners/boa/test/test_boa.mjs" "$BOA_WASM" 2>&1)
-    boa_rc=$?
-    boa_summary=$(echo "$boa_output" | grep -E "passed, .* failed" | tail -1)
-    if [ "$boa_rc" -eq 0 ]; then
-        ok "scripting: ${boa_summary:-all assertions}"
-    else
-        fail "scripting: ${boa_summary:-failed}"
-        echo "$boa_output" | grep -E "FAIL:" | sed 's/^/    /'
-    fi
+    run_suite "scripting" node "$PROJECT_ROOT/runners/boa/test/test_boa.mjs" "$BOA_WASM"
 fi
 
 echo ""
@@ -476,6 +434,18 @@ echo "============================================"
 echo "  Results: $PASS passed, $FAIL failed, $SKIP skipped (${TOTAL} total)"
 echo "============================================"
 
-if [ $FAIL -gt 0 ]; then
+# --strict: every SKIP must be expected (matched by $NANO_ALLOW_SKIP).
+UNEXPECTED=0
+if [ "$STRICT" -eq 1 ]; then
+    for n in ${SKIPPED_NAMES[@]+"${SKIPPED_NAMES[@]}"}; do
+        if [ -z "${NANO_ALLOW_SKIP:-}" ] || ! [[ "$n" =~ $NANO_ALLOW_SKIP ]]; then
+            echo -e "  ${RED}UNEXPECTED SKIP${NC}: $n"
+            UNEXPECTED=$((UNEXPECTED + 1))
+        fi
+    done
+    [ "$UNEXPECTED" -gt 0 ] && echo "  (--strict: allow with NANO_ALLOW_SKIP='<ERE over suite names>')"
+fi
+
+if [ $FAIL -gt 0 ] || [ $UNEXPECTED -gt 0 ]; then
     exit 1
 fi
