@@ -39,6 +39,9 @@ done
 
 EXIT_SKIP=77
 SUITE_TIMEOUT="${SUITE_TIMEOUT:-600}"   # seconds per suite; a hang is a FAIL, not a stuck CI job
+# Per-program hang guards for the ELF / BusyBox phases (generous: slow CI
+# runners and coverage instrumentation; a passing program takes ~1 s).
+ELF_TIMEOUT="${ELF_TIMEOUT:-60}"
 LOGDIR="$(mktemp -d "${TMPDIR:-/tmp}/nano-tests.XXXXXX")"
 trap 'rm -rf "$LOGDIR"' EXIT
 
@@ -207,6 +210,9 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "WASI shim syscalls" node "$PROJECT_ROOT/runners/wasm/test/wasi-syscalls.mjs"
     # Real BusyBox sh exec()s a wasm-app: blocking, bridged stdio (pipes/redirects), exit status
     run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs"
+    # apps/core image + metadata tools on wasm32-wasip1 (catalog wasm-apps)
+    run_suite "wasm-app: photon" node "$PROJECT_ROOT/runners/wasm/test/photon.mjs"
+    run_suite "wasm-app: exifstrip" node "$PROJECT_ROOT/runners/wasm/test/exifstrip.mjs"
     # M2 ESM blob-URL loader (§9.2)
     run_suite "nodert ESM loader" node "$NODERT_DIR/test/esm.mjs"
     # M2 worker_threads + fs.watch (§10.3, §6.1)
@@ -252,7 +258,7 @@ run_elf_test() {
     fi
 
     local output exit_code
-    output=$(with_timeout 10 node "$RUNNER" "$elf" $VERBOSE 2>"$err")
+    output=$(with_timeout "$ELF_TIMEOUT" node "$RUNNER" "$elf" $VERBOSE 2>"$err")
     exit_code=$?
 
     if echo "$output" | grep -q "$expected"; then
@@ -298,7 +304,7 @@ else
         local err="$LOGDIR/bb.err"
 
         local output exit_code
-        output=$(with_timeout 5 node "$RUNNER" "$BUSYBOX" --cmd "$@" 2>"$err")
+        output=$(with_timeout "$ELF_TIMEOUT" node "$RUNNER" "$BUSYBOX" --cmd "$@" 2>"$err")
         exit_code=$?
 
         if [ $exit_code -eq 124 ]; then
@@ -350,6 +356,8 @@ elif [ "$BB_STATE" != "ok" ]; then
     skip "shipped host" "runners/riscv/images/busybox $BB_STATE"
 else
     run_suite "shipped host" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_nanovm_host.mjs"
+    # Snapshot/restore: RAM + registers + VFS round-trip, warm restore resumes
+    run_suite "snapshot/restore" node "$SCRIPT_DIR/test_snapshot.mjs"
 fi
 
 echo ""
@@ -423,7 +431,23 @@ if [ ! -f "$BOA_WASM" ]; then
     skip "scripting" "wasm/boa.wasm not found (run 'make build-boa')"
 else
     run_suite "scripting" node "$PROJECT_ROOT/runners/boa/test/test_boa.mjs" "$BOA_WASM"
+    # A Boa script driving the real emulator (fs bridge, nano.run → busybox, caps)
+    if [ "$HAVE_WASM" -eq 1 ] && [ "$BB_STATE" = "ok" ]; then
+        run_suite "scripting ↔ VM" env BOA_WASM="$BOA_WASM" node "$PROJECT_ROOT/runners/boa/test/test_boa_vm.mjs"
+    else
+        skip "scripting ↔ VM" "needs wasm/nano.wasm + runners/riscv/images/busybox"
+    fi
 fi
+
+# ============================================================
+# Phase 7: Build-feature gate (trace vs plain runtime)
+# ============================================================
+
+echo ""
+echo "--- Trace Feature Gate ---"
+# nano.trace.wasm must report syscalls and nano.min.wasm must not (the release
+# artifacts the catalog's conformance gate consumes). Built by build-min/-trace.
+run_suite "trace feature gate (min vs trace)" node "$SCRIPT_DIR/test_trace.mjs"
 
 echo ""
 

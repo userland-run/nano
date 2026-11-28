@@ -23,6 +23,9 @@ pkg/
 # Node
 node_modules
 
+# Coverage output (test/coverage.sh)
+coverage/
+
 # Build artifacts
 build/devenv.tar.gz
 build/busybox.gz

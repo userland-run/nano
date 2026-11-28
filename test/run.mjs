@@ -10,7 +10,7 @@
  *         node test/run.mjs images/busybox --cmd ls /tmp
  * Default ELF: test/hello.elf
  */
-import { readFileSync } from "fs";
+import { appendFileSync, readFileSync } from "fs";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { MemFS } from "./memfs.mjs";
@@ -44,6 +44,14 @@ let stderr = "";
 const trace = process.argv.includes('--trace');
 const syscallTrace = [];
 const syscallCounts = {};
+// Syscall-coverage ledger: NANO_SYSCALL_LEDGER=<file> appends each distinct
+// syscall number once (needs a `trace` build; see tools/coverage-report.mjs).
+const SC_LEDGER = (() => {
+  const path = process.env.NANO_SYSCALL_LEDGER;
+  if (!path) return null;
+  const seen = new Set();
+  return (nr) => { if (!seen.has(nr)) { seen.add(nr); appendFileSync(path, nr + "\n"); } };
+})();
 
 // --- Optional stdin feed ---
 // `--stdin` reads all of fd 0 (a pipe or redirected file) up front, so guest
@@ -89,6 +97,7 @@ const imports = {
         console.error(`  [EPOLL_RET] idx=${idx} events=0x${events.toString(16)} data_lo=${data_lo}`);
         return;
       }
+      if (SC_LEDGER && tag === 0x0A) SC_LEDGER(v & 0xFFFF);
       if (!trace) return;
       const val = v & 0xFFFF;
       if (tag === 0x0A) {

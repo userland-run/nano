@@ -1,0 +1,9 @@
+{
+  "comment": "Coverage floors (tools/coverage-report.mjs --update raises them; they never go down).",
+  "syscalls_executed": 56,
+  "js": {
+    "lines": 85.04,
+    "branches": 73.75,
+    "functions": 64.64
+  }
+}

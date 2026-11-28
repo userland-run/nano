@@ -14,14 +14,23 @@
  *   make build && make build-boa
  *   node test/test_boa_vm.mjs
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NanoVM } from "../../riscv/host/nanovm.mjs";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// here = runners/boa/test → the repo root is three levels up.
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const NANO_WASM = process.env.NANOVM_WASM || resolve(root, "wasm/nano.wasm");
 const BOA_WASM = process.env.BOA_WASM || resolve(root, "wasm/boa.wasm");
+const BUSYBOX = resolve(root, "runners/riscv/images/busybox");
+
+for (const [what, p] of [["nano.wasm", NANO_WASM], ["boa.wasm", BOA_WASM]]) {
+  if (!existsSync(p)) {
+    console.log(`  SKIP: Boa↔VM integration (missing ${what}: ${p})`);
+    process.exit(77);
+  }
+}
 
 let passed = 0;
 let failed = 0;
@@ -43,6 +52,8 @@ async function main() {
     wasm: wasmBytes,
     boaWasm: readFileSync(BOA_WASM),
   });
+  // The slim build embeds no busybox: install it into the VFS like the catalog does.
+  if (!vm._busyboxElf && existsSync(BUSYBOX)) vm.addFile("/bin/busybox", readFileSync(BUSYBOX), 0o755);
 
   // Seed a file into the VM's MemFS and read it from a sandboxed script.
   vm.addFile("/data/hello.txt", "hi from memfs\n");

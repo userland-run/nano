@@ -1,4 +1,4 @@
-.PHONY: build build-full build-minimal build-min build-trace build-busybox build-boa build-rg build-photon build-exifstrip devenv clean serve test test-build test-devenv test-boa test-boa-vm test-trace
+.PHONY: cov build build-full build-minimal build-min build-trace build-busybox build-boa build-rg build-photon build-exifstrip devenv clean serve test test-build test-devenv test-boa test-boa-vm test-trace
 
 WASM_TARGET = wasm32-unknown-unknown
 OUT_DIR = wasm
@@ -141,6 +141,11 @@ test-build:
 # Run all tests (builds minimal WASM first, then runs test suite)
 test: build-minimal
 	bash test/run_tests.sh
+
+# Coverage: JS (c8) + executed syscalls (trace build), checked against the
+# floors in test/coverage-baseline.json. COVERAGE_UPDATE=1 raises the floors.
+cov: build-minimal build-boa
+	bash test/coverage.sh
 
 # Run all tests including devenv tool tests (requires full bundled build)
 test-devenv: build

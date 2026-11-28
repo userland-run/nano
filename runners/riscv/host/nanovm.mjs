@@ -47,6 +47,18 @@ const FD_TABLE_OFF  = 600;
 const FD_ENTRY_SIZE = 24;
 const MAX_FDS       = 64;
 
+// Syscall-coverage ledger (test infrastructure). Under Node, with a `trace`
+// build and NANO_SYSCALL_LEDGER=<file>, every distinct syscall number a guest
+// executes is appended to <file> once per process (tools/coverage-report.mjs
+// turns it into the executed-vs-implemented report). Inert in browsers.
+const SC_LEDGER = (() => {
+  const path = globalThis.process?.env?.NANO_SYSCALL_LEDGER;
+  const fs = path && globalThis.process.getBuiltinModule?.("node:fs");
+  if (!fs) return null;
+  const seen = new Set();
+  return (nr) => { if (!seen.has(nr)) { seen.add(nr); fs.appendFileSync(path, nr + "\n"); } };
+})();
+
 // Status codes
 const STATUS_OK             = 0;
 const STATUS_FAULT          = 3;
@@ -175,7 +187,7 @@ class NanoVM {
       env: {
         memory: this._memory,
         abort_js() { throw new Error("VM abort"); },
-        debug_log() {},
+        debug_log(v) { if (SC_LEDGER && ((v >>> 24) & 0xff) === 0x0A) SC_LEDGER(v & 0xffff); },
         emscripten_random() { return Math.random(); },
         emscripten_date_now() { return Date.now(); },
         console_write(fd, ptr, len) {
