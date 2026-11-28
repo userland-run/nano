@@ -345,6 +345,14 @@ pub unsafe extern "C" fn vm_exit_code(vm_ptr: u32) -> i32 {
     vm.exit_code
 }
 
+/// The signal that terminated the guest (0 = it exited normally). When
+/// nonzero, vm_exit_code() is 128 + this signal.
+#[no_mangle]
+pub unsafe extern "C" fn vm_term_sig(vm_ptr: u32) -> i32 {
+    let vm = &*(vm_ptr as *const Vm);
+    vm.term_sig
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vm_shared_efd_ptr(vm_ptr: u32) -> u32 {
     let vm = &*(vm_ptr as *const Vm);
@@ -566,6 +574,12 @@ pub extern "C" fn console_queue_char(_ch: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn vm_signals_dump() -> u32 {
     crate::syscall::signals_dump()
+}
+
+/// Byte length of the vm_signals_dump() buffer.
+#[no_mangle]
+pub extern "C" fn vm_signals_dump_len() -> u32 {
+    crate::syscall::signals_dump_len()
 }
 
 /// Restore the signal handler/flag tables from the scratch buffer (host wrote the

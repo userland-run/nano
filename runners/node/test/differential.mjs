@@ -45,10 +45,9 @@ const CORPUS = [
   { name: "exit-code", pure: true, src: `console.log("k"); process.exit(2)`, exit: 2 },
   { name: "ordering-immediate-timeout", pure: true, src: `setImmediate(() => console.log("imm")); setTimeout(() => console.log("to"), 0); console.log("sync")` },
   { name: "ordering-nexttick-promise", pure: true, src: `Promise.resolve().then(() => console.log("promise")); process.nextTick(() => console.log("tick")); console.log("sync")` },
-  // The VM's emulated `**` has an FP-precision quirk (1024.0000000000002);
-  // nodert matches real x86 Node exactly (1024). DIV-VM-POW: the VM diverges,
-  // not nodert — annotated so the VM-oracle run doesn't fail on it.
-  { name: "math", pure: true, div: "DIV-VM-POW", src: `console.log(Math.max(1, 9, 4), (2 ** 10), Number.isInteger(3.0))` },
+  // Was DIV-VM-POW (VM `2 ** 10` = 1024.0000000000002): fixed by the fused,
+  // correctly rounded fmadd + rounding-mode-aware FP in runners/riscv/src/fpu.rs.
+  { name: "math", pure: true, src: `console.log(Math.max(1, 9, 4), (2 ** 10), Number.isInteger(3.0))` },
   { name: "string-methods", pure: true, src: `console.log("Hello".toUpperCase(), "a,b,c".split(",").length, "  x  ".trim())` },
   { name: "date-utc", pure: true, src: `console.log(new Date(0).toISOString())` },
   { name: "try-catch", pure: true, src: `try { null.x } catch (e) { console.log(e.constructor.name) }` },

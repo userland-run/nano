@@ -86,8 +86,13 @@ impl Term {
         cells: [Cell::BLANK; MAX_CELLS],
     };
 
+    /// Cell index, clamped into the screen: guest escape sequences drive the
+    /// cursor, so no (row, col) may ever index outside `cells` (an
+    /// out-of-bounds slice panics, and a panic aborts the whole wasm).
     #[inline]
     fn idx(&self, r: u32, c: u32) -> usize {
+        let r = r.min(self.rows.saturating_sub(1));
+        let c = c.min(self.cols.saturating_sub(1));
         (r * self.cols + c) as usize
     }
 
@@ -263,7 +268,7 @@ impl Term {
     fn erase_line(&mut self, mode: u16) {
         let row_start = self.idx(self.cur_row, 0);
         let cols = self.cols as usize;
-        let col = self.cur_col as usize;
+        let col = (self.cur_col as usize).min(cols - 1);
         match mode {
             0 => {
                 for cell in self.cells[row_start + col..row_start + cols].iter_mut() {

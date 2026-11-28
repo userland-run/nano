@@ -992,7 +992,7 @@ class NanoVM {
     let sigState = null, sigAddr = 0;
     if (X.vm_signals_dump) {
       sigAddr = X.vm_signals_dump();
-      sigState = new Uint8Array(this._memory.buffer, sigAddr, 2 * 64 * 8).slice();
+      sigState = new Uint8Array(this._memory.buffer, sigAddr, X.vm_signals_dump_len?.() ?? 2 * 64 * 8).slice();
     }
     const mmapFreeSize = X.vm_mmap_free_size?.() ?? 0;
     const mmapFree = mmapFreeSize
@@ -1425,7 +1425,7 @@ class NanoVM {
         // the parent's clone() return the child pid. Otherwise it's the real exit.
         if (this._forkStack && this._forkStack.length > 0) {
           const frame = this._forkStack.pop();
-          this._zombies.push({ pid: frame.childPid, exitCode: X.vm_exit_code(this._vmPtr) });
+          this._zombies.push({ pid: frame.childPid, exitCode: X.vm_exit_code(this._vmPtr), signal: this._termSig() });
           // The exiting child's fds die with it: capture them, restore the
           // parent's table, then release whatever only the child still held
           // (a description the parent shares stays open).
@@ -1444,7 +1444,12 @@ class NanoVM {
         // Real process exit: close its descriptors (frees MemFS open-file
         // descriptions + pipe buffers instead of leaking them across runs).
         this._closeFds(new DataView(this._memory.buffer), false);
-        return { exitCode: X.vm_exit_code(this._vmPtr), stdout: this._stdout };
+        // A fatal signal (SIGILL, SIGTRAP, a default-action kill) reports as a
+        // signal termination: exitCode 128+sig, plus `signal` (its number).
+        const sig = this._termSig();
+        return sig
+          ? { exitCode: X.vm_exit_code(this._vmPtr), signal: sig, stdout: this._stdout }
+          : { exitCode: X.vm_exit_code(this._vmPtr), stdout: this._stdout };
       }
 
       if (status === STATUS_FS_PENDING) {
@@ -1914,10 +1919,16 @@ class NanoVM {
 
   // ---- execve bridge: guest process → foreign-tier delegate (wasm-app, …) ----
 
+  /** The signal that ended the guest (0 = a normal exit); older wasm lacks the export. */
+  _termSig() {
+    return this._exports.vm_term_sig ? this._exports.vm_term_sig(this._vmPtr) | 0 : 0;
+  }
+
   /** End the current guest process with `code` (as exit_group would). */
   _exitGuest(code) {
     const dv = new DataView(this._memory.buffer);
     dv.setInt32(this._vmPtr + 532, code | 0, true); // exit_code
+    dv.setInt32(this._vmPtr + 3944, 0, true); // term_sig: a normal exit
     dv.setInt32(this._vmPtr + 528, STATUS_FAULT, true); // → the run loop's exit path
   }
 
@@ -2486,7 +2497,9 @@ class NanoVM {
       const z = this._zombies.splice(zi, 1)[0];
       // wait status: WEXITSTATUS = (status >> 8) & 0xff.
       if (statusPtr) {
-        dv.setInt32(this._ramPtr + statusPtr, (z.exitCode & 0xff) << 8, true);
+        // Linux wait status: WIFSIGNALED → the signal number in the low 7
+        // bits; WIFEXITED → the exit code in bits 8..15.
+        dv.setInt32(this._ramPtr + statusPtr, z.signal ? z.signal & 0x7f : (z.exitCode & 0xff) << 8, true);
         this._noteWrite(statusPtr, 4);
       }
       return done(z.pid);

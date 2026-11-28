@@ -350,6 +350,35 @@ await test("vfork (clone CLONE_VM|CLONE_VFORK) runs the child first, then resume
   assert(out.startsWith("CP\n"), `child output precedes parent's (out=${JSON.stringify(out)})`);
 });
 
+await test("a crashing child dies by SIGILL (exit 132, WIFSIGNALED) and the shell sees it", async () => {
+  const crashPath = join(here, "sigill.elf");
+  if (!existsSync(crashPath)) { console.log("    (skipped: test/sigill.elf missing)"); return; }
+  vm.addFile("/bin/crash", readFileSync(crashPath), 0o755);
+  const { code, out } = await sh(["/bin/crash", "echo rc-$?", "/bin/crash"].join("\n"));
+  assert(out.includes("rc-132\n"), `$? after the crash is 128+SIGILL (out=${JSON.stringify(out)})`);
+  assertEqual(code, 132, "script exits with the crashed command's status");
+  // exec'd as the run's own process image: the run reports a signal death.
+  vm.addFile("/tmp/__x.sh", "exec /bin/crash\n");
+  const r = await vm.run("sh /tmp/__x.sh", { maxSteps: 400_000_000 });
+  assertEqual(r.exitCode, 132, "exec'd crash: exit code");
+  assertEqual(r.signal, 4, "exec'd crash: reports SIGILL");
+});
+
+await test("signal 64 (SIGRTMAX) is handled or kills by default — never aborts the VM", async () => {
+  // Signal tables were sized 64 but indexed by signal number: `kill -64`
+  // read past the end and aborted the whole wasm instance.
+  const { code, out } = await sh([
+    "trap 'echo caught-64' 64",
+    "kill -64 $$",
+    "echo survived",
+    "sh -c 'kill -64 $$'",
+    "echo default-rc-$?",
+  ].join("\n"));
+  assert(out.includes("caught-64\nsurvived\n"), `trapped SIGRTMAX runs the handler (out=${JSON.stringify(out)})`);
+  assert(out.includes("default-rc-192\n"), `default SIGRTMAX terminates with 128+64 (out=${JSON.stringify(out)})`);
+  assertEqual(code, 0, "script exit code");
+});
+
 await test("rename of a directory into its own subtree is EINVAL", async () => {
   const { out } = await sh("mkdir -p /tmp/r/s; mv /tmp/r /tmp/r/s/inner 2>/dev/null; echo rc=$?");
   assert(/rc=[1-9]/.test(out), `mv into own subtree fails (out=${JSON.stringify(out)})`);

@@ -7,11 +7,6 @@ use crate::mem;
 use crate::syscall;
 use crate::types::*;
 
-// WASM native sqrt via compiler builtins (lowers to f32.sqrt / f64.sqrt opcodes)
-extern "C" {
-    fn sqrt(x: f64) -> f64;
-    fn sqrtf(x: f32) -> f32;
-}
 
 // =====================================================================
 // Basic Block Cache — pre-decoded instruction sequences for hot loops
@@ -63,6 +58,7 @@ const OP_FP_LOAD: u8 = 38; // FLD/FLW
 const OP_FP_STORE: u8 = 39; // FSD/FSW
 const OP_FP_OP: u8 = 40; // all FP ops — imm = raw insn
 const OP_AMO: u8 = 41; // all AMO — imm = raw insn
+const OP_ALU_EXT: u8 = 42; // Zba/Zbb/Zbs/Zicond (+ any non-base ALU encoding) — imm = raw insn
 const OP_UNKNOWN: u8 = 63; // fallback — terminates block
 
 // Packed instruction: single u64 per op
@@ -169,6 +165,11 @@ fn classify_insn(insn: u32) -> (u8, i32) {
     let opcode_5 = (opcode >> 2) & 0x1f;
     let funct3 = (insn >> 12) & 0x7;
     let funct7 = (insn >> 25) & 0x7f;
+    // Reserved encodings end the block; the baseline path then raises SIGILL.
+    // Fast block ops below only ever see exact base encodings.
+    if !crate::alu::int_insn_legal(insn) {
+        return (OP_UNKNOWN, 0);
+    }
 
     match opcode_5 {
         // LOAD
@@ -194,10 +195,12 @@ fn classify_insn(insn: u32) -> (u8, i32) {
                 6 => (OP_ORI, imm),
                 4 => (OP_XORI, imm),
                 2 | 3 => (OP_SLTI, imm),
-                1 => (OP_SLLI, imm),
-                5 => {
-                    if (insn >> 26) & 0x10 != 0 { (OP_SRAI, imm) } else { (OP_SRLI, imm) }
-                }
+                1 => if insn >> 26 == 0 { (OP_SLLI, imm) } else { (OP_ALU_EXT, insn as i32) },
+                5 => match insn >> 26 {
+                    0x00 => (OP_SRLI, imm),
+                    0x10 => (OP_SRAI, imm),
+                    _ => (OP_ALU_EXT, insn as i32), // rori/bexti/orc.b/rev8
+                },
                 _ => (OP_UNKNOWN, 0),
             }
         }
@@ -208,7 +211,9 @@ fn classify_insn(insn: u32) -> (u8, i32) {
             let imm = imm_i(insn);
             match funct3 {
                 0 => (OP_ADDIW, imm),
-                1 | 5 => (OP_IMM32_SHIFT, imm),
+                1 if funct7 == 0 => (OP_IMM32_SHIFT, imm),
+                5 if funct7 == 0 || funct7 == 0x20 => (OP_IMM32_SHIFT, imm),
+                1 | 5 => (OP_ALU_EXT, insn as i32), // slli.uw/clzw/ctzw/cpopw/roriw
                 _ => (OP_UNKNOWN, 0),
             }
         }
@@ -227,35 +232,32 @@ fn classify_insn(insn: u32) -> (u8, i32) {
         0x0B => (OP_AMO, insn as i32),
         // OP
         0x0C => {
-            if funct7 == 1 {
-                // M-extension
-                if funct3 < 4 { (OP_MUL, 0) } else { (OP_DIV, 0) }
-            } else {
-                match funct3 {
-                    0 => if funct7 == 0x20 { (OP_SUB, 0) } else { (OP_ADD, 0) },
-                    4 | 6 | 7 => (OP_OP_BITWISE, 0),
-                    1 | 5 => (OP_OP_SHIFT, 0),
-                    2 | 3 => (OP_OP_CMP, 0),
-                    _ => (OP_UNKNOWN, 0),
-                }
+            match (funct7, funct3) {
+                (0x01, _) => if funct3 < 4 { (OP_MUL, 0) } else { (OP_DIV, 0) },
+                (0x00, 0) => (OP_ADD, 0),
+                (0x20, 0) => (OP_SUB, 0),
+                (0x00, 4 | 6 | 7) => (OP_OP_BITWISE, 0),
+                (0x00, 1 | 5) | (0x20, 5) => (OP_OP_SHIFT, 0),
+                (0x00, 2 | 3) => (OP_OP_CMP, 0),
+                _ => (OP_ALU_EXT, insn as i32), // Zba/Zbb/Zbs/Zicond
             }
         }
         // LUI
         0x0D => (OP_LUI, (insn & 0xFFFFF000) as i32),
         // OP-32
         0x0E => {
-            if funct7 == 1 {
-                (OP_OP32_MULDIV, 0)
-            } else {
-                match funct3 {
-                    0 => if funct7 == 0x20 { (OP_SUBW, 0) } else { (OP_ADDW, 0) },
-                    1 | 5 => (OP_OP32_SHIFT, 0),
-                    _ => (OP_UNKNOWN, 0),
-                }
+            match (funct7, funct3) {
+                (0x01, _) => (OP_OP32_MULDIV, 0),
+                (0x00, 0) => (OP_ADDW, 0),
+                (0x20, 0) => (OP_SUBW, 0),
+                (0x00, 1 | 5) | (0x20, 5) => (OP_OP32_SHIFT, 0),
+                _ => (OP_ALU_EXT, insn as i32), // add.uw/shNadd.uw/zext.h/rolw/rorw
             }
         }
         // FMADD/FMSUB/FNMSUB/FNMADD/OP-FP
-        0x10 | 0x11 | 0x12 | 0x13 | 0x14 => (OP_FP_OP, insn as i32),
+        0x10 | 0x11 | 0x12 | 0x13 | 0x14 => {
+            if crate::fpu::fp_insn_legal(insn) { (OP_FP_OP, insn as i32) } else { (OP_UNKNOWN, 0) }
+        }
         // BRANCH
         0x18 => {
             let imm = imm_b(insn);
@@ -606,6 +608,18 @@ unsafe fn exec_block(
                     if rd != 0 { x[rd] = pc.wrapping_add(imm as i64 as u64); }
                     pc = pc.wrapping_add(step);
                 }
+                OP_ALU_EXT => {
+                    let insn = imm as u32;
+                    let v = match insn & 0x7f {
+                        0x33 => crate::alu::op(insn, x[rs1], x[rs2]),
+                        0x3B => crate::alu::op32(insn, x[rs1], x[rs2]),
+                        0x13 => crate::alu::op_imm(insn, x[rs1]),
+                        _ => crate::alu::op_imm32(insn, x[rs1]),
+                    };
+                    // classify_insn admitted only legal encodings (v is Some).
+                    if rd != 0 { if let Some(v) = v { x[rd] = v; } }
+                    pc = pc.wrapping_add(step);
+                }
                 OP_FENCE => {
                     pc = pc.wrapping_add(step);
                 }
@@ -687,15 +701,18 @@ unsafe fn exec_block(
                 }
                 OP_FP_OP => {
                     let insn = imm as u32;
-                    match (insn >> 2) & 0x1f {
+                    let ok = match (insn >> 2) & 0x1f {
                         0x10 => exec_fma(insn, f, fcsr, false, false),
                         0x11 => exec_fma(insn, f, fcsr, true, false),
                         0x12 => exec_fma(insn, f, fcsr, false, true),
                         0x13 => exec_fma(insn, f, fcsr, true, true),
-                        _ => {
-                            let funct7 = (insn >> 25) & 0x7f;
-                            exec_op_fp(insn, x, f, fcsr, rd, f3, rs1, rs2, funct7);
-                        }
+                        _ => exec_op_fp(insn, x, f, fcsr),
+                    };
+                    if !ok {
+                        // Only a dynamic rm with a reserved frm gets here (static
+                        // encodings are vetted in classify_insn): illegal insn.
+                        fatal_signal(vm, SIGILL, pc);
+                        return pc;
                     }
                     pc = pc.wrapping_add(step);
                 }
@@ -1231,9 +1248,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             // Fallback: expand to 32-bit
             insn = decode::expand_compressed(raw as u16);
             if insn == 0 {
-                vm.status = STATUS_FAULT;
-                vm.fault_pc = pc;
-                vm.fault_addr = pc;
+                fatal_signal(vm, SIGILL, pc);
                 break;
             }
             step = 2;
@@ -1250,6 +1265,12 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         let rs2 = ((insn >> 20) & 0x1f) as usize;
         let funct7 = (insn >> 25) & 0x7f;
         let opcode_5 = (opcode >> 2) & 0x1f;
+
+        // Reserved encodings raise SIGILL instead of running as a neighbor op.
+        if !crate::alu::int_insn_legal(insn) {
+            fatal_signal(vm, SIGILL, pc);
+            break;
+        }
 
         // Single dispatch point — all decoded fields are locals
         match opcode_5 {
@@ -1315,27 +1336,42 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // FMADD
             0x10 => {
-                exec_fma(insn, &mut f, &mut fcsr, false, false);
+                if !exec_fma(insn, &mut f, &mut fcsr, false, false) {
+                    fatal_signal(vm, SIGILL, pc);
+                    break;
+                }
                 pc = pc.wrapping_add(step);
             }
             // FMSUB
             0x11 => {
-                exec_fma(insn, &mut f, &mut fcsr, true, false);
+                if !exec_fma(insn, &mut f, &mut fcsr, true, false) {
+                    fatal_signal(vm, SIGILL, pc);
+                    break;
+                }
                 pc = pc.wrapping_add(step);
             }
             // FNMSUB
             0x12 => {
-                exec_fma(insn, &mut f, &mut fcsr, false, true);
+                if !exec_fma(insn, &mut f, &mut fcsr, false, true) {
+                    fatal_signal(vm, SIGILL, pc);
+                    break;
+                }
                 pc = pc.wrapping_add(step);
             }
             // FNMADD
             0x13 => {
-                exec_fma(insn, &mut f, &mut fcsr, true, true);
+                if !exec_fma(insn, &mut f, &mut fcsr, true, true) {
+                    fatal_signal(vm, SIGILL, pc);
+                    break;
+                }
                 pc = pc.wrapping_add(step);
             }
             // OP-FP
             0x14 => {
-                exec_op_fp(insn, &mut x, &mut f, &mut fcsr, rd, funct3, rs1, rs2, funct7);
+                if !exec_op_fp(insn, &mut x, &mut f, &mut fcsr) {
+                    fatal_signal(vm, SIGILL, pc);
+                    break;
+                }
                 pc = pc.wrapping_add(step);
             }
             // BRANCH — block dispatch at the loop top runs the block at the target
@@ -1383,21 +1419,23 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
                         x[0] = 0;
                         continue;
                     } else if insn == 0x00100073 {
-                        vm.status = STATUS_FAULT;
-                        vm.fault_pc = pc;
+                        fatal_signal(vm, SIGTRAP, pc); // EBREAK
                         break;
                     } else {
-                        pc = pc.wrapping_add(step);
+                        // WFI/MRET/SRET/SFENCE.VMA/…: privileged → SIGILL in U-mode.
+                        fatal_signal(vm, SIGILL, pc);
+                        break;
                     }
                 } else {
-                    exec_csr(&mut x, &mut fcsr, rd, funct3, rs1, insn);
+                    if !exec_csr(&mut x, &mut fcsr, rd, funct3, rs1, insn) {
+                        fatal_signal(vm, SIGILL, pc);
+                        break;
+                    }
                     pc = pc.wrapping_add(step);
                 }
             }
             _ => {
-                vm.status = STATUS_FAULT;
-                vm.fault_pc = pc;
-                vm.fault_addr = pc;
+                fatal_signal(vm, SIGILL, pc);
                 break;
             }
         }
@@ -1412,6 +1450,25 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
     vm.fcsr = fcsr;
 
     remaining
+}
+
+// --- Fatal synchronous faults ---
+
+pub const SIGILL: i32 = 4;
+pub const SIGTRAP: i32 = 5;
+
+/// End the guest with a fatal signal (illegal instruction, breakpoint, …):
+/// exit status 128+sig and `term_sig` set, so the host reports a signal
+/// termination (a shell's `$?` reads 132 for SIGILL) instead of exit 0.
+/// Handler delivery for synchronous signals needs a real ucontext (WS-3b).
+#[cold]
+#[inline(never)]
+fn fatal_signal(vm: &mut Vm, sig: i32, pc: u64) {
+    vm.status = STATUS_FAULT;
+    vm.fault_pc = pc;
+    vm.fault_addr = pc;
+    vm.exit_code = 128 + sig;
+    vm.term_sig = sig;
 }
 
 // --- Immediate extractors ---
@@ -1564,233 +1621,48 @@ unsafe fn exec_store_fp(
     *pc = pc.wrapping_add(step);
 }
 
-/// OP-IMM: addi, slti, sltiu, xori, ori, andi, slli, srli, srai
+/// OP-IMM (base + Zbb/Zbs immediates); the caller has vetted the encoding.
 #[inline(always)]
-fn exec_op_imm(
-    insn: u32,
-    x: &mut [u64; 32],
-    rd: usize,
-    funct3: u32,
-    rs1: usize,
-    _rs2: usize,
-    _funct7: u32,
-) {
-    if rd == 0 {
-        return;
+fn exec_op_imm(insn: u32, x: &mut [u64; 32], rd: usize, _funct3: u32, rs1: usize, _rs2: usize, _funct7: u32) {
+    if rd != 0 {
+        if let Some(v) = crate::alu::op_imm(insn, x[rs1]) { x[rd] = v; }
     }
-    let imm = imm_i(insn) as i64 as u64;
-    let v1 = x[rs1];
-    let shamt = (insn >> 20) & 0x3f;
-
-    x[rd] = match funct3 {
-        0 => v1.wrapping_add(imm),                          // ADDI
-        1 => v1 << shamt,                                    // SLLI
-        2 => {
-            if (v1 as i64) < (imm as i64) { 1 } else { 0 }  // SLTI
-        }
-        3 => {
-            if v1 < imm { 1 } else { 0 }                     // SLTIU
-        }
-        4 => v1 ^ imm,                                       // XORI
-        5 => {
-            if (insn >> 26) & 0x10 != 0 {
-                // SRAI
-                ((v1 as i64) >> shamt) as u64
-            } else {
-                // SRLI
-                v1 >> shamt
-            }
-        }
-        6 => v1 | imm,                                       // ORI
-        7 => v1 & imm,                                       // ANDI
-        _ => v1,
-    };
 }
 
-/// OP-IMM-32: addiw, slliw, srliw, sraiw
+/// OP-IMM-32 (base + slli.uw/clzw/ctzw/cpopw/roriw); encoding pre-vetted.
 #[inline(always)]
-fn exec_op_imm_32(
-    insn: u32,
-    x: &mut [u64; 32],
-    rd: usize,
-    funct3: u32,
-    rs1: usize,
-    _funct7: u32,
-) {
-    if rd == 0 {
-        return;
+fn exec_op_imm_32(insn: u32, x: &mut [u64; 32], rd: usize, _funct3: u32, rs1: usize, _funct7: u32) {
+    if rd != 0 {
+        if let Some(v) = crate::alu::op_imm32(insn, x[rs1]) { x[rd] = v; }
     }
-    let imm = imm_i(insn);
-    let v1 = x[rs1] as i32;
-    let shamt = (insn >> 20) & 0x1f;
-
-    let result: i32 = match funct3 {
-        0 => v1.wrapping_add(imm as i32),                     // ADDIW
-        1 => v1 << shamt,                                     // SLLIW
-        5 => {
-            if (insn >> 25) & 0x20 != 0 {
-                v1 >> shamt                                     // SRAIW
-            } else {
-                ((v1 as u32) >> shamt) as i32                   // SRLIW
-            }
-        }
-        _ => v1,
-    };
-    x[rd] = result as i64 as u64;
 }
 
-/// OP: add, sub, sll, slt, sltu, xor, srl, sra, or, and + M-extension mul/div
+/// OP (base + M + Zba/Zbb/Zbs/Zicond); encoding pre-vetted.
 #[inline(always)]
-fn exec_op(
-    _insn: u32,
-    x: &mut [u64; 32],
-    rd: usize,
-    funct3: u32,
-    rs1: usize,
-    rs2: usize,
-    funct7: u32,
-) {
-    if rd == 0 {
-        return;
+fn exec_op(insn: u32, x: &mut [u64; 32], rd: usize, _funct3: u32, rs1: usize, rs2: usize, _funct7: u32) {
+    if rd != 0 {
+        if let Some(v) = crate::alu::op(insn, x[rs1], x[rs2]) { x[rd] = v; }
     }
-    let v1 = x[rs1];
-    let v2 = x[rs2];
-
-    // M-extension (funct7 == 1)
-    if funct7 == 1 {
-        x[rd] = exec_mul_div_64(v1, v2, funct3);
-        return;
-    }
-
-    let shamt = (v2 & 0x3f) as u32;
-
-    x[rd] = match (funct3, funct7) {
-        (0, 0x00) => v1.wrapping_add(v2),                    // ADD
-        (0, 0x20) => v1.wrapping_sub(v2),                    // SUB
-        (1, _) => v1 << shamt,                                // SLL
-        (2, _) => {
-            if (v1 as i64) < (v2 as i64) { 1 } else { 0 }    // SLT
-        }
-        (3, _) => {
-            if v1 < v2 { 1 } else { 0 }                       // SLTU
-        }
-        (4, _) => v1 ^ v2,                                    // XOR
-        (5, 0x00) => v1 >> shamt,                              // SRL
-        (5, 0x20) => ((v1 as i64) >> shamt) as u64,           // SRA
-        (6, _) => v1 | v2,                                     // OR
-        (7, _) => v1 & v2,                                     // AND
-        _ => v1,
-    };
 }
 
-/// OP-32: addw, subw, sllw, srlw, sraw + M-extension mul/div-w
+/// OP-32 (base W + M W + Zba .uw + Zbb W); encoding pre-vetted.
 #[inline(always)]
-fn exec_op_32(
-    _insn: u32,
-    x: &mut [u64; 32],
-    rd: usize,
-    funct3: u32,
-    rs1: usize,
-    rs2: usize,
-    funct7: u32,
-) {
-    if rd == 0 {
-        return;
+fn exec_op_32(insn: u32, x: &mut [u64; 32], rd: usize, _funct3: u32, rs1: usize, rs2: usize, _funct7: u32) {
+    if rd != 0 {
+        if let Some(v) = crate::alu::op32(insn, x[rs1], x[rs2]) { x[rd] = v; }
     }
-    let v1 = x[rs1] as i32;
-    let v2 = x[rs2] as i32;
-
-    // M-extension W variants (funct7 == 1)
-    if funct7 == 1 {
-        x[rd] = exec_mul_div_32(v1, v2, funct3);
-        return;
-    }
-
-    let shamt = (v2 & 0x1f) as u32;
-
-    let result: i32 = match (funct3, funct7) {
-        (0, 0x00) => v1.wrapping_add(v2),                    // ADDW
-        (0, 0x20) => v1.wrapping_sub(v2),                    // SUBW
-        (1, _) => v1 << shamt,                                // SLLW
-        (5, 0x00) => ((v1 as u32) >> shamt) as i32,           // SRLW
-        (5, 0x20) => v1 >> shamt,                              // SRAW
-        _ => v1,
-    };
-    x[rd] = result as i64 as u64;
 }
 
-/// M-extension 64-bit: mul, mulh, mulhsu, mulhu, div, divu, rem, remu
+/// M-extension 64-bit (block fast path); one implementation, in `alu`.
 #[inline(always)]
 fn exec_mul_div_64(v1: u64, v2: u64, funct3: u32) -> u64 {
-    match funct3 {
-        0 => v1.wrapping_mul(v2),
-        1 => {
-            let a = v1 as i64 as i128;
-            let b = v2 as i64 as i128;
-            ((a * b) >> 64) as u64
-        }
-        2 => {
-            let a = v1 as i64 as i128;
-            let b = v2 as u128 as i128;
-            ((a * b) >> 64) as u64
-        }
-        3 => {
-            let a = v1 as u128;
-            let b = v2 as u128;
-            ((a * b) >> 64) as u64
-        }
-        4 => {
-            let a = v1 as i64;
-            let b = v2 as i64;
-            if b == 0 { u64::MAX }
-            else if a == i64::MIN && b == -1 { a as u64 }
-            else { (a / b) as u64 }
-        }
-        5 => {
-            if v2 == 0 { u64::MAX } else { v1 / v2 }
-        }
-        6 => {
-            let a = v1 as i64;
-            let b = v2 as i64;
-            if b == 0 { v1 }
-            else if a == i64::MIN && b == -1 { 0 }
-            else { (a % b) as u64 }
-        }
-        7 => {
-            if v2 == 0 { v1 } else { v1 % v2 }
-        }
-        _ => 0,
-    }
+    crate::alu::mul_div_64(v1, v2, funct3)
 }
 
-/// M-extension 32-bit: mulw, divw, divuw, remw, remuw
+/// M-extension W ops (block fast path); classify admits only legal funct3.
 #[inline(always)]
 fn exec_mul_div_32(v1: i32, v2: i32, funct3: u32) -> u64 {
-    let result: i32 = match funct3 {
-        0 => v1.wrapping_mul(v2),
-        4 => {
-            if v2 == 0 { -1 }
-            else if v1 == i32::MIN && v2 == -1 { v1 }
-            else { v1 / v2 }
-        }
-        5 => {
-            let a = v1 as u32;
-            let b = v2 as u32;
-            if b == 0 { -1i32 } else { (a / b) as i32 }
-        }
-        6 => {
-            if v2 == 0 { v1 }
-            else if v1 == i32::MIN && v2 == -1 { 0 }
-            else { v1 % v2 }
-        }
-        7 => {
-            let a = v1 as u32;
-            let b = v2 as u32;
-            if b == 0 { v1 } else { (a % b) as i32 }
-        }
-        _ => 0,
-    };
-    result as i64 as u64
+    crate::alu::mul_div_32(v1 as i64 as u64, v2 as i64 as u64, funct3).unwrap_or(0)
 }
 
 /// BRANCH: beq, bne, blt, bge, bltu, bgeu
@@ -1912,9 +1784,20 @@ fn exec_csr(
     funct3: u32,
     rs1: usize,
     insn: u32,
-) {
+) -> bool {
     let csr = (insn >> 20) & 0xFFF;
     let uimm = rs1 as u32;
+    // csrrw[i] always write; csrrs/csrrc[i] write only with a nonzero source.
+    let writes = match funct3 {
+        1 | 5 => true,
+        2 | 3 => rs1 != 0,
+        6 | 7 => uimm != 0,
+        _ => return false, // funct3 4: reserved
+    };
+    // Unknown CSRs, and writes to the read-only counters, are illegal.
+    if !crate::alu::csr_legal(csr, writes) {
+        return false;
+    }
 
     let old = match csr {
         0x001 => *fcsr & 0x1F,
@@ -1960,266 +1843,20 @@ fn exec_csr(
     if rd != 0 {
         x[rd] = old as u64;
     }
+    true
 }
 
 // --- Floating-point operations ---
+// Semantics (rounding modes, fflags, NaN boxing/canonical NaNs, fused fma,
+// saturating conversions) live in `fpu`, which is unit-tested on the host.
+// Each returns false for an illegal encoding (incl. a reserved rounding mode).
 
 #[inline(always)]
-fn unbox_f32(bits: u64) -> f32 {
-    if (bits >> 32) == 0xFFFFFFFF {
-        f32::from_bits(bits as u32)
-    } else {
-        f32::from_bits(0x7FC00000)
-    }
+fn exec_fma(insn: u32, f: &mut [u64; 32], fcsr: &mut u32, negate_c: bool, negate_product: bool) -> bool {
+    crate::fpu::exec_fma(insn, f, fcsr, negate_c, negate_product)
 }
 
 #[inline(always)]
-fn nanbox_f32(val: f32) -> u64 {
-    0xFFFFFFFF00000000 | val.to_bits() as u64
-}
-
-#[inline(always)]
-fn exec_fma(
-    insn: u32,
-    f: &mut [u64; 32],
-    _fcsr: &mut u32,
-    negate_c: bool,
-    negate_product: bool,
-) {
-    let rd = ((insn >> 7) & 0x1f) as usize;
-    let rs1 = ((insn >> 15) & 0x1f) as usize;
-    let rs2 = ((insn >> 20) & 0x1f) as usize;
-    let rs3 = ((insn >> 27) & 0x1f) as usize;
-    let fmt = (insn >> 25) & 0x3;
-
-    match fmt {
-        0 => {
-            let a = unbox_f32(f[rs1]) as f64;
-            let b = unbox_f32(f[rs2]) as f64;
-            let c = unbox_f32(f[rs3]) as f64;
-            let na = if negate_product { -a } else { a };
-            let nc = if negate_c { -c } else { c };
-            let result = na * b + nc;
-            f[rd] = nanbox_f32(result as f32);
-        }
-        1 => {
-            let a = f64::from_bits(f[rs1]);
-            let b = f64::from_bits(f[rs2]);
-            let c = f64::from_bits(f[rs3]);
-            let na = if negate_product { -a } else { a };
-            let nc = if negate_c { -c } else { c };
-            let result = na * b + nc;
-            f[rd] = result.to_bits();
-        }
-        _ => {}
-    }
-}
-
-#[inline(always)]
-fn exec_op_fp(
-    insn: u32,
-    x: &mut [u64; 32],
-    f: &mut [u64; 32],
-    _fcsr: &mut u32,
-    rd: usize,
-    _funct3: u32,
-    rs1: usize,
-    rs2: usize,
-    funct7: u32,
-) {
-    match funct7 {
-        0x00 => { let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]); f[rd] = nanbox_f32(a + b); }
-        0x04 => { let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]); f[rd] = nanbox_f32(a - b); }
-        0x08 => { let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]); f[rd] = nanbox_f32(a * b); }
-        0x0C => { let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]); f[rd] = nanbox_f32(a / b); }
-        0x2C => { let a = unbox_f32(f[rs1]); f[rd] = nanbox_f32(unsafe { sqrtf(a) }); }
-        0x10 => {
-            let a = f[rs1] as u32; let b = f[rs2] as u32;
-            let funct3 = ((insn >> 12) & 0x7) as u32;
-            let result = match funct3 {
-                0 => (a & 0x7FFFFFFF) | (b & 0x80000000),
-                1 => (a & 0x7FFFFFFF) | ((b ^ 0x80000000) & 0x80000000),
-                2 => (a & 0x7FFFFFFF) | ((a ^ b) & 0x80000000),
-                _ => a,
-            };
-            f[rd] = nanbox_f32(f32::from_bits(result));
-        }
-        0x14 => {
-            let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]);
-            let funct3 = (insn >> 12) & 0x7;
-            let result = match funct3 {
-                0 => { if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else if b < a { b } else if a.to_bits() & 0x80000000 != 0 { a } else { b } }
-                1 => { if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else if b > a { b } else if a.to_bits() & 0x80000000 == 0 { a } else { b } }
-                _ => a,
-            };
-            f[rd] = nanbox_f32(result);
-        }
-        0x60 => {
-            let a = unbox_f32(f[rs1]) as f64;
-            if rd != 0 {
-                x[rd] = match rs2 {
-                    0 => (a as i32) as i64 as u64,
-                    1 => (a as u32) as i32 as i64 as u64,
-                    2 => (a as i64) as u64,
-                    3 => a as u64,
-                    _ => 0,
-                };
-            }
-        }
-        0x68 => {
-            let result = match rs2 {
-                0 => x[rs1] as i32 as f32,
-                1 => x[rs1] as u32 as f32,
-                2 => x[rs1] as i64 as f32,
-                3 => x[rs1] as f32,
-                _ => 0.0,
-            };
-            f[rd] = nanbox_f32(result);
-        }
-        0x70 => {
-            let funct3 = (insn >> 12) & 0x7;
-            if funct3 == 0 {
-                if rd != 0 { x[rd] = (f[rs1] as u32) as i32 as i64 as u64; }
-            } else if funct3 == 1 {
-                if rd != 0 { x[rd] = fclass_f32(unbox_f32(f[rs1])) as u64; }
-            }
-        }
-        0x78 => { f[rd] = nanbox_f32(f32::from_bits(x[rs1] as u32)); }
-        0x50 => {
-            let a = unbox_f32(f[rs1]); let b = unbox_f32(f[rs2]);
-            let funct3 = (insn >> 12) & 0x7;
-            if rd != 0 {
-                x[rd] = match funct3 {
-                    2 => if a == b { 1 } else { 0 },
-                    1 => if a < b { 1 } else { 0 },
-                    0 => if a <= b { 1 } else { 0 },
-                    _ => 0,
-                };
-            }
-        }
-        // Double precision
-        0x01 => { let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]); f[rd] = (a + b).to_bits(); }
-        0x05 => { let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]); f[rd] = (a - b).to_bits(); }
-        0x09 => { let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]); f[rd] = (a * b).to_bits(); }
-        0x0D => { let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]); f[rd] = (a / b).to_bits(); }
-        0x2D => { let a = f64::from_bits(f[rs1]); f[rd] = unsafe { sqrt(a) }.to_bits(); }
-        0x11 => {
-            let a = f[rs1]; let b = f[rs2];
-            let funct3 = (insn >> 12) & 0x7;
-            f[rd] = match funct3 {
-                0 => (a & 0x7FFFFFFFFFFFFFFF) | (b & 0x8000000000000000),
-                1 => (a & 0x7FFFFFFFFFFFFFFF) | ((b ^ 0x8000000000000000) & 0x8000000000000000),
-                2 => (a & 0x7FFFFFFFFFFFFFFF) | ((a ^ b) & 0x8000000000000000),
-                _ => a,
-            };
-        }
-        0x15 => {
-            let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]);
-            let funct3 = (insn >> 12) & 0x7;
-            let result = match funct3 {
-                0 => { if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else if b < a { b } else if f[rs1] & 0x8000000000000000 != 0 { a } else { b } }
-                1 => { if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else if b > a { b } else if f[rs1] & 0x8000000000000000 == 0 { a } else { b } }
-                _ => a,
-            };
-            f[rd] = result.to_bits();
-        }
-        0x20 => { let a = f64::from_bits(f[rs1]); f[rd] = nanbox_f32(a as f32); }
-        0x21 => { let a = unbox_f32(f[rs1]); f[rd] = (a as f64).to_bits(); }
-        0x51 => {
-            let a = f64::from_bits(f[rs1]); let b = f64::from_bits(f[rs2]);
-            let funct3 = (insn >> 12) & 0x7;
-            if rd != 0 {
-                x[rd] = match funct3 {
-                    2 => if a == b { 1 } else { 0 },
-                    1 => if a < b { 1 } else { 0 },
-                    0 => if a <= b { 1 } else { 0 },
-                    _ => 0,
-                };
-            }
-        }
-        0x61 => {
-            let a = f64::from_bits(f[rs1]);
-            if rd != 0 {
-                x[rd] = match rs2 {
-                    0 => (a as i32) as i64 as u64,
-                    1 => (a as u32) as i32 as i64 as u64,
-                    2 => (a as i64) as u64,
-                    3 => a as u64,
-                    _ => 0,
-                };
-            }
-        }
-        0x69 => {
-            let result: f64 = match rs2 {
-                0 => x[rs1] as i32 as f64,
-                1 => x[rs1] as u32 as f64,
-                2 => x[rs1] as i64 as f64,
-                3 => x[rs1] as f64,
-                _ => 0.0,
-            };
-            f[rd] = result.to_bits();
-        }
-        0x71 => {
-            let funct3 = (insn >> 12) & 0x7;
-            if funct3 == 0 {
-                if rd != 0 { x[rd] = f[rs1]; }
-            } else if funct3 == 1 {
-                if rd != 0 { x[rd] = fclass_f64(f64::from_bits(f[rs1])) as u64; }
-            }
-        }
-        0x79 => { f[rd] = x[rs1]; }
-        _ => {}
-    }
-}
-
-#[inline(always)]
-fn fclass_f32(val: f32) -> u32 {
-    let bits = val.to_bits();
-    let sign = bits >> 31;
-    let exp = (bits >> 23) & 0xFF;
-    let frac = bits & 0x7FFFFF;
-
-    if exp == 0xFF {
-        if frac == 0 {
-            if sign != 0 { 1 << 0 } else { 1 << 7 }
-        } else if frac & 0x400000 != 0 {
-            1 << 9
-        } else {
-            1 << 8
-        }
-    } else if exp == 0 {
-        if frac == 0 {
-            if sign != 0 { 1 << 3 } else { 1 << 4 }
-        } else {
-            if sign != 0 { 1 << 2 } else { 1 << 5 }
-        }
-    } else {
-        if sign != 0 { 1 << 1 } else { 1 << 6 }
-    }
-}
-
-#[inline(always)]
-fn fclass_f64(val: f64) -> u32 {
-    let bits = val.to_bits();
-    let sign = bits >> 63;
-    let exp = (bits >> 52) & 0x7FF;
-    let frac = bits & 0xFFFFFFFFFFFFF;
-
-    if exp == 0x7FF {
-        if frac == 0 {
-            if sign != 0 { 1 << 0 } else { 1 << 7 }
-        } else if frac & 0x8000000000000 != 0 {
-            1 << 9
-        } else {
-            1 << 8
-        }
-    } else if exp == 0 {
-        if frac == 0 {
-            if sign != 0 { 1 << 3 } else { 1 << 4 }
-        } else {
-            if sign != 0 { 1 << 2 } else { 1 << 5 }
-        }
-    } else {
-        if sign != 0 { 1 << 1 } else { 1 << 6 }
-    }
+fn exec_op_fp(insn: u32, x: &mut [u64; 32], f: &mut [u64; 32], fcsr: &mut u32) -> bool {
+    crate::fpu::exec_op_fp(insn, x, f, fcsr)
 }

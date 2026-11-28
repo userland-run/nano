@@ -816,9 +816,12 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
 
   if (status === 3) {
     const code = X.vm_exit_code(vmPtr);
-    const faultPc = X.debug_fault_pc(vmPtr);
-    if (faultPc !== 0) {
-      console.error(`  [FAULT] PC=0x${X.debug_pc(vmPtr).toString(16)} fault_pc=0x${faultPc.toString(16)}`);
+    // A fatal signal (illegal instruction, ebreak, default-action kill) ends
+    // the guest with exit code 128+sig; a normal exit has term_sig 0.
+    const termSig = X.vm_term_sig ? X.vm_term_sig(vmPtr) : 0;
+    if (termSig !== 0) {
+      const faultPc = BigInt(X.debug_fault_pc(vmPtr));
+      console.error(`  [SIGNAL ${termSig}] PC=0x${BigInt(X.debug_pc(vmPtr)).toString(16)} fault_pc=0x${faultPc.toString(16)}`);
     }
     console.error("--- execution end ---");
     console.error(`Exit code ${code}  (~${totalInsns} insns)`);

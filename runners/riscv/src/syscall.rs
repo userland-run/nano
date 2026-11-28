@@ -319,19 +319,23 @@ pub unsafe fn tty_init_termios(vm: &mut Vm) {
 // rare for SIGINT/SIGWINCH).
 
 const NSIG: usize = 64;
+/// Per-signal tables are indexed by the signal number itself (1..=NSIG), so
+/// they need NSIG + 1 slots; slot 0 is unused. (Sizing them NSIG let
+/// `kill -64` — SIGRTMAX — index past the end and abort the whole wasm.)
+const SIG_SLOTS: usize = NSIG + 1;
 const SIGINT: u32 = 2;
 const SIG_TRAMPOLINE: u64 = 0x800; // guest addr of the injected rt_sigreturn stub
 
-static mut SIG_HANDLERS: [u64; NSIG] = [0; NSIG]; // 0 = SIG_DFL, 1 = SIG_IGN, else addr
-static mut SIG_FLAGS: [u64; NSIG] = [0; NSIG];
+static mut SIG_HANDLERS: [u64; SIG_SLOTS] = [0; SIG_SLOTS]; // 0 = SIG_DFL, 1 = SIG_IGN, else addr
+static mut SIG_FLAGS: [u64; SIG_SLOTS] = [0; SIG_SLOTS];
 static mut SIG_SAVED_X: [u64; 32] = [0; 32];
 static mut SIG_SAVED_PC: u64 = 0;
 static mut SIG_ACTIVE: bool = false; // currently inside a handler
 static mut TRAMPOLINE_READY: bool = false;
 
 pub unsafe fn signals_reset() {
-    SIG_HANDLERS = [0; NSIG];
-    SIG_FLAGS = [0; NSIG];
+    SIG_HANDLERS = [0; SIG_SLOTS];
+    SIG_FLAGS = [0; SIG_SLOTS];
     SIG_ACTIVE = false;
     TRAMPOLINE_READY = false;
 }
@@ -343,25 +347,30 @@ pub unsafe fn signals_reset() {
 // this scratch buffer, so an interactive shell KEEPS its SIGINT handler across
 // running a command → Ctrl-C at the prompt aborts the input line, it doesn't kill
 // the shell. (A real OS keeps handlers per-process; only the exec'ing child resets.)
-static mut SIG_DUMP: [u64; 2 * NSIG] = [0; 2 * NSIG];
+static mut SIG_DUMP: [u64; 2 * SIG_SLOTS] = [0; 2 * SIG_SLOTS];
 
 /// Copy the current handler/flag tables into the scratch buffer; return its addr.
 pub unsafe fn signals_dump() -> u32 {
     let mut i = 0;
-    while i < NSIG {
+    while i < SIG_SLOTS {
         SIG_DUMP[i] = SIG_HANDLERS[i];
-        SIG_DUMP[NSIG + i] = SIG_FLAGS[i];
+        SIG_DUMP[SIG_SLOTS + i] = SIG_FLAGS[i];
         i += 1;
     }
     SIG_DUMP.as_ptr() as u32
 }
 
+/// Byte size of the signals_dump() buffer.
+pub fn signals_dump_len() -> u32 {
+    (2 * SIG_SLOTS * 8) as u32
+}
+
 /// Restore the handler/flag tables from the scratch buffer (written by the host).
 pub unsafe fn signals_load() {
     let mut i = 0;
-    while i < NSIG {
+    while i < SIG_SLOTS {
         SIG_HANDLERS[i] = SIG_DUMP[i];
-        SIG_FLAGS[i] = SIG_DUMP[NSIG + i];
+        SIG_FLAGS[i] = SIG_DUMP[SIG_SLOTS + i];
         i += 1;
     }
 }
@@ -425,6 +434,7 @@ pub unsafe fn deliver_signals(vm: &mut Vm) {
             return;
         }
         vm.exit_code = 128 + signum as i32;
+        vm.term_sig = signum as i32;
         vm.status = STATUS_FAULT;
         return;
     }
@@ -439,7 +449,11 @@ pub unsafe fn deliver_signals(vm: &mut Vm) {
 }
 
 unsafe fn sys_rt_sigaction(vm: &mut Vm, signum: u32, act: u64, oldact: u64) -> i64 {
-    if signum < 1 || signum as usize >= NSIG {
+    if signum < 1 || signum as usize > NSIG {
+        return EINVAL;
+    }
+    // SIGKILL (9) / SIGSTOP (19) cannot be caught or ignored (Linux: EINVAL).
+    if act != 0 && (signum == 9 || signum == 19) {
         return EINVAL;
     }
     let idx = signum as usize;
@@ -449,11 +463,8 @@ unsafe fn sys_rt_sigaction(vm: &mut Vm, signum: u32, act: u64, oldact: u64) -> i
         mem::write_u64(vm.ram_base, oldact + 16, 0);
     }
     if act != 0 {
-        // SIGKILL (9) / SIGSTOP (19) cannot be caught.
-        if signum != 9 && signum != 19 {
-            SIG_HANDLERS[idx] = mem::read_u64(vm.ram_base, act);
-            SIG_FLAGS[idx] = mem::read_u64(vm.ram_base, act + 8);
-        }
+        SIG_HANDLERS[idx] = mem::read_u64(vm.ram_base, act);
+        SIG_FLAGS[idx] = mem::read_u64(vm.ram_base, act + 8);
     }
     0
 }
@@ -645,13 +656,15 @@ pub unsafe fn handle(vm: &mut Vm) {
                 }
                 // No other threads — fall through to exit
             }
-            vm.exit_code = a0 as i32;
+            vm.exit_code = a0 as i32 & 0xff;
+            vm.term_sig = 0;
             vm.status = STATUS_FAULT;
             return;
         }
         SYS_EXIT_GROUP => {
-            vm.exit_code = a0 as i32;
-            vm.status = STATUS_FAULT; // signal exit
+            vm.exit_code = a0 as i32 & 0xff; // wait status carries 8 bits
+            vm.term_sig = 0;
+            vm.status = STATUS_FAULT; // ends the run loop (exit, not a fault)
             return;
         }
 

@@ -38,6 +38,9 @@ TESTS=(
     test_memory
     test_syscalls
     test_float
+    test_fp_ieee
+    sigill
+    test_bitmanip
 )
 
 BUILT=0
@@ -54,7 +57,9 @@ for name in "${TESTS[@]}"; do
     fi
 
     echo -n "Building ${name}.elf ... "
-    if $AS -march=rv64gc -mabi=lp64d "$src" -o "$obj" 2>/dev/null && \
+    march=rv64gc
+    [ "$name" = test_bitmanip ] && march=rv64gc_zba_zbb_zbs_zicond
+    if $AS -march=$march -mabi=lp64d "$src" -o "$obj" 2>/dev/null && \
        $LD "$obj" -o "$elf" 2>/dev/null; then
         rm -f "$obj"
         echo "OK ($(wc -c < "$elf" | tr -d ' ') bytes)"

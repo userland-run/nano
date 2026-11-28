@@ -190,7 +190,10 @@ pub struct Vm {
     // === Run state (offset 3936) ===
     pub tid: i32,                // 3936..3940 (init: 1)
     pub _tid_extra: i32,         // 3940..3944 (init: 1)
-    pub _reserved3944: u64,      // 3944..3952 (init: 0)
+    /// Terminating signal (0 = exited normally). Set with exit_code = 128+sig
+    /// when a fault (SIGILL/SIGTRAP/…) or a default-action signal ends the guest.
+    pub term_sig: i32,           // 3944..3948 (init: 0)
+    pub _term_pad: i32,          // 3948..3952
     pub run_status: i32,         // 3952..3956 (init: STATUS_RUNNING = 18)
     pub _run_pad: i32,           // 3956..3960
 

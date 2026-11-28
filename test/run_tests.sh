@@ -273,6 +273,8 @@ run_elf_test test_rvc        "All 13 RVC tests passed"
 run_elf_test test_memory     "All 12 memory tests passed"
 run_elf_test test_syscalls   "All 15 syscall tests passed"
 run_elf_test test_float      "All 14 float tests passed"
+run_elf_test test_fp_ieee    "All 25 fp-ieee tests passed"
+run_elf_test test_bitmanip   "All 27 bitmanip tests passed"
 
 echo ""
 
