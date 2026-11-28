@@ -15,28 +15,24 @@ permissions:
 jobs:
   artifacts:
     runs-on: ubuntu-latest
-    # Force cargo onto the pinned toolchain (rust-toolchain.toml's "nightly"
-    # would otherwise override dtolnay's pinned install).
-    env:
-      RUSTUP_TOOLCHAIN: nightly-2026-02-17
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # Pinned nightly + rust-src: the shared-memory wasm needs build-std, and a
-      # later nightly's wasm-ld rejects the host env imports this one links fine.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-02-17
-          targets: wasm32-unknown-unknown
-          components: rust-src
+      # Pinned nightly + rust-src + wasm targets, straight from rust-toolchain.toml:
+      # the shared-memory wasm needs build-std, and a later nightly's wasm-ld
+      # rejects the host env imports this one links fine.
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: bash .github/scripts/install-toolchain.sh
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
-      # Git LFS pulls the real runners/riscv/images/busybox the busybox runtime bundles.
+      # Git LFS pulls the real runners/riscv/images/busybox the busybox runtime
+      # bundles. No `|| true`: `make build-busybox` also refuses an LFS pointer.
       - name: Pull LFS binaries
-        run: git lfs pull --include=runners/riscv/images/busybox || true
+        run: git lfs pull --include=runners/riscv/images/busybox
 
       # nano.min.wasm     — plain runtime: pass/fail + golden output + budgets.
       # nano.trace.wasm   — same emulator + per-syscall debug_log(0x0A) for coverage.

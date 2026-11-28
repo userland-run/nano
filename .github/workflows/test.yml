@@ -1,7 +1,13 @@
 name: test
 
-# Run the host-side Rust unit tests (decode + Vm layout) on every default-branch
-# push and publish the results to the userland.run status hub.
+# Every push to main and every PR builds the wasm runtimes and runs the full
+# behavioral suite (test/run_tests.sh --strict): no `|| true`, failures print
+# the suite's stderr, and a suite that SKIPs without being allow-listed below
+# fails the run. Results from main are published to the userland.run status hub.
+#
+# The Rust toolchain comes from rust-toolchain.toml (pinned nightly + rust-src +
+# wasm targets); nothing here overrides it. Every cargo build is --locked.
+# Third-party actions are pinned to commit SHAs (Dependabot proposes updates).
 
 on:
   push:
@@ -9,71 +15,107 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: "0 3 * * *" # nightly: run the heavy node-harness suite
+    - cron: "0 3 * * *" # nightly: catches drift in the outside world (npm, runners)
 
 permissions:
   contents: read
 
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cargo-unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: bash .github/scripts/install-toolchain.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
       - name: Run cargo unit tests (host)
-        run: cargo nextest run --profile ci
+        run: cargo nextest run --locked --profile ci
       - name: Convert to results contract
         run: node tools/junit-to-results.mjs target/nextest/ci/junit.xml --source nano --suite cargo-unit --map test/feature-map.json > userland-results.json
       - name: Publish to status hub
         if: github.ref == 'refs/heads/main'
-        uses: userland-run/status/.github/actions/publish-results@main
+        uses: userland-run/status/.github/actions/publish-results@182a7f7e0c93b82e1257731e3ef42c824b1418dc # main
         with:
           source: nano
           suite: cargo-unit
           results-file: userland-results.json
           token: ${{ secrets.STATUS_DISPATCH_TOKEN }}
 
-  # The behavioral half: MemFS + ELF execution + the 17 BusyBox applets, run
-  # through the Node harness. Builds just the busybox runtime (the full
-  # devenv bundle needs a slow Docker build, so devenv tool tests are skipped
-  # here). Heavy-ish (Git LFS + a wasm build), so nightly / on demand.
-  node-harness:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  # Build once: the trace-enabled emulator (what `make test` uses) + boa.wasm.
+  build-wasm:
     runs-on: ubuntu-latest
-    # Force cargo onto the pinned toolchain: rust-toolchain.toml says "nightly"
-    # (latest), which would override dtolnay's pinned install otherwise.
-    env:
-      RUSTUP_TOOLCHAIN: nightly-2026-02-17
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: bash .github/scripts/install-toolchain.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          lfs: true
-      # Pin the nightly: the shared-memory wasm + host-import linking is
-      # toolchain-sensitive; a later nightly's wasm-ld rejects the env imports
-      # that --allow-undefined accepts on this one.
-      - uses: dtolnay/rust-toolchain@master
+          workspaces: |
+            . -> target
+            runners/boa/crate -> target
+      - name: Build nano.wasm (bare emulator + trace) and boa.wasm
+        run: make build-minimal build-boa
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          toolchain: nightly-2026-02-17
-          targets: wasm32-unknown-unknown
-          components: rust-src
-      - uses: actions/setup-node@v4
+          name: wasm
+          path: |
+            wasm/nano.wasm
+            wasm/boa.wasm
+          if-no-files-found: error
+          retention-days: 7
+
+  # The behavioral suite: MemFS, kernel, nodert, wasm tier, ELF execution,
+  # BusyBox applets, the shipped host (fork/exec/pipes), Boa. Node 20 is the
+  # oldest supported host; 22/24 catch engine-dependent loop/ESM behavior.
+  behavior:
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Only the LFS objects the suite runs (the 90 MB node image is devenv-only).
+      - name: Pull the LFS guest images the suite needs
+        run: git lfs pull --include="runners/riscv/images/busybox,apps/core/*.wasm"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          node-version: 20
-      - name: Build busybox runtime
-        run: make build-busybox && cp wasm/nano.busybox.wasm wasm/nano.wasm
-      - name: Run node harness with results ledger (ELF + BusyBox; devenv skipped)
-        run: RESULTS_NDJSON=ledger.ndjson bash test/run_tests.sh || true
+          name: wasm
+          path: wasm
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      # The real TypeScript compiler on nodert (runners/node/test/tsc.mjs).
+      - name: Install the pinned typescript for the tsc real-tool suite
+        run: npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ts" typescript@5.9.3
+      - name: Run the behavioral suite (strict)
+        env:
+          NODERT_TSC_LIB: ${{ runner.temp }}/ts/node_modules/typescript/lib
+          RESULTS_NDJSON: ${{ github.workspace }}/ledger.ndjson
+          # Expected skips in nano-only CI: the devenv bundle needs a slow
+          # Docker build; opencode's assets are a terminal-repo build output.
+          NANO_ALLOW_SKIP: "^(Devenv tool tests|nodert real-app: opencode)$"
+        run: bash test/run_tests.sh --strict
       - name: Convert ledger to results contract
+        if: always() && matrix.node == 20 && github.ref == 'refs/heads/main'
         run: node tools/harness-ledger-to-results.mjs ledger.ndjson --source nano --suite node-harness --map test/harness-feature-map.json > userland-results.json
       - name: Publish to status hub
-        if: github.ref == 'refs/heads/main'
-        uses: userland-run/status/.github/actions/publish-results@main
+        if: always() && matrix.node == 20 && github.ref == 'refs/heads/main'
+        uses: userland-run/status/.github/actions/publish-results@182a7f7e0c93b82e1257731e3ef42c824b1418dc # main
         with:
           source: nano
           suite: node-harness

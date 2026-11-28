@@ -1,0 +1,12 @@
+# Keep the SHA-pinned GitHub Actions current (one grouped weekly PR).
+# Cargo/npm deps are deliberately not auto-bumped: the wasm build is
+# toolchain-sensitive and lockfiles are reviewed by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
