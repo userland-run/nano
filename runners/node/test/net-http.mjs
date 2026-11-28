@@ -71,5 +71,27 @@ await (async () => {
   await done;
 })();
 
+// An idle listening server must not spin the event loop: the loop used to
+// re-post itself on every turn while only handles were alive — a full core
+// per idle server, and late Atomics.waitAsync wake-ups (a socket's data
+// arriving seconds late under CI load).
+await (async () => {
+  const kernel = new Kernel();
+  await registerBuiltinServices(kernel);
+  const src = `require("http").createServer(() => {}).listen(9091, () => console.log("listening")); setTimeout(() => process.exit(0), 2500);`;
+  const done = runNode(kernel, { argv: ["node", "-e", src], source: src, cwd: "/", env: {}, timeoutMs: 20000 });
+  let listener = null;
+  for (let i = 0; i < 750 && !listener; i++) { listener = kernel.ports.lookup(9091); await new Promise((r) => setTimeout(r, 20)); }
+  const t0 = process.cpuUsage();
+  const w0 = performance.now();
+  await new Promise((r) => setTimeout(r, 1000));
+  const used = process.cpuUsage(t0);
+  const pct = ((used.user + used.system) / 1000 / (performance.now() - w0)) * 100;
+  const name = "idle listening server doesn't busy-spin (process CPU < 30%)";
+  if (listener && pct < 30) { passed++; console.log(`  PASS: ${name} [${pct.toFixed(1)}%]`); }
+  else { failed++; console.error(`  FAIL: ${name} — ${pct.toFixed(1)}% CPU over 1 s idle${listener ? "" : " (never listened)"}`); }
+  await done;
+})();
+
 console.log(`\n=== nodert net+http: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);

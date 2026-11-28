@@ -7,6 +7,16 @@
 // tab clamp), a min-heap of timers, handle/request ref-counting for liveness,
 // and the nextTick/microtask interleave trampoline.
 
+// The host's own timers, captured at module load — before boot installs the
+// guest's setTimeout (which routes back into this loop). Used only to SLEEP
+// while the loop is idle; the phase driver itself stays on MessageChannel.
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
+/** Timers due within this many ms are spun for (precise ordering vs immediates). */
+const SPIN_MS = 1;
+/** Backstop wake while idle with no timer due: liveness changes re-tick anyway. */
+const IDLE_BACKSTOP_MS = 100;
+
 class MinHeap {
   constructor() { this._a = []; }
   get size() { return this._a.length; }
@@ -76,7 +86,8 @@ class EventLoop {
 
   // ---- liveness ----
   refHandle() { this._refHandles++; }
-  unrefHandle() { this._refHandles--; }
+  // Re-tick on release: the last handle closing may make the loop exit.
+  unrefHandle() { this._refHandles--; this._schedule(); }
   refReq() { this._refReqs++; this._schedule(); }
   // Re-tick on release so an otherwise-idle loop re-evaluates liveness (exit).
   unrefReq() { this._refReqs--; this._schedule(); }
@@ -139,14 +150,21 @@ class EventLoop {
   }
   stop(code = 0) {
     this._stopped = true;
+    if (this._wake) { hostClearTimeout(this._wake); this._wake = null; }
     this._exitCode = code;
     this._onExit(code);
   }
   _schedule() {
     if (!this._scheduled && this._running && !this._stopped) {
       this._scheduled = true;
+      if (this._wake) { hostClearTimeout(this._wake); this._wake = null; }
       this._schedPort.postMessage(0);
     }
+  }
+  /** Idle: sleep on a host timer instead of spinning; new work wakes us via _schedule(). */
+  _sleep(ms) {
+    if (this._wake) hostClearTimeout(this._wake);
+    this._wake = hostSetTimeout(() => { this._wake = null; this._schedule(); }, ms);
   }
   async _tick() {
     this._scheduled = false;
@@ -198,9 +216,17 @@ class EventLoop {
     const closes = this._closeCallbacks.splice(0);
     for (const cb of closes) { this._runCallback(cb); await null; if (this._stopped) return; }
 
-    // Loop continuation / exit decision (§10.4).
+    // Loop continuation / exit decision (§10.4). Alive but nothing runnable
+    // (only handles/requests, or timers not yet due): sleep until the next
+    // timer or until new work calls _schedule(), instead of re-posting at once.
+    // Spinning cost 100% CPU per idle server and could starve the
+    // Atomics.waitAsync wake-ups that deliver socket data.
     if (this.alive) {
-      this._schedule();
+      const runnable = this._nextTickQueue.length || this._immediates.length ||
+        this._pending.length || this._closeCallbacks.length;
+      const nextDue = this._timers.size ? this._timers.peek().due - this.now() : Infinity;
+      if (runnable || nextDue <= SPIN_MS) this._schedule();
+      else this._sleep(Math.min(nextDue, IDLE_BACKSTOP_MS));
       return;
     }
     // Appears idle. A pending promise chain tied to a stream/async-iterator can
