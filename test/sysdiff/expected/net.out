@@ -1,0 +1,36 @@
+socket: 3
+setsockopt REUSEADDR: 0
+bind: 0
+listen: 0
+getsockname listener: 0
+listener port: 47321
+listener family: 2
+socket client: 4
+connect: 0
+accept4: 5
+accepted peer family: 2
+F_GETFD accepted (cloexec): 1
+getpeername client: 0
+peer port: 47321
+peer addr is loopback: yes
+getsockname accepted: 0
+accepted local port: 47321
+sendto: 4
+recvfrom: 4
+recvfrom data: yes
+write back: 5
+read reply: 5
+getsockopt SO_ERROR: 0
+SO_ERROR value: 0
+getsockopt SO_TYPE: 0
+SO_TYPE value: 1
+shutdown WR: 0
+read after peer shutdown (EOF): 0
+connect refused: -ECONNREFUSED
+bind in use: -EADDRINUSE
+socket bad type: -EINVAL
+recvfrom on non-socket: -ENOTSOCK
+getsockopt on non-socket: -ENOTSOCK
+socketpair AF_UNIX: 0
+socketpair write: 2
+socketpair read: 2

@@ -1,0 +1,36 @@
+gettid == getpid (single thread): yes
+sigaction SIGUSR1: 0
+kill self SIGUSR1: 0
+handler ran with: 10
+sigaction SIGUSR2: 0
+tkill self SIGUSR2: 0
+handler ran with (tkill): 12
+tgkill self SIGUSR1: 0
+handler ran with (tgkill): 10
+sigaction query: 0
+oldact is our handler: yes
+block SIGUSR1: 0
+old mask: 0x0
+kill while blocked: 0
+not delivered yet: 0
+rt_sigpending: 0
+pending set: 0x200
+unblock: 0
+delivered after unblock: 1
+query mask: 0
+mask now: 0x0
+sigprocmask bad how: -EINVAL
+ignore SIGUSR2: 0
+kill ignored: 0
+sigaction SIGKILL: -EINVAL
+sigaction SIGSTOP: -EINVAL
+sigaction 0: -EINVAL
+sigaction 65: -EINVAL
+kill bad signal: -EINVAL
+kill signal 0 (probe): 0
+kill nonexistent pid: -ESRCH
+sigaltstack set: 0
+sigaltstack get: 0
+altstack sp matches: yes
+altstack size: 16384
+sigaltstack too small: -ENOMEM

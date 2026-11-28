@@ -1,0 +1,77 @@
+mkdirat: 0
+mkdirat exists: -EEXIST
+openat creat: 3
+openat excl exists: -EEXIST
+openat missing: -ENOENT
+openat dir as file for write: -EISDIR
+write: 11
+lseek cur: 11
+lseek end: 11
+lseek negative: -EINVAL
+pread64: 5
+pread64 data: yes
+pwrite64: 5
+offset unchanged: 11
+preadv: 7
+preadv data: yes
+pwritev: 4
+size after pwritev: 15
+readv at offset: 7
+fsync: 0
+fdatasync: 0
+syncfs: 0
+sync: returned
+fsync bad fd: -EBADF
+ftruncate grow: 0
+size: 20
+pread hole: 5
+hole is zeros: yes
+ftruncate shrink: 0
+read after shrink: 4
+ftruncate negative: -EINVAL
+fstat mode: 0x81a4
+statx: 0
+statx mode: 0x81a4
+statx size: 4
+statx mask has size: yes
+statx missing: -ENOENT
+utimensat: 0
+mtime sec: 1234567890
+utimensat missing: -ENOENT
+dup: 4
+dup bad: -EBADF
+dup3 to 10: 10
+dup3 same fd: -EINVAL
+F_GETFD dup3 cloexec: 1
+F_GETFD dup: 0
+F_DUPFD_CLOEXEC >= 20: 20
+F_GETFL accmode: 2
+shared offset via dup: 2
+close dup: 0
+close twice: -EBADF
+append write: 2
+size after append: 6
+linkat: 0
+nlink: 2
+symlinkat: 0
+readlinkat: 1
+readlinkat not a link: -EINVAL
+lstat mode: 0xa1ff
+stat through link: 0x81a4
+mkdirat sub: 0
+renameat2 into sub: 0
+renameat2 dir into itself: -EINVAL
+unlinkat dir without flag: -EISDIR
+rmdir non-empty: -ENOTEMPTY
+unlinkat file: 0
+rmdir empty: 0
+openat O_DIRECTORY on file: -ENOTDIR
+faccessat ok: 0
+faccessat missing: -ENOENT
+fchmod: 0
+mode after fchmod: 0x8180
+getdents64 entries: 4
+getdents64 has a and l: yes
+getdents64 on file: -ENOTDIR
+close: 0
+read closed: -EBADF

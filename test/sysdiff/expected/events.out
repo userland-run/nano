@@ -1,0 +1,38 @@
+ignore SIGPIPE: 0
+pipe2: 0
+pipe fds: 304
+ppoll empty pipe: 1
+ppoll revents r: 0x0
+ppoll revents w: 0x4
+write pipe: 3
+ppoll readable: 1
+ppoll revents r2: 0x1
+read pipe: 3
+F_SETFL nonblock: 0
+read empty nonblock: -EAGAIN
+close write end: 0
+read after writer closed: 0
+POLLHUP after writer closed: yes
+pipe2 again: 0
+F_GETFD pipe cloexec: 1
+write without reader: -EPIPE
+ppoll timeout zero, no fds: 0
+ppoll 2ms sleep: 0
+eventfd2: 3
+eventfd write: 8
+eventfd read: 8
+eventfd value: 7
+eventfd short read: -EINVAL
+timerfd_create: 3
+timerfd_settime: 0
+timerfd read (blocks until expiry): 8
+expirations: 1
+timerfd_create bad clock: -EINVAL
+epoll_create1: 3
+epoll_ctl add: 0
+epoll_ctl add twice: -EEXIST
+epoll_pwait idle: 0
+epoll_pwait ready: 1
+epoll data: 42
+epoll events: 0x1
+epoll_ctl bad fd: -EBADF

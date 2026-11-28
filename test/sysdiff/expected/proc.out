@@ -1,0 +1,53 @@
+getpid > 0: yes
+getppid >= 0: yes
+getuid: 0
+geteuid: 0
+getgid: 0
+getegid: 0
+umask returns previous: 18
+fork returns child pid: yes
+wait4 returns child: yes
+WIFEXITED: yes
+WEXITSTATUS: 7
+child getppid/getpid sane (0 = yes): 0
+WIFSIGNALED: yes
+WTERMSIG: 15
+child wrote its own copy (0 = yes): 0
+parent copy untouched: 1
+wait4 no children: -ECHILD
+wait4 WNOHANG no children: -ECHILD
+uname: 0
+sysname: Linux
+machine: riscv64
+getrandom 64: 64
+getrandom 0: 0
+getrandom bad flags: -EINVAL
+prlimit64 NOFILE get: 0
+NOFILE soft > 0: yes
+NOFILE soft <= hard: yes
+sched_getaffinity ok: yes
+at least one cpu: yes
+sched_getaffinity tiny buf: -EINVAL
+sched_yield: 0
+set_tid_address returns tid: yes
+clock_gettime MONOTONIC: 0
+nanosleep 2ms: 0
+monotonic advanced >= 2ms: yes
+clock_gettime REALTIME: 0
+realtime after 2020: yes
+clock_gettime bad clock: -EINVAL
+nanosleep bad nsec: -EINVAL
+sysinfo: 0
+mmap anon: yes
+anon zero-filled: yes
+mremap grow: yes
+mremap keeps data: yes
+mremap growth zeroed: yes
+madvise DONTNEED: 0
+after DONTNEED page reads zero: 0
+munmap: 0
+munmap unaligned: -EINVAL
+mmap bad fd: -EBADF
+brk query > 0: yes
+brk grows: yes
+brk shrinks: yes

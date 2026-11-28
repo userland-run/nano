@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// File I/O, metadata and fd semantics vs real Linux.
+#include "sys.h"
+
+struct iovec { void *base; u64 len; };
+struct timespec { i64 sec; i64 nsec; };
+// riscv64 struct stat (asm-generic): we read st_mode @16, st_nlink @20, st_size @48.
+static u8 st[128];
+static u32 st_mode(void) { return *(u32 *)(st + 16); }
+static u32 st_nlink(void) { return *(u32 *)(st + 20); }
+static i64 st_size(void) { return *(i64 *)(st + 48); }
+// struct statx: stx_mask @0, stx_nlink @16, stx_mode @28 (u16), stx_size @40, stx_mtime @112 {sec,nsec}
+static u8 sx[256];
+
+#define D "/tmp/sd_fileio"
+
+int main(void) {
+  sc3(NR_unlinkat, AT_FDCWD, D "/a", 0);
+  sc3(NR_unlinkat, AT_FDCWD, D "/b", 0);
+  sc3(NR_unlinkat, AT_FDCWD, D "/l", 0);
+  sc3(NR_unlinkat, AT_FDCWD, D "/sub", AT_REMOVEDIR);
+  sc3(NR_unlinkat, AT_FDCWD, D, AT_REMOVEDIR);
+
+  T("mkdirat", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
+  T("mkdirat exists", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
+  i64 fd = T("openat creat", sc4(NR_openat, AT_FDCWD, D "/a", O_CREAT | O_RDWR | O_TRUNC, 0644));
+  T("openat excl exists", sc4(NR_openat, AT_FDCWD, D "/a", O_CREAT | O_EXCL | O_RDWR, 0644));
+  T("openat missing", sc3(NR_openat, AT_FDCWD, D "/nope", O_RDONLY));
+  T("openat dir as file for write", sc3(NR_openat, AT_FDCWD, D, O_WRONLY));
+  T("write", sc3(NR_write, fd, "hello world", 11));
+  T("lseek cur", sc3(NR_lseek, fd, 0, SEEK_CUR));
+  T("lseek end", sc3(NR_lseek, fd, 0, SEEK_END));
+  T("lseek negative", sc3(NR_lseek, fd, -100, SEEK_SET));
+
+  // positional I/O leaves the file offset alone
+  char buf[32] = {0};
+  T("pread64", sc4(NR_pread64, fd, buf, 5, 6));
+  B("pread64 data", mem_eq(buf, "world", 5));
+  T("pwrite64", sc4(NR_pwrite64, fd, "HELLO", 5, 0));
+  T("offset unchanged", sc3(NR_lseek, fd, 0, SEEK_CUR));
+  char a[3] = {0}, b[4] = {0};
+  struct iovec iov[2] = {{a, 3}, {b, 4}};
+  T("preadv", sc5(NR_preadv, fd, iov, 2, 2, 0));
+  B("preadv data", mem_eq(a, "LLO", 3) && mem_eq(b, " wor", 4));
+  struct iovec wv[2] = {{"ab", 2}, {"cd", 2}};
+  T("pwritev", sc5(NR_pwritev, fd, wv, 2, 11, 0));
+  T("size after pwritev", (sc2(NR_fstat, fd, st), st_size()));
+  T("readv at offset", (sc3(NR_lseek, fd, 0, SEEK_SET), sc3(NR_readv, fd, iov, 2)));
+
+  // durability calls succeed on regular files
+  T("fsync", sc1(NR_fsync, fd));
+  T("fdatasync", sc1(NR_fdatasync, fd));
+  T("syncfs", sc1(NR_syncfs, fd));
+  sc0(NR_sync);
+  S("sync", "returned");
+  T("fsync bad fd", sc1(NR_fsync, 99));
+
+  // truncate grows with zeros, shrinks
+  T("ftruncate grow", sc2(NR_ftruncate, fd, 20));
+  T("size", (sc2(NR_fstat, fd, st), st_size()));
+  T("pread hole", sc4(NR_pread64, fd, buf, 8, 15));
+  B("hole is zeros", buf[0] == 0 && buf[4] == 0);
+  T("ftruncate shrink", sc2(NR_ftruncate, fd, 4));
+  T("read after shrink", (sc3(NR_lseek, fd, 0, SEEK_SET), sc3(NR_read, fd, buf, 32)));
+  T("ftruncate negative", sc2(NR_ftruncate, fd, -1));
+
+  // fstat / statx agree
+  sc2(NR_fstat, fd, st);
+  H("fstat mode", st_mode());
+  T("statx", sc5(NR_statx, AT_FDCWD, D "/a", 0, STATX_BASIC_STATS, sx));
+  H("statx mode", *(u16 *)(sx + 28));
+  T("statx size", *(i64 *)(sx + 40));
+  B("statx mask has size", (*(u32 *)sx & 0x200) != 0);
+  T("statx missing", sc5(NR_statx, AT_FDCWD, D "/nope", 0, STATX_BASIC_STATS, sx));
+
+  // utimensat sets an exact mtime
+  struct timespec ts[2] = {{1000000000, 0}, {1234567890, 500}};
+  T("utimensat", sc4(NR_utimensat, AT_FDCWD, D "/a", ts, 0));
+  sc5(NR_statx, AT_FDCWD, D "/a", 0, STATX_BASIC_STATS, sx);
+  T("mtime sec", *(i64 *)(sx + 112));
+  T("utimensat missing", sc4(NR_utimensat, AT_FDCWD, D "/nope", ts, 0));
+
+  // dup family + descriptor flags
+  i64 d1 = T("dup", sc1(NR_dup, fd));
+  T("dup bad", sc1(NR_dup, 77));
+  T("dup3 to 10", sc3(NR_dup3, fd, 10, O_CLOEXEC));
+  T("dup3 same fd", sc3(NR_dup3, fd, fd, 0));
+  T("F_GETFD dup3 cloexec", sc3(NR_fcntl, 10, F_GETFD, 0));
+  T("F_GETFD dup", sc3(NR_fcntl, d1, F_GETFD, 0));
+  T("F_DUPFD_CLOEXEC >= 20", sc3(NR_fcntl, fd, F_DUPFD_CLOEXEC, 20));
+  T("F_GETFL accmode", sc3(NR_fcntl, fd, F_GETFL, 0) & 3);
+  T("shared offset via dup", (sc3(NR_lseek, fd, 2, SEEK_SET), sc3(NR_lseek, d1, 0, SEEK_CUR)));
+  T("close dup", sc1(NR_close, d1));
+  T("close twice", sc1(NR_close, d1));
+
+  // O_APPEND always writes at the end
+  i64 ap = sc3(NR_openat, AT_FDCWD, D "/a", O_WRONLY | O_APPEND);
+  sc3(NR_lseek, ap, 0, SEEK_SET);
+  T("append write", sc3(NR_write, ap, "zz", 2));
+  T("size after append", (sc2(NR_fstat, ap, st), st_size()));
+  sc1(NR_close, ap);
+
+  // links, renames, directories
+  T("linkat", sc5(NR_linkat, AT_FDCWD, D "/a", AT_FDCWD, D "/b", 0));
+  T("nlink", (sc4(NR_newfstatat, AT_FDCWD, D "/a", st, 0), st_nlink()));
+  T("symlinkat", sc3(NR_symlinkat, "a", AT_FDCWD, D "/l"));
+  T("readlinkat", sc4(NR_readlinkat, AT_FDCWD, D "/l", buf, 32));
+  T("readlinkat not a link", sc4(NR_readlinkat, AT_FDCWD, D "/a", buf, 32));
+  H("lstat mode", (sc4(NR_newfstatat, AT_FDCWD, D "/l", st, AT_SYMLINK_NOFOLLOW), st_mode()));
+  H("stat through link", (sc4(NR_newfstatat, AT_FDCWD, D "/l", st, 0), st_mode()));
+  T("mkdirat sub", sc3(NR_mkdirat, AT_FDCWD, D "/sub", 0700));
+  T("renameat2 into sub", sc5(NR_renameat2, AT_FDCWD, D "/b", AT_FDCWD, D "/sub/b", 0));
+  T("renameat2 dir into itself", sc5(NR_renameat2, AT_FDCWD, D "/sub", AT_FDCWD, D "/sub/x", 0));
+  T("unlinkat dir without flag", sc3(NR_unlinkat, AT_FDCWD, D "/sub", 0));
+  T("rmdir non-empty", sc3(NR_unlinkat, AT_FDCWD, D "/sub", AT_REMOVEDIR));
+  T("unlinkat file", sc3(NR_unlinkat, AT_FDCWD, D "/sub/b", 0));
+  T("rmdir empty", sc3(NR_unlinkat, AT_FDCWD, D "/sub", AT_REMOVEDIR));
+  T("openat O_DIRECTORY on file", sc3(NR_openat, AT_FDCWD, D "/a", O_RDONLY | O_DIRECTORY));
+  T("faccessat ok", sc3(NR_faccessat, AT_FDCWD, D "/a", 0));
+  T("faccessat missing", sc3(NR_faccessat, AT_FDCWD, D "/nope", 0));
+  T("fchmod", sc2(NR_fchmod, fd, 0600));
+  H("mode after fchmod", (sc2(NR_fstat, fd, st), st_mode()));
+
+  // getdents64 lists the entries (order is unspecified: count them)
+  i64 dfd = sc3(NR_openat, AT_FDCWD, D, O_RDONLY | O_DIRECTORY);
+  u8 dents[1024];
+  int n = 0, seen_a = 0, seen_l = 0;
+  for (;;) {
+    i64 r = sc3(NR_getdents64, dfd, dents, sizeof dents);
+    if (r <= 0) break;
+    for (i64 off = 0; off < r;) {
+      u16 reclen = *(u16 *)(dents + off + 16);
+      const char *name = (const char *)(dents + off + 19);
+      if (name[0] == 'a' && !name[1]) seen_a = 1;
+      if (name[0] == 'l' && !name[1]) seen_l = 1;
+      n++;
+      off += reclen;
+    }
+  }
+  T("getdents64 entries", n); // . .. a l
+  B("getdents64 has a and l", seen_a && seen_l);
+  T("getdents64 on file", sc3(NR_getdents64, fd, dents, sizeof dents));
+  sc1(NR_close, dfd);
+  T("close", sc1(NR_close, fd));
+  T("read closed", sc3(NR_read, fd, buf, 1));
+  return 0;
+}

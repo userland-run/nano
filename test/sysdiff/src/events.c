@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Pipes, readiness (ppoll/epoll), eventfd and timerfd vs real Linux.
+#include "sys.h"
+
+struct pollfd { i32 fd; i16 events; i16 revents; };
+struct timespec { i64 sec; i64 nsec; };
+struct itimerspec { struct timespec interval, value; };
+struct epoll_event { u32 events; u32 pad; u64 data; } __attribute__((packed));
+struct k_sigaction { u64 handler, flags, mask; };
+
+int main(void) {
+  // Ignore SIGPIPE so a write to a reader-less pipe returns EPIPE.
+  struct k_sigaction ign = {SIG_IGN, 0, 0};
+  T("ignore SIGPIPE", sc4(NR_rt_sigaction, SIGPIPE, &ign, 0, 8));
+
+  i32 p[2];
+  T("pipe2", sc2(NR_pipe2, p, 0));
+  T("pipe fds", p[0] * 100 + p[1]);
+  struct timespec zero = {0, 0};
+  struct pollfd pf[2] = {{p[0], POLLIN, 0}, {p[1], POLLOUT, 0}};
+  T("ppoll empty pipe", sc5(NR_ppoll, pf, 2, &zero, 0, 8));
+  H("ppoll revents r", (u16)pf[0].revents);
+  H("ppoll revents w", (u16)pf[1].revents);
+  T("write pipe", sc3(NR_write, p[1], "abc", 3));
+  pf[0].revents = pf[1].revents = 0;
+  T("ppoll readable", sc5(NR_ppoll, pf, 1, &zero, 0, 8));
+  H("ppoll revents r2", (u16)pf[0].revents);
+  char buf[16];
+  T("read pipe", sc3(NR_read, p[0], buf, 16));
+  T("F_SETFL nonblock", sc3(NR_fcntl, p[0], F_SETFL, O_NONBLOCK));
+  T("read empty nonblock", sc3(NR_read, p[0], buf, 16));
+  T("close write end", sc1(NR_close, p[1]));
+  T("read after writer closed", sc3(NR_read, p[0], buf, 16));
+  pf[0].revents = 0;
+  sc5(NR_ppoll, pf, 1, &zero, 0, 8);
+  B("POLLHUP after writer closed", (pf[0].revents & POLLHUP) != 0);
+  sc1(NR_close, p[0]);
+  T("pipe2 again", sc2(NR_pipe2, p, O_CLOEXEC));
+  T("F_GETFD pipe cloexec", sc3(NR_fcntl, p[0], F_GETFD, 0));
+  sc1(NR_close, p[0]);
+  T("write without reader", sc3(NR_write, p[1], "x", 1));
+  sc1(NR_close, p[1]);
+  T("ppoll timeout zero, no fds", sc5(NR_ppoll, 0, 0, &zero, 0, 8));
+  struct timespec shortw = {0, 2000000};
+  T("ppoll 2ms sleep", sc5(NR_ppoll, 0, 0, &shortw, 0, 8));
+
+  // eventfd: counter semantics
+  i64 efd = T("eventfd2", sc2(NR_eventfd2, 3, 0));
+  u64 v = 4;
+  T("eventfd write", sc3(NR_write, efd, &v, 8));
+  v = 0;
+  T("eventfd read", sc3(NR_read, efd, &v, 8));
+  T("eventfd value", (i64)v);
+  T("eventfd short read", sc3(NR_read, efd, &v, 4));
+  sc1(NR_close, efd);
+
+  // timerfd: a relative one-shot expires once
+  i64 tfd = T("timerfd_create", sc2(NR_timerfd_create, CLOCK_MONOTONIC, 0));
+  struct itimerspec its = {{0, 0}, {0, 3000000}};
+  T("timerfd_settime", sc4(NR_timerfd_settime, tfd, 0, &its, 0));
+  u64 exp = 0;
+  T("timerfd read (blocks until expiry)", sc3(NR_read, tfd, &exp, 8));
+  T("expirations", (i64)exp);
+  T("timerfd_create bad clock", sc2(NR_timerfd_create, 77, 0));
+  sc1(NR_close, tfd);
+
+  // epoll over a pipe
+  i64 ep = T("epoll_create1", sc1(NR_epoll_create1, 0));
+  sc2(NR_pipe2, p, 0);
+  struct epoll_event ev = {EPOLLIN, 0, 42}, out[4];
+  T("epoll_ctl add", sc4(NR_epoll_ctl, ep, EPOLL_CTL_ADD, p[0], &ev));
+  T("epoll_ctl add twice", sc4(NR_epoll_ctl, ep, EPOLL_CTL_ADD, p[0], &ev));
+  T("epoll_pwait idle", sc6(NR_epoll_pwait, ep, (i64)out, 4, 0, 0, 8));
+  sc3(NR_write, p[1], "z", 1);
+  T("epoll_pwait ready", sc6(NR_epoll_pwait, ep, (i64)out, 4, 0, 0, 8));
+  T("epoll data", (i64)out[0].data);
+  H("epoll events", out[0].events);
+  T("epoll_ctl bad fd", sc4(NR_epoll_ctl, ep, EPOLL_CTL_ADD, 99, &ev));
+  return 0;
+}

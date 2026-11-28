@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Processes, identity, limits, clocks, memory mapping vs real Linux.
+#include "sys.h"
+
+struct timespec { i64 sec; i64 nsec; };
+struct rlimit { u64 cur, max; };
+struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domain[65]; };
+
+static int wexitstatus(i32 s) { return (s >> 8) & 0xff; }
+static int wtermsig(i32 s) { return s & 0x7f; }
+static int wifexited(i32 s) { return (s & 0x7f) == 0; }
+
+static i64 fork_(void) { return sc5(NR_clone, SIGCHLD, 0, 0, 0, 0); }
+
+int main(void) {
+  i64 me = sc0(NR_getpid);
+  B("getpid > 0", me > 0);
+  B("getppid >= 0", sc0(NR_getppid) >= 0);
+  T("getuid", sc0(NR_getuid));
+  T("geteuid", sc0(NR_geteuid));
+  T("getgid", sc0(NR_getgid));
+  T("getegid", sc0(NR_getegid));
+  i64 old = sc1(NR_umask, 022);
+  T("umask returns previous", sc1(NR_umask, old));
+
+  // fork + exit status
+  i32 st = 0;
+  i64 c = fork_();
+  if (c == 0) { sc1(NR_exit_group, 7); }
+  B("fork returns child pid", c > 0);
+  i64 w = sc4(NR_wait4, c, &st, 0, 0);
+  B("wait4 returns child", w == c);
+  B("WIFEXITED", wifexited(st));
+  T("WEXITSTATUS", wexitstatus(st));
+
+  // child sees itself as a new process whose parent is us
+  c = fork_();
+  if (c == 0) {
+    i64 ok = sc0(NR_getppid) == me && sc0(NR_getpid) != me;
+    sc1(NR_exit_group, ok ? 0 : 1);
+  }
+  sc4(NR_wait4, c, &st, 0, 0);
+  T("child getppid/getpid sane (0 = yes)", wexitstatus(st));
+
+  // death by signal is reported as such
+  c = fork_();
+  if (c == 0) { sc2(NR_kill, sc0(NR_getpid), SIGTERM); for (;;) {} }
+  sc4(NR_wait4, c, &st, 0, 0);
+  B("WIFSIGNALED", !wifexited(st));
+  T("WTERMSIG", wtermsig(st));
+
+  // fork shares nothing writable: a child's store isn't seen by the parent
+  static volatile int cell = 1;
+  c = fork_();
+  if (c == 0) { cell = 99; sc1(NR_exit_group, cell == 99 ? 0 : 1); }
+  sc4(NR_wait4, c, &st, 0, 0);
+  T("child wrote its own copy (0 = yes)", wexitstatus(st));
+  T("parent copy untouched", cell);
+  T("wait4 no children", sc4(NR_wait4, -1, &st, 0, 0));
+  T("wait4 WNOHANG no children", sc4(NR_wait4, -1, &st, 1, 0));
+
+  // uname: only the stable fields
+  struct utsname u;
+  T("uname", sc1(NR_uname, &u));
+  S("sysname", u.sysname);
+  S("machine", u.machine);
+
+  // randomness
+  u8 r[64];
+  T("getrandom 64", sc3(NR_getrandom, r, 64, 0));
+  T("getrandom 0", sc3(NR_getrandom, r, 0, 0));
+  T("getrandom bad flags", sc3(NR_getrandom, r, 8, 0x100));
+
+  // limits / scheduling
+  struct rlimit rl = {0, 0};
+  T("prlimit64 NOFILE get", sc4(NR_prlimit64, 0, RLIMIT_NOFILE, 0, &rl));
+  B("NOFILE soft > 0", rl.cur > 0);
+  B("NOFILE soft <= hard", rl.cur <= rl.max);
+  u64 mask[16] = {0};
+  i64 aff = sc3(NR_sched_getaffinity, 0, sizeof mask, mask);
+  B("sched_getaffinity ok", aff > 0);
+  B("at least one cpu", mask[0] != 0);
+  T("sched_getaffinity tiny buf", sc3(NR_sched_getaffinity, 0, 1, mask));
+  T("sched_yield", sc0(NR_sched_yield));
+  // (set_robust_list isn't checked: qemu-user returns ENOSYS for it.)
+  static i32 tidw;
+  B("set_tid_address returns tid", sc1(NR_set_tid_address, &tidw) == sc0(NR_gettid));
+
+  // clocks
+  struct timespec t0, t1, d = {0, 2000000};
+  T("clock_gettime MONOTONIC", sc2(NR_clock_gettime, CLOCK_MONOTONIC, &t0));
+  T("nanosleep 2ms", sc2(NR_nanosleep, &d, 0));
+  sc2(NR_clock_gettime, CLOCK_MONOTONIC, &t1);
+  i64 dt = (t1.sec - t0.sec) * 1000000000 + (t1.nsec - t0.nsec);
+  B("monotonic advanced >= 2ms", dt >= 2000000);
+  T("clock_gettime REALTIME", sc2(NR_clock_gettime, CLOCK_REALTIME, &t0));
+  B("realtime after 2020", t0.sec > 1577836800);
+  T("clock_gettime bad clock", sc2(NR_clock_gettime, 99, &t0));
+  struct timespec bad = {0, 2000000000};
+  T("nanosleep bad nsec", sc2(NR_nanosleep, &bad, 0));
+  u8 si[128];
+  T("sysinfo", sc1(NR_sysinfo, si));
+
+  // memory: mmap / mremap / madvise / brk
+  u8 *m = (u8 *)sc6(NR_mmap, 0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  B("mmap anon", (u64)m < (u64)-4096);
+  B("anon zero-filled", m[0] == 0 && m[8191] == 0);
+  m[0] = 7; m[4096] = 9;
+  u8 *m2 = (u8 *)sc5(NR_mremap, m, 8192, 65536, MREMAP_MAYMOVE, 0);
+  B("mremap grow", (u64)m2 < (u64)-4096);
+  B("mremap keeps data", m2[0] == 7 && m2[4096] == 9);
+  B("mremap growth zeroed", m2[65535] == 0 && m2[20000] == 0);
+  T("madvise DONTNEED", sc3(NR_madvise, m2, 4096, MADV_DONTNEED));
+  T("after DONTNEED page reads zero", m2[0]);
+  T("munmap", sc2(NR_munmap, m2, 65536));
+  T("munmap unaligned", sc2(NR_munmap, (i64)m2 + 1, 4096));
+  T("mmap bad fd", sc6(NR_mmap, 0, 4096, PROT_READ, MAP_PRIVATE, 99, 0));
+  i64 b0 = sc1(NR_brk, 0);
+  B("brk query > 0", b0 > 0);
+  B("brk grows", sc1(NR_brk, b0 + 65536) == b0 + 65536);
+  ((volatile u8 *)b0)[65535] = 1;
+  B("brk shrinks", sc1(NR_brk, b0) == b0);
+  return 0;
+}
