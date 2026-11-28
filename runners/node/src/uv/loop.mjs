@@ -78,7 +78,8 @@ class EventLoop {
   refHandle() { this._refHandles++; }
   unrefHandle() { this._refHandles--; }
   refReq() { this._refReqs++; this._schedule(); }
-  unrefReq() { this._refReqs--; }
+  // Re-tick on release so an otherwise-idle loop re-evaluates liveness (exit).
+  unrefReq() { this._refReqs--; this._schedule(); }
   get alive() {
     return this._refHandles + this._refReqs + this._refTimers + this._refImmediates > 0
       || this._timers.size > 0 || this._immediates.length > 0 || this._nextTickQueue.length > 0;

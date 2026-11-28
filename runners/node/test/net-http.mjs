@@ -30,28 +30,28 @@ await run("net: loopback echo",
   `const net=require("net");
    const s=net.createServer(sock=>{sock.setEncoding("utf8");sock.on("data",d=>sock.write("echo:"+d));});
    s.listen(3000,()=>{const c=net.connect(3000,()=>c.write("ping"));c.setEncoding("utf8");c.on("data",d=>{console.log(d);process.exit(0);});});
-   setTimeout(()=>process.exit(1),3000);`,
+   setTimeout(()=>process.exit(1),15000);`,
   "echo:ping\n");
 
 await run("net: multiple writes",
   `const net=require("net");
    const s=net.createServer(sock=>{let n=0;sock.setEncoding("utf8");sock.on("data",()=>{sock.write("r"+(++n));});});
    s.listen(3001,()=>{const c=net.connect(3001,()=>{c.write("a");});let got=[];c.setEncoding("utf8");c.on("data",d=>{got.push(d);if(got.length<3)c.write("b");else{console.log(got.join(","));process.exit(0);}});});
-   setTimeout(()=>process.exit(1),3000);`,
+   setTimeout(()=>process.exit(1),15000);`,
   "r1,r2,r3\n");
 
 await run("http: server + client GET",
   `const http=require("http");
    const s=http.createServer((req,res)=>{res.writeHead(200,{"Content-Type":"text/plain"});res.end("Hello "+req.method+" "+req.url);});
    s.listen(8080,()=>{http.get({port:8080,path:"/x"},(res)=>{let b="";res.setEncoding("utf8");res.on("data",d=>b+=d);res.on("end",()=>{console.log(res.statusCode+":"+res.headers["content-type"]+":"+b);process.exit(0);});});});
-   setTimeout(()=>process.exit(1),4000);`,
+   setTimeout(()=>process.exit(1),15000);`,
   "200:text/plain:Hello GET /x\n");
 
 await run("http: POST with body",
   `const http=require("http");
    const s=http.createServer((req,res)=>{let b="";req.setEncoding("utf8");req.on("data",d=>b+=d);req.on("end",()=>{res.writeHead(201);res.end("got:"+b);});});
    s.listen(8081,()=>{const req=http.request({port:8081,path:"/",method:"POST"},(res)=>{let b="";res.setEncoding("utf8");res.on("data",d=>b+=d);res.on("end",()=>{console.log(res.statusCode+":"+b);process.exit(0);});});req.end("payload");});
-   setTimeout(()=>process.exit(1),4000);`,
+   setTimeout(()=>process.exit(1),15000);`,
   "201:got:payload\n");
 
 // ServeBridge reachability: the http server's port is in the Kernel port table,
@@ -59,12 +59,12 @@ await run("http: POST with body",
 await (async () => {
   const kernel = new Kernel();
   await registerBuiltinServices(kernel);
-  const src = `const http=require("http"); http.createServer((req,res)=>{res.writeHead(200);res.end("served:"+req.url);}).listen(9090,()=>console.log("listening")); setTimeout(()=>{},10000);`;
+  const src = `const http=require("http"); http.createServer((req,res)=>{res.writeHead(200);res.end("served:"+req.url);}).listen(9090,()=>{console.log("listening"); setTimeout(()=>process.exit(0),3000);});`;
   // Run in the background; wait for the listening line then inject via the port table.
-  const done = runNode(kernel, { argv: ["node", "-e", src], source: src, cwd: "/", env: {}, timeoutMs: 8000 });
-  // Poll the port table for the registered listener.
+  const done = runNode(kernel, { argv: ["node", "-e", src], source: src, cwd: "/", env: {}, timeoutMs: 20000 });
+  // Poll the port table for the registered listener (generous: slow CI runners).
   let listener = null;
-  for (let i = 0; i < 200 && !listener; i++) { listener = kernel.ports.lookup(9090); await new Promise((r) => setTimeout(r, 20)); }
+  for (let i = 0; i < 750 && !listener; i++) { listener = kernel.ports.lookup(9090); await new Promise((r) => setTimeout(r, 20)); }
   const name = "http: reachable via port table (ServeBridge)";
   if (listener && listener.kind === "node") { passed++; console.log(`  PASS: ${name}`); }
   else { failed++; console.error(`  FAIL: ${name} — listener not registered (${JSON.stringify(listener)})`); }

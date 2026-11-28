@@ -267,7 +267,13 @@ async function boot(ctx) {
   if (isEsmEntry(entryPath, entrySource)) {
     // ESM entries run through the blob-URL loader (async); errors surface as
     // uncaught → exit 1. The loop still runs for any pending async work.
-    runMainEsm(entrySource, entryPath).catch((e) => { writeStderr(formatUncaught(e)); doExit(1); });
+    // The pending import()/evaluation is invisible to the loop's liveness
+    // check, so hold a request open until it settles — otherwise an idle loop
+    // can exit 0 before the module body has run (observed on Node 20).
+    loop.refReq();
+    runMainEsm(entrySource, entryPath)
+      .catch((e) => { writeStderr(formatUncaught(e)); doExit(1); })
+      .finally(() => loop.unrefReq());
     loop.start();
     return waitExit();
   }
