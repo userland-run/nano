@@ -15,15 +15,18 @@ mod host;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::{Poll, Waker};
 
 use boa_engine::builtins::promise::ResolvingFunctions;
 use boa_engine::gc::GcRefCell;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::property::Attribute;
 use boa_engine::{
-    js_string, Context, Finalize, JsData, JsError, JsNativeError, JsValue, NativeFunction, Source,
-    Trace,
+    js_string, Context, Finalize, JsData, JsError, JsNativeError, JsResult, JsValue, NativeFunction,
+    Script, Source, Trace,
 };
 
 use host::{HostClock, HostHooksImpl, HostLogger};
@@ -33,8 +36,108 @@ use host::{HostClock, HostHooksImpl, HostLogger};
 // ---------------------------------------------------------------------------
 
 /// Bumped on any incompatible change to the export/import contract below.
+/// (Additive exports — `boa_set_deadline`, `boa_set_heap_limit`,
+/// `boa_heap_used`, `boa_heap_exhausted` — keep it at 1; a loader
+/// feature-detects them.)
 const ABI_VERSION: u32 = 1;
 const WRAPPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------------------------------------------------------------------
+// Default runtime limits (a context created without explicit limits)
+// ---------------------------------------------------------------------------
+
+/// Per-frame loop iterations before a (JS-uncatchable) RuntimeLimit error.
+/// Boa's own default is unlimited, so `while (true) {}` would never return.
+const DEFAULT_LOOP_ITERATIONS: u64 = 10_000_000;
+/// Call depth. Native→JS callbacks (`[].map(f)`, getters) recurse on the
+/// wasm stack, so this also bounds Rust stack use.
+const DEFAULT_RECURSION: usize = 400;
+/// Bytes the whole instance may hold live on the heap (all contexts).
+const DEFAULT_HEAP_LIMIT: usize = 256 * 1024 * 1024;
+/// "Clock cycles" between watchdog checks of a deadline-bounded script body.
+const WATCHDOG_BUDGET: u32 = 20_000;
+
+// ---------------------------------------------------------------------------
+// Heap cap — a counting global allocator
+// ---------------------------------------------------------------------------
+//
+// Boa cannot fail an allocation gracefully, so exceeding the cap aborts (a
+// wasm trap) instead of growing linear memory without bound until the HOST
+// runs out of memory. The loader treats any trap as fatal for the instance.
+// `boa_alloc` (host → engine buffers) returns null instead, which the loader
+// reports as an ordinary error.
+
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    pub static USED: AtomicUsize = AtomicUsize::new(0);
+    pub static LIMIT: AtomicUsize = AtomicUsize::new(super::DEFAULT_HEAP_LIMIT);
+    /// Set once an engine allocation was refused (the abort trap follows).
+    pub static EXHAUSTED: AtomicBool = AtomicBool::new(false);
+
+    /// Would `n` more bytes exceed the cap?
+    pub fn would_exceed(n: usize) -> bool {
+        USED.load(Relaxed).checked_add(n).is_none_or(|t| t > LIMIT.load(Relaxed))
+    }
+
+    /// Reserve `n` bytes against the cap (single-threaded wasm: no races).
+    fn reserve(n: usize) -> bool {
+        if would_exceed(n) {
+            EXHAUSTED.store(true, Relaxed);
+            return false;
+        }
+        USED.fetch_add(n, Relaxed);
+        true
+    }
+
+    pub struct Capped;
+
+    unsafe impl GlobalAlloc for Capped {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if !reserve(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            let p = System.alloc(layout);
+            if p.is_null() {
+                USED.fetch_sub(layout.size(), Relaxed);
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if !reserve(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            let p = System.alloc_zeroed(layout);
+            if p.is_null() {
+                USED.fetch_sub(layout.size(), Relaxed);
+            }
+            p
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout);
+            USED.fetch_sub(layout.size(), Relaxed);
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let old = layout.size();
+            if new_size > old && !reserve(new_size - old) {
+                return std::ptr::null_mut();
+            }
+            let p = System.realloc(ptr, layout, new_size);
+            if p.is_null() {
+                if new_size > old {
+                    USED.fetch_sub(new_size - old, Relaxed);
+                }
+            } else if new_size < old {
+                USED.fetch_sub(old - new_size, Relaxed);
+            }
+            p
+        }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: heap::Capped = heap::Capped;
 
 // ---------------------------------------------------------------------------
 // Per-context state held across host calls (GC-safe via host-defined data)
@@ -54,6 +157,9 @@ struct Pending {
     /// Settled top-level eval result envelope (`{ok, value|error}`), once known.
     #[unsafe_ignore_trace]
     result: RefCell<Option<serde_json::Value>>,
+    /// Watchdog deadline, ms since the epoch on the host clock (0 = none).
+    #[unsafe_ignore_trace]
+    deadline: Cell<f64>,
 }
 
 impl Pending {
@@ -62,27 +168,85 @@ impl Pending {
             next_id: Cell::new(1),
             map: GcRefCell::new(Vec::new()),
             result: RefCell::new(None),
+            deadline: Cell::new(0.0),
         }
     }
 }
 
+/// Has this context's watchdog deadline passed?
+pub(crate) fn deadline_passed(ctx: &Context) -> bool {
+    let deadline = ctx.get_data::<Pending>().map_or(0.0, |p| p.deadline.get());
+    deadline > 0.0 && unsafe { host::host_now_millis() } >= deadline
+}
+
 thread_local! {
     /// Live contexts keyed by the handle handed back from `boa_context_create`.
-    static CTXS: RefCell<HashMap<u32, Context>> = RefCell::new(HashMap::new());
+    /// A slot is `None` while its context is *checked out* by a running
+    /// export, so this RefCell is never borrowed across engine execution.
+    static CTXS: RefCell<HashMap<u32, Option<Context>>> = RefCell::new(HashMap::new());
     /// Next context handle (never 0; 0 is the error sentinel).
     static NEXT_CTX: Cell<u32> = const { Cell::new(1) };
 }
 
-/// Run `f` with mutable access to the context behind `handle`, or return
-/// `default` if the handle is unknown.
-fn with_ctx<R>(handle: u32, default: R, f: impl FnOnce(&mut Context) -> R) -> R {
-    CTXS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        match map.get_mut(&handle) {
-            Some(ctx) => f(ctx),
-            None => default,
+/// Why `with_ctx_or` could not run its closure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtxUnavailable {
+    /// No context with that handle (never created, or disposed).
+    Unknown,
+    /// The context is running: a host callback re-entered it.
+    Busy,
+}
+
+/// Run `f` with the context behind `handle` checked out of the registry.
+///
+/// The registry borrow is released before `f` runs, so a host callback that
+/// re-enters the engine can't hit a RefCell double-borrow panic (with
+/// `panic = "abort"`, a wasm trap): another context works normally, and the
+/// same context reports `Busy` through `otherwise`. A context disposed while
+/// checked out is dropped once `f` returns.
+fn with_ctx_or<R>(
+    handle: u32,
+    f: impl FnOnce(&mut Context) -> R,
+    otherwise: impl FnOnce(CtxUnavailable) -> R,
+) -> R {
+    let taken = CTXS.with(|cell| match cell.borrow_mut().get_mut(&handle) {
+        None => Err(CtxUnavailable::Unknown),
+        Some(slot) => slot.take().ok_or(CtxUnavailable::Busy),
+    });
+    let mut ctx = match taken {
+        Ok(ctx) => ctx,
+        Err(why) => return otherwise(why),
+    };
+    let out = f(&mut ctx);
+    let orphan = CTXS.with(|cell| match cell.borrow_mut().get_mut(&handle) {
+        Some(slot) => {
+            *slot = Some(ctx);
+            None
         }
-    })
+        None => Some(ctx),
+    });
+    drop(orphan); // outside the registry borrow
+    out
+}
+
+/// `with_ctx_or` returning `default` when the context is unknown or busy.
+fn with_ctx<R>(handle: u32, default: R, f: impl FnOnce(&mut Context) -> R) -> R {
+    with_ctx_or(handle, f, |_| default)
+}
+
+/// Error envelope for an eval-style export that could not get its context.
+fn unavailable_envelope(why: CtxUnavailable) -> String {
+    let msg = match why {
+        CtxUnavailable::Unknown => "invalid context",
+        CtxUnavailable::Busy => "re-entrant call: the engine is already running this context (a host callback called back into it)",
+    };
+    envelope(false, false, None, Some(msg.into()))
+}
+
+/// Remove (and drop) a context from the registry.
+fn remove_ctx(handle: u32) {
+    let removed = CTXS.with(|c| c.borrow_mut().remove(&handle));
+    drop(removed); // outside the registry borrow
 }
 
 // ---------------------------------------------------------------------------
@@ -95,8 +259,14 @@ fn layout(len: usize) -> std::alloc::Layout {
 }
 
 /// Allocate `len` bytes in our linear memory for the host to write into.
+/// Returns null when the heap cap (or memory) is exhausted.
 #[no_mangle]
 pub extern "C" fn boa_alloc(len: usize) -> *mut u8 {
+    // Refuse up front: a host buffer over the cap is an ordinary error for the
+    // loader, not the engine-internal exhaustion that `boa_heap_exhausted` reports.
+    if heap::would_exceed(len.max(1)) {
+        return std::ptr::null_mut();
+    }
     unsafe { std::alloc::alloc(layout(len)) }
 }
 
@@ -127,6 +297,9 @@ fn return_string(s: String) -> u64 {
         return 0;
     }
     let ptr = boa_alloc(len);
+    if ptr.is_null() {
+        return 0; // the loader reads 0 as "no result"
+    }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len) };
     pack(ptr, len)
 }
@@ -196,6 +369,11 @@ fn make_sync_fn(fn_id: u32) -> NativeFunction {
         };
         if let Some(err) = reply.get("error") {
             let msg = err.as_str().map(str::to_owned).unwrap_or_else(|| err.to_string());
+            // Past the watchdog deadline the host refuses the call: an
+            // uncatchable RuntimeLimit unwinds the whole script.
+            if reply.get("timedOut").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(JsNativeError::runtime_limit().with_message(msg).into());
+            }
             return Err(JsNativeError::typ().with_message(msg).into());
         }
         let val = reply.get("value").cloned().unwrap_or(serde_json::Value::Null);
@@ -262,6 +440,7 @@ pub extern "C" fn boa_version() -> u64 {
 
 /// Create a context. `config_json` (optional) selects WebAPIs and runtime limits:
 /// `{ "webapis": ["console","encoding","url","timers"], "limits": { "loopIterations": N, "recursion": N } }`.
+/// Limits not given default to `DEFAULT_LOOP_ITERATIONS` / `DEFAULT_RECURSION`.
 /// Returns a handle ≥ 1, or 0 on failure.
 #[no_mangle]
 pub extern "C" fn boa_context_create(config_ptr: *const u8, config_len: usize) -> u32 {
@@ -279,15 +458,18 @@ pub extern "C" fn boa_context_create(config_ptr: *const u8, config_len: usize) -
         Err(_) => return 0,
     };
 
-    // Runtime limits (bound runaway scripts).
-    if let Some(limits) = cfg.get("limits") {
-        if let Some(n) = limits.get("loopIterations").and_then(serde_json::Value::as_u64) {
-            ctx.runtime_limits_mut().set_loop_iteration_limit(n);
-        }
-        if let Some(n) = limits.get("recursion").and_then(serde_json::Value::as_u64) {
-            ctx.runtime_limits_mut().set_recursion_limit(n as usize);
-        }
-    }
+    // Runtime limits (bound runaway scripts) — safe defaults unless overridden.
+    let limit = |key: &str| {
+        cfg.get("limits")
+            .and_then(|l| l.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)
+    };
+    ctx.runtime_limits_mut()
+        .set_loop_iteration_limit(limit("loopIterations").unwrap_or(DEFAULT_LOOP_ITERATIONS));
+    ctx.runtime_limits_mut().set_recursion_limit(
+        limit("recursion").map_or(DEFAULT_RECURSION, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+    );
 
     // WebAPIs (opt-in; default to console only when unspecified).
     let has = |name: &str| -> bool {
@@ -331,16 +513,57 @@ pub extern "C" fn boa_context_create(config_ptr: *const u8, config_len: usize) -
         n.set(h.wrapping_add(1).max(1));
         h
     });
-    CTXS.with(|c| c.borrow_mut().insert(handle, ctx));
+    CTXS.with(|c| c.borrow_mut().insert(handle, Some(ctx)));
     handle
 }
 
-/// Dispose a context and free its heap.
+/// Dispose a context and free its heap. Safe from inside a host callback that
+/// is running in that very context: it is dropped once that call returns.
 #[no_mangle]
 pub extern "C" fn boa_context_dispose(ctx: u32) {
-    CTXS.with(|c| {
-        c.borrow_mut().remove(&ctx);
-    });
+    remove_ctx(ctx);
+}
+
+/// Arm (or clear, with 0) the watchdog for `ctx`: an absolute deadline in ms
+/// since the epoch on the host clock (`host_now_millis`). Past it, a script
+/// body evaluated by `boa_eval` is stopped between bytecode slices (and the
+/// context disposed), promise jobs are skipped, and sync host calls / console
+/// output fail with an uncatchable RuntimeLimit. Returns 0 if `ctx` is unknown
+/// or busy.
+#[no_mangle]
+pub extern "C" fn boa_set_deadline(ctx: u32, deadline_ms: f64) -> u32 {
+    with_ctx(ctx, 0, |ctx| match ctx.get_data::<Pending>() {
+        Some(p) => {
+            p.deadline.set(if deadline_ms.is_finite() && deadline_ms > 0.0 { deadline_ms } else { 0.0 });
+            1
+        }
+        None => 0,
+    })
+}
+
+/// Set the heap cap for the whole instance (all contexts), in bytes; 0 keeps
+/// the current cap. Returns the previous cap.
+#[no_mangle]
+pub extern "C" fn boa_set_heap_limit(bytes: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let prev = heap::LIMIT.load(Relaxed);
+    if bytes > 0 {
+        heap::LIMIT.store(bytes, Relaxed);
+    }
+    prev
+}
+
+/// Bytes currently allocated on the heap (all contexts).
+#[no_mangle]
+pub extern "C" fn boa_heap_used() -> usize {
+    heap::USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 1 once the engine had an allocation refused by the heap cap (it then traps;
+/// the loader reads this to say why). Safe to call after a trap.
+#[no_mangle]
+pub extern "C" fn boa_heap_exhausted() -> u32 {
+    u32::from(heap::EXHAUSTED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Define a plain-data global from JSON.
@@ -399,13 +622,57 @@ pub extern "C" fn boa_register_host_fn(
 #[no_mangle]
 pub extern "C" fn boa_eval(ctx: u32, source_ptr: *const u8, source_len: usize) -> u64 {
     let src = unsafe { read_str(source_ptr, source_len) }.to_owned();
-    let out = with_ctx(ctx, envelope(false, false, None, Some("invalid context".into())), |ctx| {
-        match ctx.eval(Source::from_bytes(src.as_bytes())) {
-            Err(e) => envelope(false, false, None, Some(e.to_string())),
-            Ok(value) => settle_or_pending(ctx, value),
-        }
-    });
+    let mut timed_out = false;
+    let out = with_ctx_or(
+        ctx,
+        |ctx| match eval_watched(ctx, src.as_bytes()) {
+            Watched::TimedOut => {
+                timed_out = true;
+                serde_json::json!({ "ok": false, "pending": false, "error": "script timed out", "timedOut": true })
+                    .to_string()
+            }
+            Watched::Done(Err(e)) => envelope(false, false, None, Some(e.to_string())),
+            Watched::Done(Ok(value)) => settle_or_pending(ctx, value),
+        },
+        unavailable_envelope,
+    );
+    // A script stopped mid-run leaves the VM with live frames: the context
+    // cannot be reused, so it is disposed (the envelope says `timedOut`).
+    if timed_out {
+        remove_ctx(ctx);
+    }
     return_string(out)
+}
+
+enum Watched {
+    Done(JsResult<JsValue>),
+    TimedOut,
+}
+
+/// Evaluate a script. With a watchdog deadline armed the body runs on Boa's
+/// budgeted evaluator, polled here with a no-op waker: every WATCHDOG_BUDGET
+/// "clock cycles" it yields and the deadline is checked. Code the body runs
+/// inside a native call (a `[].map` callback, a getter) runs to completion
+/// within one slice — that is bounded by the loop/recursion limits instead.
+fn eval_watched(ctx: &mut Context, src: &[u8]) -> Watched {
+    let deadline = ctx.get_data::<Pending>().map_or(0.0, |p| p.deadline.get());
+    if deadline <= 0.0 {
+        return Watched::Done(ctx.eval(Source::from_bytes(src)));
+    }
+    let script = match Script::parse(Source::from_bytes(src), None, ctx) {
+        Ok(s) => s,
+        Err(e) => return Watched::Done(Err(e)),
+    };
+    let mut fut = pin!(script.evaluate_async_with_budget(ctx, WATCHDOG_BUDGET));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
+            return Watched::Done(r);
+        }
+        if unsafe { host::host_now_millis() } >= deadline {
+            return Watched::TimedOut;
+        }
+    }
 }
 
 /// If `value` is a promise, attach result handlers and report `pending`;
@@ -435,7 +702,7 @@ pub extern "C" fn boa_eval_module(
 ) -> u64 {
     let src = unsafe { read_str(source_ptr, source_len) }.to_owned();
     let specifier = unsafe { read_str(specifier_ptr, specifier_len) }.to_owned();
-    let out = with_ctx(ctx, envelope(false, false, None, Some("invalid context".into())), |ctx| {
+    let out = with_ctx_or(ctx, |ctx| {
         let path = std::path::Path::new(if specifier.is_empty() { "<script>" } else { specifier.as_str() });
         let module = match boa_engine::Module::parse(Source::from_bytes(src.as_bytes()).with_path(path), None, ctx) {
             Ok(m) => m,
@@ -446,7 +713,7 @@ pub extern "C" fn boa_eval_module(
         let on_r = make_result_handler(false).to_js_function(ctx.realm());
         promise.then(Some(on_f), Some(on_r), ctx);
         envelope(true, true, None, None)
-    });
+    }, unavailable_envelope);
     return_string(out)
 }
 

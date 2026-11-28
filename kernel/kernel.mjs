@@ -63,15 +63,23 @@ class Kernel {
 
   /**
    * Register an execution context as a Kernel process (spec §7.1).
-   * Default caps by kind: vm-init/vm/node → trusted-dev (current behavior
-   * unchanged), boa → deny-by-default. Attenuation is enforced by the table.
+   * Requested caps default by kind: vm-init/vm/node → trusted-dev (current
+   * behavior unchanged), boa → deny-by-default. The child gets the requested
+   * caps INTERSECTED with its parent's, so it never holds more than the
+   * parent (a restricted parent's default-caps child inherits the
+   * restrictions instead of asking for trusted-dev). The table re-verifies.
+   * Stdio pipe ids in `spec.stdio` are handed to the new process.
    * @returns {import("./types.d.mts").Process}
    */
   registerProcess(spec) {
-    const caps =
+    const requested =
       spec.caps ??
       (spec.kind === "boa" ? this.profiles.boaDefault() : this.profiles.trustedDev());
-    return this.proc.register({ ...spec, caps });
+    const parent = this.proc.get(spec.ppid ?? 1);
+    const caps = parent ? this.caps.capsIntersect(requested, parent.caps) : requested;
+    const proc = this.proc.register({ ...spec, caps });
+    for (const id of proc.stdio) if (typeof id === "number") this.pipes.grant(id, proc.pid);
+    return proc;
   }
 
   /**

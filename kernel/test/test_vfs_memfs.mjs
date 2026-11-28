@@ -206,6 +206,49 @@ test("ftruncate works on open fds", () => {
 });
 
 // ============================================================
+// loadTarGz: corrupt input rejects, never an unhandled rejection
+// ============================================================
+
+{
+  current = "loadTarGz on corrupt gzip rejects (no unhandled rejection)";
+  const before = failed;
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const fs = new MemFS();
+    let threw = null;
+    try {
+      await fs.loadTarGz(new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    } catch (e) {
+      threw = e;
+    }
+    assert(threw !== null, "corrupt archive rejects the loadTarGz call");
+    // A valid archive still loads afterwards.
+    const tar = new Uint8Array(1024 + 512 * 2);
+    tar.set(text("ok.txt"), 0);
+    tar.set(text("0000644\0"), 100);
+    tar.set(text("00000000003\0"), 124);
+    tar[156] = 0x30; // regular file
+    tar.set(text("hi\n"), 512);
+    const gz = new Uint8Array(await new Response(new Blob([tar]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+    await fs.loadTarGz(gz);
+    assertEqual(fs.resolve("/ok.txt")?.size, 3, "valid archive loads after a corrupt one");
+    await new Promise((r) => setTimeout(r, 20)); // let any stray rejection surface
+    assertEqual(unhandled.length, 0, "unhandled rejections");
+  } catch (e) {
+    failed++;
+    console.error(`  FAIL: ${current} - threw ${e.message}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  if (failed === before) {
+    passed++;
+    console.log(`  PASS: ${current}`);
+  }
+}
+
+// ============================================================
 // Summary
 // ============================================================
 

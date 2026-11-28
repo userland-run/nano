@@ -70,6 +70,24 @@ async function main() {
   );
   eq(combined, true, "script lists VM directory entries");
 
+  // WS-1.16: scripting goes through the kernel's caps + scopes, against the
+  // VM's real MemFS (symlinks resolved by the kernel's realpath).
+  vm.addFile("/secret/key.txt", "s3cret\n");
+  vm._memfs.createSymlink("/data/escape", "/secret");
+  const denied = async (src, opts) => {
+    try { await vm.script(src, opts); return "allowed"; } catch (e) { return /ERR_CAP_DENIED|outside fs scopes/.test(e.message) ? "denied" : `other: ${e.message}`; }
+  };
+  const scoped = { expose: { fs: "readonly", scopes: ["/data"] } };
+  eq(await vm.script(`nano.fs.readText("/data/hello.txt").trim()`, scoped), "hi from memfs", "in-scope read");
+  eq(await denied(`nano.fs.readText("/secret/key.txt")`, scoped), "denied", "out-of-scope read denied");
+  eq(await denied(`nano.fs.readText("/data/../secret/key.txt")`, scoped), "denied", "'..' escape denied");
+  eq(await denied(`nano.fs.readText("/data/escape/key.txt")`, scoped), "denied", "symlink escape denied");
+  eq(await denied(`nano.fs.readText("/secret/key.txt")`, { caps: { fs: { mode: "readonly", scopes: ["/data"] } } }), "denied", "kernel caps option");
+
+  // A runtime that trapped is replaced on the next scripting() call.
+  try { await vm.script("[".repeat(5000) + "]".repeat(5000)); } catch { /* traps the runtime */ }
+  eq(await vm.script("6 * 7"), 42, "a trapped boa runtime is reloaded");
+
   console.log(`\nBoa↔VM integration: ${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 }

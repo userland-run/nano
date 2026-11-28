@@ -9,6 +9,7 @@
 // (sab-channel.mjs). Every opcode has identical request/response schemas on
 // all transports.
 
+import { fetchPolicyFromCaps } from "../net/fetch-bridge.mjs";
 import { ERRNO, KernelError } from "../errno.mjs";
 import { OP, OP_NAMES } from "./opcodes.mjs";
 import { checkCap } from "../caps/caps.mjs";
@@ -35,6 +36,12 @@ class SyscallBusHub {
   }
 
   sendEvent(pid, ev, transfers) {
+    // A loopback connection hands its crossed pipes to the listener (also
+    // when a host-side embedder injects the connection directly).
+    if (ev?.ev === "connection") {
+      this.kernel.pipes.grant(ev.readPipe, pid);
+      this.kernel.pipes.grant(ev.writePipe, pid);
+    }
     const sink = this._eventSinks.get(pid);
     if (sink) sink(ev, transfers);
   }
@@ -42,6 +49,7 @@ class SyscallBusHub {
   /** Drop all state owned by an exited/disconnected process. */
   releaseProcess(pid) {
     this._eventSinks.delete(pid);
+    this.kernel.vfs.closeAllFor(pid);
     for (const [watchId, w] of this._watches) {
       if (w.pid === pid) {
         this.kernel.vfs.watch.unwatch(w.registryId);
@@ -74,9 +82,17 @@ class SyscallBusHub {
     if (!handler) {
       throw new KernelError(ERRNO.ENOSYS, undefined, `${OP_NAMES[op] ?? op} not implemented`);
     }
-    checkCap(op, args, proc.caps);
+    // The VFS lets fs scope checks see symlink-resolved paths.
+    checkCap(op, args, proc.caps, this.kernel.vfs);
     return handler(proc, args ?? {});
   }
+}
+
+/** Pipe `id` if `proc` holds it (handed to it at create/spawn/connect), else EBADF. */
+function heldPipe(hub, proc, id) {
+  const pipe = hub.kernel.pipes.getFor(id, proc.pid);
+  if (!pipe) throw new KernelError(ERRNO.EBADF, undefined, "pipe not held by caller");
+  return pipe;
 }
 
 function buildHandlers(hub) {
@@ -85,16 +101,17 @@ function buildHandlers(hub) {
   const h = new Map();
 
   // --- fs.* ---
-  h.set(OP["fs.open"], (p, a) => ({ fd: vfs().open(a.path, a.flags ?? 0, a.mode ?? 0o644) }));
-  h.set(OP["fs.close"], (p, a) => (vfs().close(a.fd), {}));
+  // fds live in the caller's own table (vfs.mjs): another pid's fd is EBADF.
+  h.set(OP["fs.open"], (p, a) => ({ fd: vfs().open(a.path, a.flags ?? 0, a.mode ?? 0o644, p.pid) }));
+  h.set(OP["fs.close"], (p, a) => (vfs().close(a.fd, p.pid), {}));
   h.set(OP["fs.read"], (p, a) => {
     const buf = new Uint8Array(a.len);
-    const bytes = vfs().read(a.fd, buf, 0, a.len, a.pos ?? 0);
+    const bytes = vfs().read(a.fd, buf, 0, a.len, a.pos ?? 0, p.pid);
     // Transfer just the filled prefix; the plane transfers the buffer.
     return { bytes, data: buf.buffer.slice(0, bytes) };
   });
   h.set(OP["fs.write"], (p, a) => ({
-    bytes: vfs().write(a.fd, new Uint8Array(a.data), a.pos ?? 0),
+    bytes: vfs().write(a.fd, new Uint8Array(a.data), a.pos ?? 0, p.pid),
   }));
   h.set(OP["fs.stat"], (p, a) => vfs().stat(a.path, true));
   h.set(OP["fs.lstat"], (p, a) => vfs().stat(a.path, false));
@@ -150,7 +167,10 @@ function buildHandlers(hub) {
     if (!listener) throw new KernelError(ERRNO.ECONNREFUSED, undefined, `no listener on ${a.port}`);
     const c2s = hub.kernel.pipes.create(); // connector → server
     const s2c = hub.kernel.pipes.create(); // server → connector
-    // Tell the listener a connection arrived (server side reads c2s, writes s2c).
+    hub.kernel.pipes.grant(c2s.id, p.pid);
+    hub.kernel.pipes.grant(s2c.id, p.pid);
+    // Tell the listener a connection arrived (server side reads c2s, writes s2c);
+    // sendEvent hands both pipes to the listener.
     hub.sendEvent(listener.ownerPid, {
       ev: "connection", port: a.port, readPipe: c2s.id, writePipe: s2c.id, remotePort: 0,
     });
@@ -158,7 +178,8 @@ function buildHandlers(hub) {
     return { readPipe: s2c.id, writePipe: c2s.id, localPort: a.port };
   });
   h.set(OP["net.fetch_open"], async (p, a) => {
-    const st = await hub.kernel.fetchBridge.open(a);
+    // The caller's caps bound every redirect hop and the LLM origin, not just the first URL.
+    const st = await hub.kernel.fetchBridge.open(a, fetchPolicyFromCaps(p.caps));
     const streamId = hub._nextStreamId++;
     hub._netStreams.set(streamId, { pid: p.pid, st });
     return { streamId };
@@ -167,7 +188,7 @@ function buildHandlers(hub) {
   // device speaks, so a nodert /dev/__net__ device + the nano-net-proxy work
   // unchanged (incl. nanoinfer.internal → the LLM bridge).
   h.set(OP["net.fetch_open_raw"], async (p, a) => {
-    const st = await hub.kernel.fetchBridge.openFromRawRequest(new Uint8Array(a.data));
+    const st = await hub.kernel.fetchBridge.openFromRawRequest(new Uint8Array(a.data), fetchPolicyFromCaps(p.caps));
     const streamId = hub._nextStreamId++;
     hub._netStreams.set(streamId, { pid: p.pid, st });
     return { streamId };
@@ -214,8 +235,26 @@ function buildHandlers(hub) {
     return {};
   });
   h.set(OP["proc.waitpid"], async (p, a) => hub.kernel.proc.waitpid(a.pid, p.pid));
-  h.set(OP["proc.kill"], (p, a) => (hub.kernel.signals.kill(a.pid, a.signal ?? "SIGTERM"), {}));
-  h.set(OP["proc.pipe"], () => ({ pipeId: hub.kernel.pipes.create().id }));
+  // kill(2) permission (spec §7.3/§7.4): a process may signal itself and its
+  // own subtree (descendants, e.g. child.kill() / worker.terminate()), the way
+  // a Unix job owner can. Unrelated pids (siblings, ancestors, other
+  // sessions) need the explicit `signal: "any"` capability, which no profile
+  // grants by default (caps/profiles.mjs). A pid that isn't running stays
+  // ESRCH, as before.
+  h.set(OP["proc.kill"], (p, a) => {
+    const target = hub.kernel.proc.get(a.pid);
+    if (target && target.state === "running" && p.caps.signal !== "any" &&
+        !hub.kernel.proc.isSelfOrDescendant(a.pid, p.pid)) {
+      throw KernelError.capDenied("signal", `pid ${a.pid} is not the caller or its descendant`);
+    }
+    hub.kernel.signals.kill(a.pid, a.signal ?? "SIGTERM");
+    return {};
+  });
+  h.set(OP["proc.pipe"], (p) => {
+    const pipe = hub.kernel.pipes.create();
+    hub.kernel.pipes.grant(pipe.id, p.pid);
+    return { pipeId: pipe.id };
+  });
 
   // stdio: fd 0/1/2 → the process's stdio pipe ids (wired at spawn).
   h.set(OP["proc.stdio_write"], (p, a) => {
@@ -239,16 +278,15 @@ function buildHandlers(hub) {
       await pipe.waitReadable();
     }
   });
+  // Pipe ids are guessable small integers: only a holder may use one.
   h.set(OP["proc.pipe_write"], (p, a) => {
-    const pipe = hub.kernel.pipes.get(a.pipeId);
-    if (!pipe) throw new KernelError(ERRNO.EBADF, undefined, "pipe gone");
+    const pipe = heldPipe(hub, p, a.pipeId);
     const bytes = new Uint8Array(a.data);
     pipe.write(bytes);
     return { bytes: bytes.length };
   });
   h.set(OP["proc.pipe_read"], async (p, a) => {
-    const pipe = hub.kernel.pipes.get(a.pipeId);
-    if (!pipe) throw new KernelError(ERRNO.EBADF, undefined, "pipe gone");
+    const pipe = heldPipe(hub, p, a.pipeId);
     for (;;) {
       const r = pipe.read(a.len ?? 65536);
       if (r === "eof") return { bytes: 0, eof: true };
@@ -257,8 +295,8 @@ function buildHandlers(hub) {
     }
   });
   h.set(OP["proc.pipe_close"], (p, a) => {
-    const pipe = hub.kernel.pipes.get(a.pipeId);
-    if (pipe) pipe.closeWrite();
+    // Closing an already-destroyed pipe stays a no-op; someone else's is EBADF.
+    if (hub.kernel.pipes.get(a.pipeId)) heldPipe(hub, p, a.pipeId).closeWrite();
     return {};
   });
   h.set(OP["proc.spawn"], async (p, a) => {
@@ -271,7 +309,7 @@ function buildHandlers(hub) {
     if (!delegate) {
       throw new KernelError(ERRNO.ENOSYS, undefined, `no ${tier} spawn delegate registered`);
     }
-    return delegate({
+    const res = await delegate({
       parent: p,
       argv: a.argv ?? [],
       cwd: a.cwd ?? p.cwd,
@@ -285,6 +323,16 @@ function buildHandlers(hub) {
       isWorker: !!a.isWorker,
       workerData: a.workerData,
     });
+    // Hand the child's stdio + IPC pipes to the parent (it drains / feeds
+    // them) and to the child (the IPC pair is the same two pipes, crossed).
+    if (res && typeof res.pid === "number") {
+      for (const id of [res.stdin, res.stdout, res.stderr, res.ipcWrite, res.ipcRead]) {
+        if (typeof id !== "number") continue;
+        hub.kernel.pipes.grant(id, p.pid);
+        hub.kernel.pipes.grant(id, res.pid);
+      }
+    }
+    return res;
   });
 
   // --- svc.* (spec §13) ---

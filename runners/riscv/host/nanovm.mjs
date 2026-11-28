@@ -325,9 +325,13 @@ class NanoVM {
         chunks.push(value);
       }
     })();
-    writer.write(compressed);
-    writer.close();
+    // On corrupt input the write side rejects too: chain + observe it (a
+    // floating write()/close() promise is an unhandled rejection, which kills
+    // a Node host); the read side's error is what the caller sees.
+    const writing = writer.write(compressed).then(() => writer.close());
+    writing.catch(() => {});
     await readAll;
+    await writing;
     const totalLen = chunks.reduce((a, c) => a + c.length, 0);
     const result = new Uint8Array(totalLen);
     let off = 0;
@@ -467,7 +471,8 @@ class NanoVM {
    *
    * @param {Object} [opts]
    * @param {string|ArrayBuffer|Uint8Array} [opts.wasm] - boa.wasm source (defaults to NanoVM.create({boaWasm}))
-   * @param {Object} [opts.expose] - capabilities: { fs:"none"|"readonly"|"readwrite", run, node }
+   * @param {Object} [opts.expose] - capabilities: { fs:"none"|"readonly"|"readwrite", scopes?, run, node, catalog }
+   * @param {Object} [opts.caps] - kernel Capabilities for the script (overrides expose; bounded by this VM's)
    * @param {string} [opts.globalName] - bridge global name (default "nano")
    * @param {Object} [opts.env] - read-only key/value bag injected as `<global>.env`
    * @param {Object} [opts.limits] - { loopIterations, recursion }
@@ -479,7 +484,8 @@ class NanoVM {
     if (!wasm) {
       throw new Error("NanoVM.scripting: provide boa.wasm via opts.wasm or NanoVM.create({ boaWasm })");
     }
-    if (!this._boa) {
+    // A runtime that trapped (heap cap, stack exhaustion) is unusable: reload.
+    if (!this._boa || this._boa.trapped) {
       const { BoaRuntime } = await import("../../boa/host/boa.mjs");
       this._boa = await BoaRuntime.load(wasm);
     }
@@ -520,7 +526,13 @@ class NanoVM {
     return this._catalogInstaller.install(ref, opts);
   }
 
-  /** Host driver mapping the Boa bridge onto this VM's MemFS + run/node + catalog. */
+  /**
+   * Host driver mapping the Boa bridge onto this VM's MemFS + run/node + catalog.
+   * The bridge enforces the script's kernel capabilities (kernel/caps checkCap)
+   * using what this driver states: `caps` (the VM process's — a script can't
+   * exceed them), `route` (the tier a command resolves to) and `fs.realpath`
+   * (symlink targets are scope-checked too).
+   */
   _scriptingHost() {
     const vm = this;
     const needCatalog = () => {
@@ -528,7 +540,13 @@ class NanoVM {
       return vm._catalogInstaller;
     };
     return {
+      caps: vm._process ? vm._process.caps : undefined,
+      route: (argv) => (vm._kernel ? vm._kernel.router.route(argv).tier : "vm"),
       fs: {
+        realpath: (p) => {
+          const r = vm._memfs.realpath(p);
+          return typeof r === "string" ? r : null;
+        },
         readText: (p) => vm.readFileString(p),
         readFile: (p) => {
           const node = vm._memfs.resolve(p);
@@ -538,7 +556,15 @@ class NanoVM {
         exists: (p) => !!vm._memfs.resolve(p),
         writeFile: (p, bytes) => vm.addFile(p, bytes),
       },
-      run: (command) => vm.run(command),
+      // A command the kernel routes to another tier (e.g. a wasm-app) runs
+      // with the SCRIPT's capabilities, not the VM's (the bridge has already
+      // checked spawn for that tier). VM commands run as the trusted guest.
+      run: (command, { caps } = {}) => {
+        const argv = String(command).trim().split(/\s+/);
+        const foreign = caps ? vm._routeForeign(argv) : null;
+        if (foreign) return vm._runRouted((req) => foreign({ ...req, caps }), argv, {});
+        return vm.run(command);
+      },
       node: (args) => vm.node(...(Array.isArray(args) ? args : [args])),
       log: (...a) => console.log(...a),
       // Catalog: a script can load apps on demand (async; the Boa bridge supports

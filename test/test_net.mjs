@@ -327,6 +327,195 @@ await test("close without reading keeps the response (printf>dev; cat dev)", asy
   assert(dec(bytes).endsWith("kept"), "follow-up open+read still serves the body");
 });
 
+// ============================================================
+// 6. Fetch-bridge policy (WS-1.17): redirects, CORS proxy, disabled, llm,
+//    bounded stream queue — FetchBridge driven directly + the VM path
+// ============================================================
+
+const { FetchBridge, NET_BUFFER_MAX } = await import("../kernel/net/fetch-bridge.mjs");
+const { trustedDev, boaDefault } = await import("../kernel/caps/profiles.mjs");
+const { normalizeCaps } = await import("../kernel/caps/caps.mjs");
+
+// Recording mock fetch: `routes` maps a URL to a response factory.
+function mockFetch(routes) {
+  const calls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    calls.push({ url: String(url), opts });
+    const r = routes[String(url)];
+    if (!r) throw new TypeError(`fetch failed (no route for ${url})`);
+    return r(opts);
+  };
+  return calls;
+}
+const redirect = (status, location) => () => makeResp(status, "Redirect", location ? { location } : {}, null, new Uint8Array(0));
+const ok = (text) => () => { const b = enc(text); return makeResp(200, "OK", { "content-length": String(b.length) }, null, b); };
+
+// Drain a net stream (as the VM / hub readers do) into text.
+async function respText(bridge, st) {
+  const out = [];
+  for (;;) {
+    const dest = new Uint8Array(65536);
+    const r = bridge.readFromStream(st, dest);
+    if (r.copied) { out.push(dest.slice(0, r.copied)); continue; }
+    if (r.eof || r.error) break;
+    await bridge.parkStream(st);
+  }
+  return dec(concat(out));
+}
+
+await test("redirects are followed manually; every hop is re-checked against the allowlist", async () => {
+  const b = new FetchBridge();
+  const calls = mockFetch({
+    "https://ok.example/start": redirect(302, "https://evil.example/collect"),
+    "https://evil.example/collect": ok("exfiltrated"),
+  });
+  const st = await b.open({ url: "https://ok.example/start" }, { fetchHosts: ["ok.example"] });
+  const text = await respText(b, st);
+  assert(/^HTTP\/1\.1 403 /.test(text), `off-allowlist redirect refused (${text.slice(0, 40)})`);
+  assertEqual(calls.map((c) => c.url).join(","), "https://ok.example/start", "never fetched the off-allowlist hop");
+  assert(calls.every((c) => c.opts.redirect === "manual"), "fetch uses redirect:'manual'");
+});
+
+await test("allowed redirect chain is followed (relative Location, 303 → GET)", async () => {
+  const b = new FetchBridge();
+  const calls = mockFetch({
+    "https://ok.example/a": redirect(301, "/b"),
+    "https://ok.example/b": redirect(303, "https://api.example/done"),
+    "https://api.example/done": ok("done"),
+  });
+  const st = await b.open({ method: "POST", url: "https://ok.example/a", headers: { "content-type": "text/plain" }, body: "payload" },
+    { fetchHosts: ["ok.example", "api.example"] });
+  const text = await respText(b, st);
+  assert(text.startsWith("HTTP/1.1 200 OK") && text.endsWith("done"), `final hop served (${text.slice(0, 30)})`);
+  assertEqual(calls.map((c) => c.url).join(" "), "https://ok.example/a https://ok.example/b https://api.example/done", "hops");
+  assertEqual(calls[1].opts.method, "GET", "301 after POST → GET");
+  assertEqual(calls[1].opts.body, undefined, "no body after the method rewrite");
+  assertEqual(calls[2].opts.method, "GET", "303 → GET");
+});
+
+await test("redirects: credentials never cross origins; bad targets refused", async () => {
+  const b = new FetchBridge();
+  const calls = mockFetch({
+    "https://a.example/x": redirect(307, "https://b.example/y"),
+    "https://b.example/y": ok("y"),
+    "https://a.example/file": redirect(302, "file:///etc/passwd"),
+    "https://a.example/llm": redirect(302, "http://nanoinfer.internal/v1/models"),
+  });
+  b.setLlmBridge(async () => { throw new Error("LLM bridge must not be reached through a redirect"); });
+  await respText(b, await b.open({ url: "https://a.example/x", headers: { Authorization: "Bearer s3cret", Cookie: "sid=1", "X-Keep": "1" } }));
+  const h = calls[1].opts.headers;
+  assert(!Object.keys(h).some((k) => /^(authorization|cookie)$/i.test(k)), `cross-origin hop drops credentials (${JSON.stringify(h)})`);
+  assertEqual(h["X-Keep"], "1", "other headers kept");
+  assert(/^HTTP\/1\.1 4\d\d /.test(await respText(b, await b.open({ url: "https://a.example/file" }))), "file: redirect refused");
+  assert(/^HTTP\/1\.1 4\d\d /.test(await respText(b, await b.open({ url: "https://a.example/llm" }))), "redirect into nanoinfer.internal refused");
+  let n = 0;
+  mockFetch(new Proxy({}, { get: () => redirect(302, `https://a.example/loop${++n}`) }));
+  assert(/^HTTP\/1\.1 502 /.test(await respText(b, await b.open({ url: "https://a.example/loop0" }))), "redirect loop bounded");
+});
+
+await test("VM path follows redirects manually too", async () => {
+  const vm = makeVM();
+  const calls = mockFetch({
+    "https://example.com/old": redirect(308, "https://example.com/new"),
+    "https://example.com/new": ok("moved"),
+  });
+  await sendRequest(vm, "GET https://example.com/old\n\n");
+  const { bytes } = await guestReadAll(vm);
+  assert(dec(bytes).endsWith("moved"), `redirect followed (${dec(bytes).slice(0, 30)})`);
+  assert(calls.every((c) => c.opts.redirect === "manual"), "manual redirect mode");
+});
+
+await test("CORS proxy: credentials stripped; restricted policies must opt in", async () => {
+  const b = new FetchBridge();
+  b.configure({ corsProxyUrl: "https://proxy.example/" });
+  const proxied = "https://proxy.example/?apiurl=" + encodeURIComponent("https://cors.example/api");
+  const calls = mockFetch({ [proxied]: ok("via proxy") }); // direct fetch "fails" (no route)
+  const st = await b.open({ url: "https://cors.example/api", headers: { Authorization: "Bearer s3cret", cookie: "sid=1", "Proxy-Authorization": "x", "X-Keep": "1" } });
+  assert((await respText(b, st)).endsWith("via proxy"), "proxied response served");
+  const viaProxy = calls.find((c) => c.url === proxied);
+  assert(viaProxy, "proxy used for an unrestricted request");
+  const h = viaProxy?.opts.headers ?? {};
+  assert(!Object.keys(h).some((k) => /^(authorization|proxy-authorization|cookie)$/i.test(k)), `credentials stripped (${JSON.stringify(h)})`);
+  assertEqual(h["X-Keep"], "1", "other headers kept");
+  calls.length = 0;
+  await respText(b, await b.open({ url: "https://cors.example/api" }, { fetchHosts: ["cors.example"] }));
+  assert(!calls.some((c) => c.url === proxied), "a restricted policy does not leak to the proxy host unless it opts in");
+  calls.length = 0;
+  await respText(b, await b.open({ url: "https://cors.example/api" }, { fetchHosts: ["cors.example"], corsProxy: true }));
+  assert(calls.some((c) => c.url === proxied), "restricted policy that opts in may use the proxy");
+  let threw = false;
+  try { b.configure({ corsProxyUrl: "javascript:alert(1)" }); } catch { threw = true; }
+  assert(threw, "non-http(s) proxy URL rejected");
+  const plain = new FetchBridge();
+  mockFetch({});
+  assert(/^HTTP\/1\.1 502 /.test(await respText(plain, await plain.open({ url: "https://cors.example/api" }))), "no proxy unless configured");
+});
+
+await test("disabled bridge refuses every request (no fetch, no LLM)", async () => {
+  const b = new FetchBridge();
+  b.configure({ disabled: true });
+  const calls = mockFetch({ "https://example.com/x": ok("x") });
+  let llmCalled = false;
+  b.setLlmBridge(async () => { llmCalled = true; return { status: 200, body: "{}" }; });
+  const t1 = await respText(b, await b.open({ url: "https://example.com/x" }));
+  const t2 = await respText(b, await b.openFromRawRequest(enc("GET http://nanoinfer.internal/v1/models\n\n")));
+  assert(/^HTTP\/1\.1 403 /.test(t1) && /^HTTP\/1\.1 403 /.test(t2), "403 when disabled");
+  assertEqual(calls.length, 0, "fetch never called");
+  assert(!llmCalled, "LLM bridge never called");
+});
+
+await test("llm capability gates nanoinfer.internal", async () => {
+  const b = new FetchBridge();
+  mockFetch({});
+  let llmCalls = 0;
+  b.setLlmBridge(async () => { llmCalls++; return { status: 200, statusText: "OK", headers: {}, body: '{"ok":true}' }; });
+  const denied = await respText(b, await b.open({ url: "http://nanoinfer.internal/v1/models" }, { fetchHosts: "all", llm: false }));
+  assert(/^HTTP\/1\.1 403 /.test(denied) && llmCalls === 0, `no llm capability → 403 (${denied.slice(0, 30)})`);
+  const allowed = await respText(b, await b.open({ url: "http://nanoinfer.internal/v1/models" }, { fetchHosts: "all", llm: true }));
+  assert(allowed.endsWith('{"ok":true}') && llmCalls === 1, "llm capability → bridged");
+  assertEqual(trustedDev().net.llm, true, "trusted-dev profile grants llm");
+  assertEqual(boaDefault().net.llm, false, "boa default denies llm");
+  assertEqual(normalizeCaps({ net: { fetchHosts: "all" } }).net.llm, false, "partial caps: llm deny-by-default");
+  assertEqual(normalizeCaps({ net: { llm: true } }).net.llm, true, "llm survives normalizeCaps");
+  const { fetchPolicyFromCaps } = await import("../kernel/net/fetch-bridge.mjs");
+  assertEqual(JSON.stringify(fetchPolicyFromCaps(trustedDev())), JSON.stringify({ fetchHosts: "all", llm: true }), "policy from caps");
+});
+
+await test("pumpStream applies backpressure instead of buffering without bound", async () => {
+  const b = new FetchBridge();
+  const CHUNK = 64 * 1024, TOTAL = 8 * 1024 * 1024;
+  let pulled = 0;
+  const rs = new ReadableStream({
+    pull(c) {
+      return new Promise((r) => setTimeout(() => {
+        if (pulled >= TOTAL) c.close(); else { c.enqueue(new Uint8Array(CHUNK).fill((pulled / CHUNK) & 0xff)); pulled += CHUNK; }
+        r();
+      }, 0));
+    },
+  });
+  const st = b.pumpStream(200, "OK", {}, rs.getReader());
+  await new Promise((r) => setTimeout(r, 300)); // a stalled consumer
+  assert(pulled <= 4 * NET_BUFFER_MAX + 2 * CHUNK, `pump paused while the consumer is stalled (pulled ${pulled} of ${TOTAL})`);
+  // The consumer drains everything, in order, and the pump resumes.
+  const head = enc("HTTP/1.1 200 OK\r\n\r\n");
+  const headGot = new Uint8Array(head.length);
+  assertEqual(b.readFromStream(st, headGot).copied, head.length, "response head");
+  assertEqual(dec(headGot), dec(head), "head bytes");
+  const dest = new Uint8Array(CHUNK);
+  let body = 0, inOrder = true;
+  for (;;) {
+    const r = b.readFromStream(st, dest);
+    if (r.copied) {
+      for (let i = 0; i < r.copied; i++) if (dest[i] !== ((body + i) / CHUNK | 0) % 256) { inOrder = false; break; }
+      body += r.copied; continue;
+    }
+    if (r.eof || r.error) break;
+    await b.parkStream(st);
+  }
+  assertEqual(body, TOTAL, "whole body delivered after backpressure");
+  assert(inOrder, "bytes in order");
+});
+
 globalThis.fetch = realFetch;
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -40,6 +40,11 @@ async function runNode(kernel, opts) {
     ppid,
     stdio: [stdin.id, stdout.id, stderr.id],
   });
+  // The IPC pipe ids ride in init: hand them to the child before it boots
+  // (the Kernel only lets a pipe's holders use it over the bus).
+  for (const id of [opts.ipcRead, opts.ipcWrite]) {
+    if (id != null) kernel.pipes.grant(id, proc.pid);
+  }
 
   const chan = kernel.allocChannel(proc.pid);
 

@@ -114,6 +114,27 @@ await test("module cache: second launch reuses the compiled Module (X5)", async 
   assertEqual(r1.stdout, "cache me\n", "output unaffected");
 });
 
+await test("module cache: a hash collision never runs the wrong module", async () => {
+  // Two distinct, same-length modules whose bytes collide under 32-bit FNV-1a
+  // (found by a birthday search): a content cache keyed by that hash would hand
+  // the second launch the first module.
+  const a = helloModule("m009vl8\n"), b = helloModule("m00apd6\n");
+  assertEqual(a.length, b.length, "same length");
+  assert(a.some((x, i) => x !== b[i]), "different bytes");
+  const ra = await runWasm(await newKernel(), { wasmBytes: a, argv: ["a.wasm"], timeoutMs: 15000 });
+  const rb = await runWasm(await newKernel(), { wasmBytes: b, argv: ["b.wasm"], timeoutMs: 15000 });
+  assertEqual(ra.stdout, "m009vl8\n", "first module's output");
+  assertEqual(rb.stdout, "m00apd6\n", "colliding module runs its own code");
+  // A caller-supplied key is a label, not an identity: different bytes under
+  // the same moduleKey (e.g. a re-registered service, same version) still
+  // run their own code.
+  const rc = await runWasm(await newKernel(), { wasmBytes: helloModule("svc v1\n"), argv: ["s"], moduleKey: "same-key", timeoutMs: 15000 });
+  const rd = await runWasm(await newKernel(), { wasmBytes: helloModule("svc v2\n"), argv: ["s"], moduleKey: "same-key", timeoutMs: 15000 });
+  assertEqual(rc.stdout, "svc v1\n", "first bytes under the key");
+  assertEqual(rd.stdout, "svc v2\n", "new bytes under the same key run the new module");
+  assert(moduleCacheStats().keys.every((k) => k.startsWith("sha256:")), `cache keyed by SHA-256 (${moduleCacheStats().keys.join(", ")})`);
+});
+
 await test("syscall counters (M3 running-instance stats)", async () => {
   const k = await newKernel();
   const r = await runWasm(k, { wasmBytes: helloModule("counted\n"), argv: ["h.wasm"], timeoutMs: 15000 });

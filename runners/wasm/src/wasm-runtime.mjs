@@ -9,16 +9,27 @@
 // calls and what the router's wasm spawn delegate uses.
 
 import { spawnWorker } from "../../../kernel/platform.mjs";
+import { sha, hex } from "../../../kernel/persist/cas-store.mjs";
 
 const workerEntry = new URL("./worker-entry.mjs", import.meta.url).href;
 
 // Compiled-Module cache keyed by content hash (UL-SPEC/wasm-tier §4.1 X5):
 // repeat launches of the same artifact skip compilation. WebAssembly.Module is
 // structured-cloneable, so the compiled module is handed to the worker.
+//
+// The key is ALWAYS the SHA-256 of the module bytes (the CAS digest form). A
+// short hash or a caller-chosen name can collide, and a collision would run
+// the wrong module; so a caller's `moduleKey` is accepted but never decides
+// which compiled module runs.
 const moduleCache = new Map();
-function fnv1a(u8) { let h = 0x811c9dc5; for (let i = 0; i < u8.length; i++) { h ^= u8[i]; h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0; } return h.toString(16); }
-async function compileCached(bytes, key) {
-  const k = key ?? "fnv:" + bytes.length + ":" + fnv1a(bytes);
+async function contentKey(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  // WebCrypto refuses views of shared memory: digest a private copy.
+  const src = typeof SharedArrayBuffer !== "undefined" && u8.buffer instanceof SharedArrayBuffer ? u8.slice() : u8;
+  return "sha256:" + hex(await sha("sha256", src));
+}
+async function compileCached(bytes, _label) {
+  const k = await contentKey(bytes);
   let entry = moduleCache.get(k);
   if (!entry) { entry = { module: await WebAssembly.compile(bytes), hits: 0 }; moduleCache.set(k, entry); }
   else entry.hits++;

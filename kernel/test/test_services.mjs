@@ -52,6 +52,33 @@ await test("zlib service: gzip → gunzip round-trip (real, native)", async () =
   client.close();
 });
 
+await test("zlib service: corrupt gzip rejects the call, no unhandled rejection", async () => {
+  // A guest controls the bytes it asks the Kernel to gunzip. A corrupt stream
+  // must come back as an error on THAT call — a floating writer promise would
+  // instead raise an unhandled rejection, which kills a Node host.
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const { client } = await boot(["zlib"]);
+    const corrupt = new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    for (const method of ["gunzip", "inflate", "inflateRaw"]) {
+      await client.call("svc.invoke", { service: "zlib", method, data: corrupt.slice().buffer }).then(
+        () => assert(false, `${method}: corrupt input should be rejected`),
+        (e) => assert(e instanceof KernelError, `${method}: rejected with a KernelError (${e?.name})`)
+      );
+    }
+    // The service is still usable afterwards.
+    const ok = await client.call("svc.invoke", { service: "zlib", method: "gzip", data: new Uint8Array([1, 2, 3]).buffer });
+    assert(new Uint8Array(ok.data)[0] === 0x1f, "service survives corrupt input");
+    await new Promise((r) => setTimeout(r, 20)); // let any stray rejection surface
+    assertEqual(unhandled.length, 0, `unhandled rejections (${unhandled.map((e) => e?.message ?? e).join("; ")})`);
+    client.close();
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 await test("swc/type-strip: erases types, keeps offsets", async () => {
   const src = `const x: number = 1;\nfunction f(a: string, b: number): boolean { return a.length > b; }\ninterface I { y: number }\nconst z = x as unknown;`;
   const out = stripTypes(src);

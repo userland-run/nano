@@ -29,7 +29,9 @@ class ProcessTable {
       argv: ["<root>"],
       cwd: "/",
       env: {},
-      caps: rootCaps ? normalizeCaps(rootCaps) : trustedDev(),
+      // The root context (the embedder) may signal any pid, so it can grant
+      // signal:"any" to a process it registers explicitly (profiles.mjs).
+      caps: rootCaps ? normalizeCaps(rootCaps) : { ...trustedDev(), signal: "any" },
       stdio: ["tty", "tty", "tty"],
       state: "running",
     });
@@ -116,6 +118,16 @@ class ProcessTable {
   _reap(pid) {
     const proc = this._procs.get(pid);
     if (proc) proc.state = "reaped";
+  }
+
+  /** Is `pid` the process `ancestor` itself or somewhere in its subtree? */
+  isSelfOrDescendant(pid, ancestor) {
+    for (let p = this._procs.get(pid), hops = 0; p && hops <= this._procs.size; hops++) {
+      if (p.pid === ancestor) return true;
+      if (p.ppid === p.pid) return false; // reached the root
+      p = this._procs.get(p.ppid);
+    }
+    return false;
   }
 
   /** Install the SIGCHLD-equivalent listener for a parent pid (async plane). */

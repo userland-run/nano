@@ -124,5 +124,230 @@ console.log(`  S2 bench: p50=${out.p50us}µs p99=${out.p99us}µs 1MB-read=${out.
 check(out.p50us < 1000, `S2 CI bound: p50 ${out.p50us}µs < 1000µs`);
 check(out.mbReadMs < 50, `S2 CI bound: 1MB read ${out.mbReadMs.toFixed(2)}ms < 50ms`);
 
+// ============================================================
+// Hardening: malformed frames, response seq, long-blocking calls
+// ============================================================
+
+const { SabChannel, SYNC_HEADER, ST } = await import("../bus/sab-channel.mjs");
+const HDR = { op: 2, seq: 2, payloadLen: 3, chunkOff: 4, jsonLen: 5, blobLen: 6 }; // u16 op / u32 slots
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const unhandled = [];
+process.on("unhandledRejection", (e) => unhandled.push(e));
+
+/** Run `source` (an ES module body) in a worker; resolve its first message. */
+function runWorker(source, workerData, timeoutMs = 20_000) {
+  const w = new Worker(new URL(`data:text/javascript,${encodeURIComponent(source)}`), { workerData });
+  return new Promise((resolve, reject) => {
+    w.once("message", (m) => { w.terminate(); resolve(m); });
+    w.once("error", (e) => { w.terminate(); reject(e); });
+    setTimeout(() => { w.terminate(); reject(new Error("worker timeout")); }, timeoutMs).unref();
+  });
+}
+
+/** Main-thread view of a channel SAB, for writing raw (possibly hostile) frames. */
+function rawViews(sab) {
+  return {
+    i32: new Int32Array(sab, 0, SYNC_HEADER / 4),
+    u16: new Uint16Array(sab, 0, SYNC_HEADER / 2),
+    u32: new Uint32Array(sab, 0, SYNC_HEADER / 4),
+    win: new Uint8Array(sab, SYNC_HEADER),
+  };
+}
+
+/** Await (without blocking) until status satisfies `pred`; null on timeout. */
+async function waitStatus(i32, pred, timeoutMs = 1000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const cur = Atomics.load(i32, 0);
+    if (pred(cur)) return cur;
+    const left = end - Date.now();
+    if (left <= 0) return null;
+    const w = Atomics.waitAsync(i32, 0, cur, left);
+    // waitAsync's timeout doesn't keep Node's event loop alive; a timer does.
+    let t;
+    if (w.async) await Promise.race([w.value, new Promise((r) => { t = setTimeout(r, left); })]);
+    clearTimeout(t);
+  }
+}
+
+/** Write one raw request frame the way a (possibly hostile) client could. */
+function rawRequest(v, { status = ST.REQUEST, seq = 1, payloadLen, chunkOff = 0, jsonLen, blobLen = 0, json }) {
+  if (json !== undefined) {
+    const b = new TextEncoder().encode(JSON.stringify(json));
+    v.win.set(b, 0);
+    jsonLen ??= b.length;
+    payloadLen ??= (b.length + 7) & ~7;
+  }
+  v.u16[HDR.op] = 0x0601;
+  v.u32[HDR.seq] = seq;
+  v.u32[HDR.payloadLen] = payloadLen;
+  v.u32[HDR.chunkOff] = chunkOff;
+  v.u32[HDR.jsonLen] = jsonLen ?? 0;
+  v.u32[HDR.blobLen] = blobLen;
+  Atomics.store(v.i32, 0, status);
+  Atomics.notify(v.i32, 0);
+}
+
+function rawResponseJson(v) {
+  return JSON.parse(new TextDecoder().decode(v.win.slice(0, v.u32[HDR.jsonLen])));
+}
+
+// ---- malformed frames (WS-1.14): reject, never throw out of the pump ----
+{
+  const sab = new SharedArrayBuffer(SYNC_HEADER + 4096);
+  const v = rawViews(sab);
+  const echoHub = { dispatch: async (_p, _op, obj) => ({ echo: obj }) };
+  const ch = new SabChannel(echoHub, { pid: 99 }, sab);
+  const hostile = [
+    ["4 GiB payloadLen", { payloadLen: 0xfffffff0, jsonLen: 2 }],
+    ["chunkOff beyond payloadLen", { payloadLen: 16, chunkOff: 100_000, jsonLen: 2 }],
+    ["chunk without a first chunk", { status: ST.REQUEST_CHUNK, payloadLen: 64 * 1024, chunkOff: 8192, jsonLen: 2, blobLen: 64 * 1024 - 8 }],
+    ["jsonLen/blobLen past payloadLen", { payloadLen: 8, jsonLen: 0xffffffff, blobLen: 0xffffffff }],
+  ];
+  for (const [name, frame] of hostile) {
+    rawRequest(v, frame);
+    const st = await waitStatus(v.i32, (s) => s === ST.ERROR || s === ST.RESPONSE, 1000);
+    check(st === ST.ERROR, `malformed frame (${name}) answered with an ERROR frame (status ${st})`);
+    if (st === ST.ERROR) check(rawResponseJson(v).errno === 22, `malformed frame (${name}) → EINVAL`);
+    Atomics.store(v.i32, 0, ST.IDLE);
+  }
+  rawRequest(v, { seq: 41, json: { ping: 1 } });
+  const st = await waitStatus(v.i32, (s) => s === ST.RESPONSE || s === ST.ERROR, 1000);
+  check(st === ST.RESPONSE && rawResponseJson(v).echo?.ping === 1, "pump keeps serving valid frames after malformed ones");
+  check(v.u32[HDR.seq] === 41, `response echoes the request seq (${v.u32[HDR.seq]})`);
+  ch.close();
+}
+
+// ---- a hub that throws a non-JSON-able result must not kill the pump ----
+{
+  const sab = new SharedArrayBuffer(SYNC_HEADER + 4096);
+  const v = rawViews(sab);
+  let n = 0;
+  const hub = { dispatch: async () => (n++ === 0 ? { big: 1n } : { ok: true }) }; // BigInt: JSON.stringify throws
+  const ch = new SabChannel(hub, { pid: 98 }, sab);
+  rawRequest(v, { seq: 1, json: {} });
+  const st1 = await waitStatus(v.i32, (s) => s === ST.RESPONSE || s === ST.ERROR, 1000);
+  check(st1 === ST.ERROR, `unencodable result → ERROR frame (status ${st1})`);
+  Atomics.store(v.i32, 0, ST.IDLE);
+  rawRequest(v, { seq: 2, json: {} });
+  const st2 = await waitStatus(v.i32, (s) => s === ST.RESPONSE || s === ST.ERROR, 1000);
+  check(st2 === ST.RESPONSE && rawResponseJson(v).ok === true, "pump survives an unencodable result");
+  ch.close();
+}
+await sleep(20);
+check(unhandled.length === 0, `no unhandled rejections from the pump (${unhandled.map((e) => e?.message ?? e).join("; ")})`);
+
+// ---- response seq is validated (WS-1.15) ----
+const callerSrc = (body) => `
+import { parentPort, workerData } from "node:worker_threads";
+import { SyncCaller } from "${kernelUrl}bus/sab-channel.mjs";
+const { sab, timeoutMs } = workerData;
+const sync = new SyncCaller(sab, { timeoutMs });
+const out = {};
+${body}
+parentPort.postMessage(out);
+`;
+const tryCall = `(op, args) => { try { return { ok: sync.callSync(op, args) }; } catch (e) { return { err: e.name + ":" + e.errno + ":" + e.message }; } }`;
+
+{
+  // A forged response (seq of no call in flight) must not be taken as the answer.
+  const sab = new SharedArrayBuffer(SYNC_HEADER + 4096);
+  const v = rawViews(sab);
+  const done = runWorker(callerSrc(`const call = ${tryCall}; out.r = call("sys.clock", {});`), { sab, timeoutMs: 2000 });
+  if (await waitStatus(v.i32, (s) => s === ST.REQUEST, 5000) === ST.REQUEST) {
+    const bytes = new TextEncoder().encode(JSON.stringify({ forged: true }));
+    v.win.set(bytes, 0);
+    v.u32[HDR.seq] = v.u32[HDR.seq] + 1000; // not the caller's seq
+    v.u32[HDR.payloadLen] = (bytes.length + 7) & ~7;
+    v.u32[HDR.chunkOff] = 0;
+    v.u32[HDR.jsonLen] = bytes.length;
+    v.u32[HDR.blobLen] = 0;
+    Atomics.store(v.i32, 0, ST.RESPONSE);
+    Atomics.notify(v.i32, 0);
+  }
+  const out2 = await done;
+  check(!out2.r.ok?.forged && /EIO|seq/.test(out2.r.err ?? ""), `forged-seq response rejected (${JSON.stringify(out2.r)})`);
+}
+
+{
+  // A late answer to a timed-out call must not become the answer to the next call.
+  const sab = new SharedArrayBuffer(SYNC_HEADER + 4096);
+  const v = rawViews(sab);
+  const done = runWorker(callerSrc(`
+    const call = ${tryCall};
+    out.first = call("sys.clock", { n: 1 });
+    out.second = call("sys.clock", { n: 2 });
+  `), { sab, timeoutMs: 200 });
+  const respond = (seq, obj) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    v.win.set(bytes, 0);
+    v.u32[HDR.seq] = seq;
+    v.u32[HDR.payloadLen] = (bytes.length + 7) & ~7;
+    v.u32[HDR.chunkOff] = 0;
+    v.u32[HDR.jsonLen] = bytes.length;
+    v.u32[HDR.blobLen] = 0;
+    Atomics.store(v.i32, 0, ST.RESPONSE);
+    Atomics.notify(v.i32, 0);
+  };
+  // A slow, heartbeat-less "Kernel": answers call 1 only after the caller gave up.
+  if (await waitStatus(v.i32, (s) => s === ST.REQUEST, 5000) === ST.REQUEST) {
+    const seq1 = v.u32[HDR.seq];
+    await sleep(300);
+    respond(seq1, { answer: "first" });
+    // Then serve whatever comes next (the caller's second call, once it drained call 1).
+    if (await waitStatus(v.i32, (s) => s === ST.REQUEST, 2000) === ST.REQUEST) {
+      const seq2 = v.u32[HDR.seq];
+      if (seq2 !== seq1) respond(seq2, { answer: "second" });
+    }
+  }
+  const o = await done;
+  check(/ETIMEDOUT/.test(o.first?.err ?? ""), `first call times out (${JSON.stringify(o.first)})`);
+  check(o.second?.ok?.answer === "second", `stale late answer is not taken for the next call (${JSON.stringify(o.second)})`);
+}
+
+// ---- long-blocking calls (spawnSync of a long child) are not capped (WS-1.15) ----
+{
+  const k = new Kernel();
+  k.router.registerDelegate("vm", async (req) => {
+    await sleep(1200); // a child that outlives the caller's liveness window several times over
+    return { exitCode: 0, stdout: `ran ${req.argv.join(" ")}`, stderr: "" };
+  });
+  const p = k.registerProcess({ kind: "node", argv: ["node", "spawn-sync"] });
+  const c = k.allocChannel(p.pid);
+  const src = `
+import { parentPort, workerData } from "node:worker_threads";
+import { BusClient } from "${kernelUrl}bus/client.mjs";
+import { SyncCaller } from "${kernelUrl}bus/sab-channel.mjs";
+const { pid, token, port, sab } = workerData;
+const client = new BusClient({ pid, token, asyncPort: port });
+await client.hello();
+const sync = new SyncCaller(sab, { timeoutMs: 300 });
+const out = {};
+try { out.r = sync.callSync("proc.spawn", { argv: ["sleep", "1"], wait: true }); } catch (e) { out.err = e.name + ":" + e.message; }
+try { out.after = sync.callSync("proc.getcwd", {}); } catch (e) { out.afterErr = e.name + ":" + e.message; }
+parentPort.postMessage(out);
+`;
+  const w = new Worker(new URL(`data:text/javascript,${encodeURIComponent(src)}`), { workerData: c, transferList: [c.port] });
+  const o = await new Promise((resolve, reject) => {
+    w.once("message", resolve);
+    w.once("error", reject);
+    setTimeout(() => reject(new Error("worker timeout")), 20_000).unref();
+  });
+  await w.terminate();
+  k.releaseChannel(p.pid);
+  const res = o.r?.result ?? o.r;
+  check(!o.err && res?.exitCode === 0 && res?.stdout === "ran sleep 1",
+    `proc.spawn wait outlasting the 300 ms liveness window completes (${o.err ?? JSON.stringify(res)})`);
+  check(!o.afterErr && typeof o.after?.cwd === "string", `channel stays usable afterwards (${o.afterErr ?? JSON.stringify(o.after)})`);
+}
+
+{
+  // ...but a Kernel that never answers is still detected.
+  const sab = new SharedArrayBuffer(SYNC_HEADER + 4096);
+  const t0 = Date.now();
+  const o = await runWorker(callerSrc(`const call = ${tryCall}; out.r = call("sys.clock", {});`), { sab, timeoutMs: 200 });
+  check(/ETIMEDOUT/.test(o.r?.err ?? "") && Date.now() - t0 < 5000, `silent Kernel → ETIMEDOUT (${JSON.stringify(o.r)})`);
+}
+
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);

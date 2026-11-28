@@ -3,10 +3,10 @@
 // Part of NanoVM; dual-licensed - see LICENSE.md.
 
 // kernel/vfs/vfs.mjs — the Kernel VFS (spec §6): mount table with
-// longest-prefix resolution, a kernel-global fd table, and watch fan-out.
+// longest-prefix resolution, per-process fd tables, and watch fan-out.
 // Guests see one tree; mounts are a Kernel-internal concept.
 //
-// K2 scope: single backend kind "mem" (MemFS). The kernel fd table is an
+// K2 scope: single backend kind "mem" (MemFS). The kernel fd tables are an
 // identity-style wrapper over backend fds so the VM's direct-MemFS path
 // stays untouched; bus clients (K4+) go through KernelVfs exclusively.
 // opfs/cas backends land in K8.
@@ -14,6 +14,11 @@
 import { MemFS } from "./memfs.mjs";
 import { WatchRegistry } from "./watch.mjs";
 import { ERRNO, KernelError } from "../errno.mjs";
+
+/** Symlink hops canonicalize() follows before giving up with ELOOP. */
+const MAX_SYMLINK_HOPS = 40;
+/** fd-table owner for host-side (trusted embedder) callers that pass no pid. */
+const HOST_OWNER = 0;
 
 class KernelVfs {
   /**
@@ -23,8 +28,12 @@ class KernelVfs {
     /** @type {Array<{ prefix: string, backend: MemFS, kind: string }>} sorted longest-prefix-first */
     this._mounts = [];
     this.watch = new WatchRegistry();
-    /** @type {Map<number, { mount: { prefix: string, backend: MemFS }, backendFd: number }>} */
-    this._fds = new Map();
+    // Per-process fd tables: owner pid (HOST_OWNER for host callers) → kernel
+    // fd → entry. A process only reaches fds in its own table, so another
+    // process's fd number is EBADF to it (spec §7.3). Numbers stay globally
+    // unique, which keeps them unambiguous in logs.
+    /** @type {Map<number, Map<number, { mount: { prefix: string, backend: MemFS }, backendFd: number }>>} */
+    this._fdTables = new Map();
     this._nextFd = 1000;
 
     // Default: one in-memory root. Named mounts (opfs/cas) are K8.
@@ -64,8 +73,10 @@ class KernelVfs {
     mount.backend = memfs;
     memfs.onMutate = (path, kind) => this.watch.emit(path, kind);
     if (old) old.onMutate = null;
-    for (const [fd, e] of this._fds) {
-      if (e.mount.prefix === "/") this._fds.delete(fd);
+    for (const table of this._fdTables.values()) {
+      for (const [fd, e] of table) {
+        if (e.mount.prefix === "/") table.delete(fd);
+      }
     }
   }
 
@@ -104,49 +115,102 @@ class KernelVfs {
     return this._mounts.map((m) => ({ prefix: m.prefix, kind: m.kind }));
   }
 
+  /**
+   * The kernel path an op on `path` actually touches, for capability scope
+   * checks (P4). The path is normalized lexically exactly as resolveMount()
+   * does, then every symlink is resolved the way the owning backend resolves
+   * it: absolute targets are rooted at the backend, relative ones resolve
+   * against the link's directory. The existing prefix is resolved physically.
+   * A missing tail is appended lexically, since an op can at most create that
+   * leaf.
+   * @param {string} path
+   * @param {boolean} [followLast] false = the op acts on the final entry itself
+   *   (lstat/readlink/unlink/rename/link/symlink/mkdir), so a symlink there is
+   *   not followed and only its parent directory is resolved.
+   * @returns {string | null} null = not safely resolvable (a hardlinked
+   *   relative symlink on the way); scope checks treat it as outside.
+   * @throws {KernelError} ELOOP past MAX_SYMLINK_HOPS
+   */
+  canonicalize(path, followLast = true) {
+    const m = this.resolveMount(path);
+    return kernelPath(m, physicalPath(m.backend, m.rel, followLast, { hops: MAX_SYMLINK_HOPS }));
+  }
+
+  /**
+   * The kernel path a symlink at `linkPath` with `target` would resolve to,
+   * used to scope-check fs.symlink targets. A relative target resolves against
+   * the link's directory and an absolute one against the link's mount root,
+   * as the backend does when the link is later followed.
+   * @returns {string | null} as canonicalize()
+   */
+  canonicalizeLinkTarget(linkPath, target) {
+    const m = this.resolveMount(linkPath);
+    const budget = { hops: MAX_SYMLINK_HOPS };
+    const link = physicalPath(m.backend, m.rel, false, budget);
+    if (link === null) return null;
+    const t = String(target);
+    const abs = t.startsWith("/") ? t : parentPath(link) + "/" + t;
+    return kernelPath(m, physicalPath(m.backend, abs, true, budget));
+  }
+
   // --- fd-based surface (bus clients) ---
 
+  // `owner` is the calling process's pid (the bus hub passes it). Host-side
+  // callers omit it and use their own HOST_OWNER table.
+
   /** @returns {number} kernel fd, or throws KernelError */
-  open(path, flags, mode) {
+  open(path, flags, mode, owner = HOST_OWNER) {
     const m = this.resolveMount(path);
     const backendFd = m.backend.open(m.rel, flags, mode);
     if (backendFd < 0) throw KernelError.fromNegative(backendFd, path);
     const fd = this._nextFd++;
-    this._fds.set(fd, { mount: m, backendFd });
+    let table = this._fdTables.get(owner);
+    if (!table) this._fdTables.set(owner, (table = new Map()));
+    table.set(fd, { mount: m, backendFd });
     return fd;
   }
 
-  close(fd) {
-    const e = this._takeFd(fd);
+  close(fd, owner = HOST_OWNER) {
+    const e = this._takeFd(fd, owner);
     const r = e.mount.backend.close(e.backendFd);
     if (r < 0) throw KernelError.fromNegative(r);
   }
 
   /** Read into dest at destOff; returns bytes read (0 = EOF). */
-  read(fd, dest, destOff, len, pos) {
-    const e = this._getFd(fd);
+  read(fd, dest, destOff, len, pos, owner = HOST_OWNER) {
+    const e = this._getFd(fd, owner);
     const r = e.mount.backend.readInto(e.backendFd, dest, destOff, len, pos);
     if (r < 0) throw KernelError.fromNegative(r);
     return r;
   }
 
   /** Write src at pos; returns bytes written. */
-  write(fd, src, pos) {
-    const e = this._getFd(fd);
+  write(fd, src, pos, owner = HOST_OWNER) {
+    const e = this._getFd(fd, owner);
     const r = e.mount.backend.writeFrom(e.backendFd, src, pos);
     if (r < 0) throw KernelError.fromNegative(r);
     return r;
   }
 
-  _getFd(fd) {
-    const e = this._fds.get(fd);
+  /** Close every fd a process still holds (exit / channel teardown). */
+  closeAllFor(owner) {
+    const table = this._fdTables.get(owner);
+    if (!table) return;
+    this._fdTables.delete(owner);
+    for (const e of table.values()) e.mount.backend.close(e.backendFd);
+  }
+
+  _getFd(fd, owner = HOST_OWNER) {
+    const e = this._fdTables.get(owner)?.get(fd);
     if (!e) throw new KernelError(ERRNO.EBADF);
     return e;
   }
 
-  _takeFd(fd) {
-    const e = this._getFd(fd);
-    this._fds.delete(fd);
+  _takeFd(fd, owner = HOST_OWNER) {
+    const e = this._getFd(fd, owner);
+    const table = this._fdTables.get(owner);
+    table.delete(fd);
+    if (table.size === 0) this._fdTables.delete(owner);
     return e;
   }
 
@@ -223,6 +287,59 @@ class KernelVfs {
     const r = fn(m.backend, m.rel);
     if (typeof r === "number" && r < 0) throw KernelError.fromNegative(r, path);
   }
+}
+
+/**
+ * Walk backend-relative `rel` through `backend` the way MemFS.resolve() does:
+ * symlinks are substituted, ".." is taken physically from the resolved node
+ * and clamped at the backend root. Returns the backend path reached. Once a
+ * component is missing, the rest is appended lexically. Returns null when the
+ * resolution is ambiguous (see below); callers treat that as out of scope.
+ * @param {{ resolve(path: string, follow: boolean): any }} backend
+ * @param {{ hops: number }} budget shared symlink-hop budget (loop guard)
+ * @returns {string | null}
+ */
+function physicalPath(backend, rel, followLast, budget) {
+  const parts = String(rel).split("/").filter(Boolean);
+  let cur = "/"; // canonical: contains no symlink components
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (seg === ".") continue;
+    if (seg === "..") {
+      cur = parentPath(cur);
+      continue;
+    }
+    const next = cur === "/" ? "/" + seg : cur + "/" + seg;
+    const node = backend.resolve(next, false);
+    if (!node) return KernelVfs.normalize(next + "/" + parts.slice(i + 1).join("/"));
+    if (node.isSymlink && (followLast || i < parts.length - 1)) {
+      if (--budget.hops < 0) throw new KernelError(ERRNO.ELOOP, undefined, String(rel));
+      let target = node.target;
+      if (!target.startsWith("/")) {
+        // MemFS resolves a relative target against the link node's OWN parent.
+        // A hardlinked link reached through another directory would resolve
+        // somewhere other than `cur`, so fail closed rather than guess.
+        if (node.parent && node.parent !== backend.resolve(cur, false)) return null;
+        target = cur + "/" + target;
+      }
+      cur = physicalPath(backend, target, true, budget);
+      if (cur === null) return null;
+      continue;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function parentPath(p) {
+  const i = p.lastIndexOf("/");
+  return i <= 0 ? "/" : p.slice(0, i);
+}
+
+/** Map a backend path back into the kernel tree under mount `m` (null stays null). */
+function kernelPath(m, rel) {
+  if (rel === null) return null;
+  return m.prefix === "/" ? rel : m.prefix + (rel === "/" ? "" : rel);
 }
 
 export { KernelVfs };

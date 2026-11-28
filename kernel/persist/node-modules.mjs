@@ -8,6 +8,8 @@
 // node_modules/<pkg>/… — so N projects sharing a dependency version share one
 // inode, and materialization is O(entries) with no data copy.
 
+import { ERRNO, KernelError } from "../errno.mjs";
+
 /**
  * @param {import("../kernel.mjs").Kernel} kernel
  * @param {string} projectDir  e.g. "/app"
@@ -20,10 +22,26 @@ async function materializePackages(kernel, projectDir, packages) {
   let linked = 0;
   const names = [];
 
+  // Validate every path first, before anything is written. Package names,
+  // file paths and bin entries come from package metadata and must stay
+  // inside node_modules: no absolute paths and no ".." segments.
+  const plan = [];
   for (const [name, pkg] of Object.entries(packages)) {
-    const pkgDir = `${nmRoot}/${name}`;
+    assertRelative(name, "package name");
+    for (const rel of Object.keys(pkg.files)) assertRelative(rel, `${name}: file path`);
     // package.json (written from the object or from a files entry).
     const pj = pkg.packageJson ?? (pkg.files["package.json"] ? JSON.parse(new TextDecoder().decode(await bytesOf(cas, pkg.files["package.json"]))) : { name });
+    const bin = pj.bin;
+    const bins = bin ? Object.entries(typeof bin === "string" ? { [pj.name ?? name]: bin } : bin) : [];
+    for (const [binName, binPath] of bins) {
+      assertRelative(binName, `${name}: bin name`);
+      assertRelative(String(binPath), `${name}: bin target`);
+    }
+    plan.push({ name, pkg, bins });
+  }
+
+  for (const { name, pkg, bins } of plan) {
+    const pkgDir = `${nmRoot}/${name}`;
     for (const [rel, entry] of Object.entries(pkg.files)) {
       const bytes = await bytesOf(cas, entry);
       const key = entry.key ?? (await cas.put(bytes, entry.integrity)).key;
@@ -32,10 +50,9 @@ async function materializePackages(kernel, projectDir, packages) {
       linked++;
     }
     // Bin symlinks into node_modules/.bin (npx / lifecycle scripts).
-    const bin = pj.bin;
-    if (bin) {
+    if (bins.length) {
       const binDir = `${nmRoot}/.bin`;
-      for (const [binName, binPath] of Object.entries(typeof bin === "string" ? { [pj.name ?? name]: bin } : bin)) {
+      for (const [binName, binPath] of bins) {
         try { kernel.vfs.rootMem.mkdir(binDir, 0o755); } catch {}
         const target = `${pkgDir}/${String(binPath).replace(/^\.\//, "")}`;
         try { kernel.vfs.rootMem.createSymlink(`${binDir}/${binName}`, target); } catch {}
@@ -44,6 +61,14 @@ async function materializePackages(kernel, projectDir, packages) {
     names.push(name);
   }
   return { linked, packages: names };
+}
+
+/** Reject an empty, absolute, or ".."-containing path from package metadata. */
+function assertRelative(p, what) {
+  const s = String(p);
+  if (!s || s.startsWith("/") || s.split("/").includes("..")) {
+    throw new KernelError(ERRNO.EINVAL, undefined, `node_modules materialize: ${what} "${s}" escapes node_modules`);
+  }
 }
 
 async function bytesOf(cas, entry) {

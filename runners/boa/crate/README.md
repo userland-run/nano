@@ -54,7 +54,14 @@ Exports (the C-style ABI; strings cross as UTF-8 JSON, returns packed as `u64`):
 `boa_alloc` · `boa_free` · `boa_version` · `boa_context_create` ·
 `boa_context_dispose` · `boa_define_global` · `boa_register_host_fn` ·
 `boa_eval` · `boa_eval_module` · `boa_run_jobs` · `boa_take_result` ·
-`boa_resolve` · `boa_reject`.
+`boa_resolve` · `boa_reject` · `boa_set_deadline` · `boa_set_heap_limit` ·
+`boa_heap_used` · `boa_heap_exhausted` (the last four are additive, ABI 1).
+
+Sandbox defaults: per-frame loop iterations 10M, call depth 400, a 256 MiB
+heap cap for the whole instance (exceeding it traps; the loader then marks the
+runtime unusable). `boa_set_deadline` arms a cooperative watchdog: the script
+body runs on Boa's budgeted evaluator and is stopped between slices; promise
+jobs are skipped and sync host calls / console output fail past the deadline.
 
 The async boundary (spec §5): `boa_eval` of an async script reports `pending`;
 the loader pumps `boa_run_jobs`, services in-flight async host calls, feeds

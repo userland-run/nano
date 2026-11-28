@@ -5,16 +5,27 @@
 // kernel/caps/profiles.mjs — capability profiles (spec §7.3).
 // TRUSTED_DEV keeps current behavior for Shell-spawned vm/node processes;
 // BOA_DEFAULT mirrors scripting mode's deny-by-default.
+//
+// `signal` (proc.kill): "descendants" lets a process signal itself and its
+// own subtree (child.kill(), worker.terminate()), like a Unix job owner.
+// "any" adds unrelated pids, for a process manager the embedder trusts. No
+// profile grants "any"; only the root context holds it by default (see
+// proc/table.mjs), so an embedder can hand it out explicitly.
+//
+// `net.llm` gates the in-page LLM bridge (the internal origin
+// nanoinfer.internal, see kernel/net/fetch-bridge.mjs); like every facet it is
+// deny-by-default, and normalizeCaps carries it through with the rest of `net`.
 
 /** @returns {import("../types.d.mts").Capabilities} */
 function trustedDev() {
   return {
     fs: { mode: "readwrite" },
-    net: { fetchHosts: "all", listen: true, loopbackConnect: true },
+    net: { fetchHosts: "all", listen: true, loopbackConnect: true, llm: true },
     spawn: { node: true, vm: true, boa: true, wasm: true },
     services: ["*"],
     env: "inherit",
     stdio: "inherit",
+    signal: "descendants",
   };
 }
 
@@ -22,11 +33,12 @@ function trustedDev() {
 function boaDefault() {
   return {
     fs: { mode: "none" },
-    net: { fetchHosts: "none", listen: false, loopbackConnect: false },
+    net: { fetchHosts: "none", listen: false, loopbackConnect: false, llm: false },
     spawn: { node: false, vm: false, boa: false, wasm: false },
     services: [],
     env: "none",
     stdio: "pipe",
+    signal: "descendants",
   };
 }
 

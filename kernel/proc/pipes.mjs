@@ -6,6 +6,12 @@
 // transport for cross-tier stdio and loopback connections. A pipe is a
 // unidirectional chunk queue with async readable-wakeups; a loopback
 // connection is two pipes crossed (§11.1).
+//
+// Ownership: pipe ids are small sequential integers, so the bus only lets a
+// process touch a pipe it HOLDS. A pipe is handed to a process explicitly:
+// proc.pipe (creator), registerProcess stdio (the child), proc.spawn results
+// (parent + child), loopback connect (both endpoints). Host-side code uses
+// the Pipe objects directly and is not subject to this check.
 
 class Pipe {
   constructor(id) {
@@ -16,6 +22,8 @@ class Pipe {
     this._writeClosed = false;
     /** @type {Array<() => void>} */
     this._wakers = [];
+    /** @type {Set<number>} pids allowed to use this pipe over the bus */
+    this._holders = new Set();
   }
 
   get readable() {
@@ -98,6 +106,18 @@ class PipeRegistry {
 
   get(id) {
     return this._pipes.get(id) ?? null;
+  }
+
+  /** Hand pipe `id` to process `pid` (see "Ownership" above). No-op if unknown. */
+  grant(id, pid) {
+    const pipe = this._pipes.get(id);
+    if (pipe && typeof pid === "number") pipe._holders.add(pid);
+  }
+
+  /** The pipe if `pid` holds it, else null (bus-side lookup). */
+  getFor(id, pid) {
+    const pipe = this._pipes.get(id);
+    return pipe && pipe._holders.has(pid) ? pipe : null;
   }
 
   /** A crossed pipe pair for a loopback connection (§11.1). */

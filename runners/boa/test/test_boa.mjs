@@ -12,9 +12,42 @@
  *
  * Usage: node test/test_boa.mjs [path/to/boa.wasm]
  */
+import { Worker } from "node:worker_threads";
+import { resolve } from "node:path";
 import { BoaRuntime, ScriptError } from "../host/boa.mjs";
+import { normalizeCaps } from "../../../kernel/caps/caps.mjs";
 
 const WASM = process.argv[2] || "wasm/boa.wasm";
+const WASM_ABS = resolve(WASM);
+const BOA_URL = new URL("../host/boa.mjs", import.meta.url).href;
+
+/**
+ * Run `body` (module code with `rt` = a fresh BoaRuntime, `out` = result bag)
+ * in a worker, so a hang or a runaway heap fails the test instead of the run:
+ * resolves { hung } after `timeoutMs`, { oom } if RSS grows past `maxRssGrowth`.
+ */
+function inWorker(body, { timeoutMs = 20_000, maxRssGrowth = 1536 * 1024 * 1024, loadOpts = "{}" } = {}) {
+  const src = `
+import { parentPort } from "node:worker_threads";
+import { BoaRuntime, ScriptError } from ${JSON.stringify(BOA_URL)};
+const out = {};
+const describe = (e) => ({ name: e?.name, message: String(e?.message ?? e), isScriptError: e instanceof ScriptError });
+try {
+  const rt = await BoaRuntime.load(${JSON.stringify(WASM_ABS)}, ${loadOpts});
+  ${body}
+} catch (e) { out.threw = describe(e); }
+parentPort.postMessage(out);`;
+  const rss0 = process.memoryUsage.rss();
+  const w = new Worker(new URL(`data:text/javascript,${encodeURIComponent(src)}`));
+  return new Promise((res) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; clearInterval(mon); clearTimeout(t); w.terminate(); res(v); } };
+    const t = setTimeout(() => finish({ hung: true }), timeoutMs);
+    const mon = setInterval(() => { if (process.memoryUsage.rss() - rss0 > maxRssGrowth) finish({ oom: true }); }, 25);
+    w.once("message", (m) => finish(m));
+    w.once("error", (e) => finish({ workerError: String(e?.stack ?? e) }));
+  });
+}
 
 let passed = 0;
 let failed = 0;
@@ -278,6 +311,153 @@ async function main() {
     }
     engine.dispose();
     assert(threw instanceof ScriptError, "runaway loop should throw");
+  });
+
+  // ---- WS-1.16: sandbox hardening ----
+
+  await test("default limits: while(true){} returns without explicit limits", async () => {
+    const r = await inWorker(`
+      const engine = rt.createEngine({ expose: {} });
+      const t0 = Date.now();
+      try { await engine.eval("while (true) {}"); out.value = "returned"; } catch (e) { out.err = describe(e); }
+      out.ms = Date.now() - t0;
+      out.after = await rt.script("6 * 7"); // the runtime stays usable
+    `);
+    assert(!r.hung, "runaway loop hung the host");
+    assert(r.err?.isScriptError && /loop/i.test(r.err.message), `ScriptError from the loop limit (${JSON.stringify(r)})`);
+    eq(r.after, 42, "runtime usable afterwards");
+  });
+
+  await test("default limits: unbounded recursion (incl. through native callbacks) is a ScriptError", async () => {
+    const r = await inWorker(`
+      for (const src of ["function f(){ return f() + 1 } f()", "function g(){ return [0].map(g) } g()", "const o = { get x() { return o.x } }; o.x"]) {
+        try { await rt.script(src); out[src] = "returned"; } catch (e) { out[src] = describe(e); }
+      }
+      out.after = await rt.script("1 + 1");
+    `);
+    assert(!r.hung, "recursion hung the host");
+    for (const [k, v] of Object.entries(r)) {
+      if (k === "after") continue;
+      assert(v?.isScriptError, `${k}: ScriptError, not a trap (${JSON.stringify(v)})`);
+    }
+    eq(r.after, 2, "runtime usable afterwards");
+  });
+
+  await test("timeoutMs: a real watchdog for CPU-bound script bodies", async () => {
+    const r = await inWorker(`
+      const cases = {
+        loop: "let x = 0; for (let i = 0; i < 1e15; i++) x += i; x",
+        recursion: "function f(n) { return n ? f(n - 1) + f(n - 1) : 1 } f(60)",
+      };
+      for (const [k, src] of Object.entries(cases)) {
+        const engine = rt.createEngine({ expose: {}, timeoutMs: 200, limits: { loopIterations: 1e15 } });
+        const t0 = Date.now();
+        try { await engine.eval(src); out[k] = { value: "returned" }; } catch (e) { out[k] = describe(e); }
+        out[k].ms = Date.now() - t0;
+        try { await engine.eval("1"); out[k].reuse = "worked"; } catch (e) { out[k].reuse = describe(e).message; }
+      }
+    `);
+    assert(!r.hung, "timeoutMs did not stop the script");
+    for (const k of ["loop", "recursion"]) {
+      const c = r[k] ?? {};
+      assert(c.isScriptError && /timed out/.test(c.message), `${k}: ScriptError timed out (${JSON.stringify(c)})`);
+      assert(c.ms < 3000, `${k}: stopped promptly (${c.ms} ms)`);
+      assert(/disposed/.test(c.reuse ?? ""), `${k}: timed-out engine is disposed (${c.reuse})`);
+    }
+  });
+
+  await test("timeoutMs: an endless async loop is stopped too", async () => {
+    const r = await inWorker(`
+      const engine = rt.createEngine({ expose: {}, timeoutMs: 300 });
+      const t0 = Date.now();
+      try { await engine.eval("(async () => { for (;;) await null; })()"); out.value = "returned"; } catch (e) { out.err = describe(e); }
+      out.ms = Date.now() - t0;
+    `);
+    assert(!r.hung, "endless await loop hung the host");
+    assert(r.err?.isScriptError && /timed out/.test(r.err.message), `ScriptError timed out (${JSON.stringify(r)})`);
+  });
+
+  await test("re-entrant host callback is a JS error, not a wasm trap", async () => {
+    const engine = boa.createEngine({ expose: {} });
+    const other = boa.createEngine({ expose: {} });
+    let inner = null;
+    let nested = null;
+    engine.registerFunction("reenter", () => { inner = engine.eval("1 + 1"); return 7; }, { async: false });
+    engine.registerFunction("nested", () => { nested = other.eval("20 + 22"); return 8; }, { async: false });
+    eq(await engine.eval("reenter()"), 7, "outer call completes");
+    let threw = null;
+    try { await inner; } catch (e) { threw = e; }
+    assert(threw instanceof ScriptError && /re-entrant/.test(threw.message), `same-context re-entry → ScriptError (${threw})`);
+    eq(await engine.eval("nested()"), 8, "outer call completes");
+    eq(await nested, 42, "a host callback can drive ANOTHER engine");
+    eq(await engine.eval("40 + 2"), 42, "engine still works afterwards");
+    engine.dispose();
+    other.dispose();
+  });
+
+  await test("throwing console sink / host fn cannot wedge the engine", async () => {
+    const engine = boa.createEngine({ webapis: ["console"] });
+    engine.onStdout(() => { throw new Error("sink exploded"); });
+    try { await engine.eval(`console.log("x"); 1`); } catch { /* either outcome is fine */ }
+    engine.onStdout(null);
+    eq(await engine.eval("5 + 5"), 10, "engine usable after a throwing sink");
+    engine.dispose();
+  });
+
+  await test("heap limit: a heap bomb is stopped, the host survives", async () => {
+    const r = await inWorker(`
+      try { await rt.script("const a = []; for (;;) a.push(new Array(1e5).fill(1.5));"); out.value = "returned"; }
+      catch (e) { out.err = describe(e); }
+      try { rt.createEngine({}); out.after = "usable"; } catch (e) { out.after = describe(e); }
+    `, { loadOpts: "{ maxHeapBytes: 64 * 1024 * 1024 }", maxRssGrowth: 1024 * 1024 * 1024 });
+    assert(!r.oom && !r.hung, `heap grew without bound (${JSON.stringify(r)})`);
+    assert(r.err?.isScriptError && /heap|memory/i.test(r.err.message), `ScriptError naming the heap (${JSON.stringify(r.err)})`);
+    assert(/reload|trapped/i.test(r.after?.message ?? ""), `trapped runtime refuses further use with a clear error (${JSON.stringify(r.after)})`);
+  });
+
+  await test("caps: fs goes through kernel checkCap — scopes, '..' and symlinks", async () => {
+    const host = makeMockHost();
+    host.files.set("/etc/secret", "top secret\n");
+    // /project/link → /etc (a symlink the host resolves)
+    host.fs.realpath = (p) => (p.startsWith("/project/link") ? "/etc" + p.slice("/project/link".length) : host.files.has(p) || p === "/project" ? p : null);
+    const engine = boa.createEngine({ host, caps: normalizeCaps({ fs: { mode: "readonly", scopes: ["/project"] } }) });
+    eq(await engine.eval(`nano.fs.readText("/project/a.txt")`), "alpha\n", "in-scope read");
+    for (const p of ["/etc/secret", "/project/../etc/secret", "/project/link/secret"]) {
+      let msg = null;
+      try { await engine.eval(`nano.fs.readText(${JSON.stringify(p)})`); } catch (e) { msg = e.message; }
+      assert(/ERR_CAP_DENIED|outside fs scopes/.test(msg ?? ""), `${p} denied (${msg})`);
+    }
+    eq(await engine.eval(`typeof nano.fs.writeFile`), "undefined", "readonly → no writeFile");
+    engine.dispose();
+    // The same scoping through the expose shorthand.
+    const e2 = boa.createEngine({ host, expose: { fs: "readonly", scopes: ["/project"] } });
+    let msg = null;
+    try { await e2.eval(`nano.fs.readText("/etc/secret")`); } catch (e) { msg = e.message; }
+    assert(/ERR_CAP_DENIED|outside fs scopes/.test(msg ?? ""), `expose.scopes enforced (${msg})`);
+    e2.dispose();
+  });
+
+  await test("caps: run is checked against the RESOLVED tier and passes the script caps on", async () => {
+    const host = makeMockHost();
+    const seen = [];
+    host.route = (argv) => (argv[0] === "photon" ? "wasm-app" : "vm");
+    const run = host.run;
+    host.run = (cmd, ctx) => { seen.push(ctx?.caps?.fs?.mode); return run(cmd); };
+    const engine = boa.createEngine({ host, expose: { fs: "readonly", run: true } });
+    eq(await engine.eval(`(async () => (await nano.run("wc -l /project/a.txt")).stdout.trim())()`), "1 /project/a.txt", "vm-tier command runs");
+    eq(seen, ["readonly"], "host.run receives the script's caps");
+    let msg = null;
+    try { await engine.eval(`(async () => nano.run("photon in.jpg out.png"))()`); } catch (e) { msg = e.message; }
+    assert(/ERR_CAP_DENIED|spawn\.wasm/.test(msg ?? ""), `foreign-tier command needs its spawn capability (${msg})`);
+    engine.dispose();
+  });
+
+  await test("caps: a script can't claim more than its host process holds", async () => {
+    const host = makeMockHost();
+    host.caps = normalizeCaps({ fs: { mode: "readonly" }, spawn: { vm: false } });
+    let threw = null;
+    try { boa.createEngine({ host, expose: { fs: "readwrite" } }); } catch (e) { threw = e; }
+    assert(threw && /fs\.mode|ERR_CAP_DENIED/.test(`${threw.name} ${threw.message} ${threw.capability}`), `escalation refused (${threw})`);
   });
 
   console.log(`\nBoa scripting: ${passed} passed, ${failed} failed`);

@@ -66,8 +66,11 @@ async function pickBackend() {
 
 async function runStream(stream, data) {
   const writer = stream.writable.getWriter();
-  writer.write(data);
-  writer.close();
+  // The write side runs concurrently with the read loop below. On corrupt input
+  // its promises reject too, so they are chained and observed — a floating
+  // write()/close() promise is an unhandled rejection, which kills a Node host.
+  const writing = writer.write(data).then(() => writer.close());
+  writing.catch(() => {}); // the read side reports the error; see the await below
   const chunks = [];
   const reader = stream.readable.getReader();
   for (;;) {
@@ -75,6 +78,7 @@ async function runStream(stream, data) {
     if (done) break;
     chunks.push(value);
   }
+  await writing; // a write-side failure the read side did not surface
   let len = 0;
   for (const c of chunks) len += c.length;
   const out = new Uint8Array(len);

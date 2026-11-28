@@ -722,9 +722,13 @@ class MemFS {
       }
     })();
 
-    writer.write(compressedBuffer);
-    writer.close();
+    // On a corrupt archive the write side rejects too: chain + observe it (a
+    // floating write()/close() promise is an unhandled rejection, which kills
+    // a Node host); the read side's error is what the caller sees.
+    const writing = writer.write(compressedBuffer).then(() => writer.close());
+    writing.catch(() => {});
     await readAll;
+    await writing;
 
     const totalLen = chunks.reduce((a, c) => a + c.length, 0);
     const tar = new Uint8Array(totalLen);

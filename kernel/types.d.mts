@@ -20,12 +20,19 @@ export interface Capabilities {
     /** Loopback listen: any port (true), none (false), or a whitelist. */
     listen: boolean | number[];
     loopbackConnect: boolean;
+    /** May reach the in-page LLM bridge (nanoinfer.internal). Default false. */
+    llm?: boolean;
   };
   spawn: { node: boolean; vm: boolean; boa: boolean };
   /** Kernel Service ids, e.g. ["swc", "duckdb"]. */
   services: string[];
   env: "none" | "inherit" | Record<string, string>;
   stdio: "inherit" | "pipe";
+  /**
+   * proc.kill reach: "descendants" (default) = self + own subtree; "any" =
+   * also unrelated pids. Absent = "descendants".
+   */
+  signal?: "descendants" | "any";
 }
 
 /** A Kernel-registered execution context (§7.1). */

@@ -439,5 +439,24 @@ await test("busybox httpd (fork per connection) answers every connection, not ju
   }
 });
 
+await test("corrupt gzip input rejects _gunzip / loadTarGz, never an unhandled rejection", async () => {
+  // A floating DecompressionStream writer promise rejects on corrupt input;
+  // unobserved, that is an unhandled rejection, which kills a Node host.
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const corrupt = new Uint8Array([0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let threw = 0;
+    await vm._gunzip(corrupt).catch(() => threw++);
+    await vm.loadTarGz(corrupt).catch(() => threw++);
+    assertEqual(threw, 2, "both calls reject");
+    await new Promise((r) => setTimeout(r, 20)); // let any stray rejection surface
+    assertEqual(unhandled.length, 0, "unhandled rejections");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 console.log(`\n=== shipped host: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);

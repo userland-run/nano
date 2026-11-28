@@ -7,7 +7,8 @@
 
 use boa_engine::context::time::{Clock, JsInstant};
 use boa_engine::context::HostHooks;
-use boa_engine::{Context, Finalize, JsResult, Trace};
+use boa_engine::job::JobCallback;
+use boa_engine::{Context, Finalize, JsNativeError, JsResult, JsValue, Trace};
 use boa_runtime::{ConsoleState, Logger};
 
 // Stream ids handed to `host_write`, matching POSIX fds.
@@ -87,6 +88,25 @@ impl HostHooks for HostHooksImpl {
     fn local_timezone_offset_seconds(&self, unix_time_seconds: i64) -> i32 {
         unsafe { host_tz_offset(unix_time_seconds as f64) }
     }
+
+    /// Every promise job (a `.then` callback, the code after an `await`) runs
+    /// through here: once the context's watchdog deadline has passed the job
+    /// is SKIPPED, so an endless async loop drains instead of pinning
+    /// `boa_run_jobs` forever. (Not an error: Boa asserts that an `await`
+    /// reaction never completes abruptly. The loader disposes the timed-out
+    /// engine right after, so the skipped continuations are never observed.)
+    fn call_job_callback(
+        &self,
+        job: JobCallback,
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        if crate::deadline_passed(context) {
+            return Ok(JsValue::undefined());
+        }
+        job.callback().call(this, args, context)
+    }
 }
 
 /// Console logger that routes `console.*` to `host_write`, splitting normal
@@ -94,21 +114,27 @@ impl HostHooks for HostHooksImpl {
 #[derive(Debug, Default, Trace, Finalize)]
 pub struct HostLogger;
 
+/// Console output past the watchdog deadline is refused (uncatchable), so a
+/// logging loop inside a callback still stops.
+fn console_write(stream: u32, msg: &str, ctx: &Context) -> JsResult<()> {
+    if crate::deadline_passed(ctx) {
+        return Err(JsNativeError::runtime_limit().with_message("script timed out").into());
+    }
+    write_line(stream, msg);
+    Ok(())
+}
+
 impl Logger for HostLogger {
-    fn log(&self, msg: String, _: &ConsoleState, _: &mut Context) -> JsResult<()> {
-        write_line(STREAM_STDOUT, &msg);
-        Ok(())
+    fn log(&self, msg: String, _: &ConsoleState, ctx: &mut Context) -> JsResult<()> {
+        console_write(STREAM_STDOUT, &msg, ctx)
     }
-    fn info(&self, msg: String, _: &ConsoleState, _: &mut Context) -> JsResult<()> {
-        write_line(STREAM_STDOUT, &msg);
-        Ok(())
+    fn info(&self, msg: String, _: &ConsoleState, ctx: &mut Context) -> JsResult<()> {
+        console_write(STREAM_STDOUT, &msg, ctx)
     }
-    fn warn(&self, msg: String, _: &ConsoleState, _: &mut Context) -> JsResult<()> {
-        write_line(STREAM_STDERR, &msg);
-        Ok(())
+    fn warn(&self, msg: String, _: &ConsoleState, ctx: &mut Context) -> JsResult<()> {
+        console_write(STREAM_STDERR, &msg, ctx)
     }
-    fn error(&self, msg: String, _: &ConsoleState, _: &mut Context) -> JsResult<()> {
-        write_line(STREAM_STDERR, &msg);
-        Ok(())
+    fn error(&self, msg: String, _: &ConsoleState, ctx: &mut Context) -> JsResult<()> {
+        console_write(STREAM_STDERR, &msg, ctx)
     }
 }
