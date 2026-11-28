@@ -282,6 +282,10 @@ run_elf_test test_float      "All 14 float tests passed"
 run_elf_test test_fp_ieee    "All 25 fp-ieee tests passed"
 run_elf_test test_bitmanip   "All 27 bitmanip tests passed"
 
+# The official riscv-tests user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/
+# Zbs/Zicond), built for a Linux user hart; known failures in test/isa/KNOWN_FAILURES.
+run_suite "ISA conformance (riscv-tests)" node "$SCRIPT_DIR/isa/run.mjs"
+
 echo ""
 
 # ============================================================

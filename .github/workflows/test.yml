@@ -126,10 +126,11 @@ jobs:
           results-file: userland-results.json
           token: ${{ secrets.STATUS_DISPATCH_TOKEN }}
 
-  # Keeps the syscall-differential goldens honest: the committed corpus runs on
-  # real Linux (this runner's kernel via qemu-user) and must reproduce
-  # test/sysdiff/expected/*.out exactly. The nano side runs in `behavior`.
-  sysdiff-oracle:
+  # Keeps the reference results honest on real Linux (this runner's kernel via
+  # qemu-user): the syscall-differential corpus must reproduce
+  # test/sysdiff/expected/*.out exactly, and every riscv-tests ELF must pass.
+  # The nano side of both runs in `behavior`.
+  oracle:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -140,6 +141,13 @@ jobs:
         run: |
           bash test/sysdiff/oracle.sh
           git diff --exit-code -- test/sysdiff/expected
+      - name: Every riscv-tests ELF passes on Linux
+        run: |
+          fail=0
+          for e in test/isa/bin/*.elf; do
+            timeout 20 qemu-riscv64 "$e" >/dev/null 2>&1 || { echo "FAIL on Linux: $e"; fail=1; }
+          done
+          exit $fail
 
   # Coverage + ratchet (WS-2e): JS lines/branches/functions via c8 and the
   # syscalls the suite actually executes (trace build). Fails when a floor in

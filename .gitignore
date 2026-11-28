@@ -26,6 +26,9 @@ node_modules
 # Coverage output (test/coverage.sh)
 coverage/
 
+# Pinned upstream sources fetched on demand (test/isa/fetch.sh)
+test/isa/.cache/
+
 # Build artifacts
 build/devenv.tar.gz
 build/busybox.gz
