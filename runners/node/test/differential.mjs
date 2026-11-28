@@ -20,16 +20,21 @@
  * Usage: node nodert/test/differential.mjs [--vm]
  */
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Kernel } from "../../../kernel/index.mjs";
+import { Kernel, registerBuiltinServices } from "../../../kernel/index.mjs";
 import { runNode } from "../src/host/runtime.mjs";
+import { BUILTINS } from "./corpus-builtins.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const useVm = process.argv.includes("--vm");
 
 // Corpus: each entry may seed files (path→contents) into the VFS/oracle.
 // `pure: true` means no fs — safe to run against the host-node oracle.
+// `hostfs: true` runs in a fresh working directory on both sides (`D` is its
+// path and the cwd): a temp dir on the host oracle, /work in nodert.
 const CORPUS = [
   { name: "hello", pure: true, src: `console.log("hello world")` },
   { name: "multi-arg", pure: true, src: `console.log("a", 1, true, null, undefined)` },
@@ -63,24 +68,34 @@ const CORPUS = [
   { name: "crypto-base64-digest", pure: true, src: `console.log(require("crypto").createHash("sha256").update("abc").digest("base64"))` },
   // streams (M1)
   { name: "stream-transform", pure: true, src: `const {Readable,Transform}=require("stream"); const up=new Transform({transform(c,e,cb){cb(null,c.toString().toUpperCase())}}); let o=""; up.on("data",d=>o+=d); up.on("end",()=>console.log(o)); Readable.from(["ab","cd"]).pipe(up)` },
+  ...BUILTINS,
 ];
+
+const withDir = (dir, src) => `const D=${JSON.stringify(dir)};\n${src}`;
 
 async function runOnNodert(entry) {
   const kernel = new Kernel();
+  await registerBuiltinServices(kernel); // zlib & co. are kernel services
   if (entry.seedDirs) for (const d of entry.seedDirs) kernel.vfs.mkdir(d, 0o777);
   if (entry.seed) for (const [p, c] of Object.entries(entry.seed)) kernel.vfs.rootMem.createFile(p, c);
-  const r = await runNode(kernel, { argv: ["node", "-e", entry.src], source: entry.src, cwd: "/", env: {}, timeoutMs: 20000 });
+  let src = entry.src, cwd = "/";
+  if (entry.hostfs) { kernel.vfs.mkdir("/work", 0o755); src = withDir("/work", src); cwd = "/work"; }
+  const r = await runNode(kernel, { argv: ["node", "-e", src], source: src, cwd, env: {}, timeoutMs: 20000 });
   return { stdout: r.stdout, exit: r.exitCode };
 }
 
 function runOnHostNode(entry) {
-  // Seed files into host fs at the same absolute paths is unsafe; the pure
-  // corpus has no fs, so the host oracle only runs pure entries.
+  // Seeding files at fixed absolute host paths is unsafe, so the host oracle
+  // runs pure entries, and hostfs entries inside a throwaway temp directory.
+  const dir = entry.hostfs ? mkdtempSync(join(tmpdir(), "nodert-diff-")) : undefined;
+  const src = dir ? withDir(dir, entry.src) : entry.src;
   try {
-    const out = execFileSync(process.execPath, ["-e", entry.src], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
+    const out = execFileSync(process.execPath, ["-e", src], { cwd: dir, encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "pipe"] });
     return { stdout: out, exit: 0 };
   } catch (e) {
     return { stdout: e.stdout ?? "", exit: e.status ?? 1 };
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -110,7 +125,7 @@ let passed = 0, failed = 0, skipped = 0;
 const oracle = useVm ? runOnVm : runOnHostNode;
 
 for (const entry of CORPUS) {
-  if (!useVm && !entry.pure) { skipped++; continue; }
+  if (!useVm && !entry.pure && !entry.hostfs) { skipped++; continue; }
   const got = await runOnNodert(entry);
   const want = oracle(entry);
   const outOk = got.stdout === want.stdout;

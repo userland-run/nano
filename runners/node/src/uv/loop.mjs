@@ -241,7 +241,7 @@ class EventLoop {
     // Truly idle → beforeExit; if it queued work, continue.
     this._onBeforeExit();
     if (this.alive) this._schedule();
-    else if (!this._stopped) this.stop(this._exitCode);
+    else if (!this._stopped) this.stop(this.naturalExitCode ? this.naturalExitCode() : this._exitCode);
   }
 
   onClose(cb) { this._closeCallbacks.push(cb); this._schedule(); }

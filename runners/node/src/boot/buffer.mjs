@@ -25,11 +25,9 @@ function makeBuffer(internalBinding) {
     static from(value, encodingOrOffset, length) {
       if (typeof value === "string") return fromString(value, encodingOrOffset);
       if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && value instanceof SharedArrayBuffer)) {
+        // A view over the same memory, like Node (not a copy).
         const off = encodingOrOffset ?? 0;
-        const len = length ?? value.byteLength - off;
-        const buf = new Buffer(len);
-        buf.set(new Uint8Array(value, off, len));
-        return buf;
+        return new Buffer(value, off, length ?? value.byteLength - off);
       }
       if (ArrayBuffer.isView(value)) { const buf = new Buffer(value.length); buf.set(value); return buf; }
       if (Array.isArray(value)) return new Buffer(value);
@@ -46,6 +44,7 @@ function makeBuffer(internalBinding) {
     }
 
     static isBuffer(o) { return o instanceof Buffer; }
+    static compare(a, c) { return b.compare(a, c); }
     static isEncoding(e) { return ["utf8", "utf-8", "ascii", "latin1", "binary", "base64", "base64url", "hex", "ucs2", "ucs-2", "utf16le", "utf-16le"].includes(String(e).toLowerCase()); }
     static byteLength(str, encoding) {
       if (typeof str !== "string") return str.byteLength ?? str.length;
@@ -81,8 +80,15 @@ function makeBuffer(internalBinding) {
     }
 
     fill(value, start = 0, end = this.length, encoding) {
-      if (typeof value === "string") { const bytes = enc.encode(value); for (let i = start; i < end; i++) this[i] = bytes[(i - start) % bytes.length]; return this; }
-      return super.fill(value, start, end);
+      if (typeof start === "string") { encoding = start; start = 0; end = this.length; }
+      if (typeof value === "string") {
+        const bytes = encoding ? fromString(value, encoding) : enc.encode(value);
+        if (!bytes.length) return super.fill(0, start, end);
+        for (let i = start; i < end; i++) this[i] = bytes[(i - start) % bytes.length];
+        return this;
+      }
+      if (value instanceof Uint8Array) { for (let i = start; i < end; i++) this[i] = value[(i - start) % value.length]; return this; }
+      return super.fill(value & 0xff, start, end);
     }
 
     equals(other) { return b.compare(this, other) === 0; }
@@ -96,20 +102,28 @@ function makeBuffer(internalBinding) {
       return b.indexOfBuffer(this, needle, byteOffset ?? 0, null, true);
     }
     includes(val, byteOffset, encoding) { return this.indexOf(val, byteOffset, encoding) !== -1; }
+    lastIndexOf(val, byteOffset = this.length, encoding) {
+      const needle = typeof val === "number" ? [val & 0xff] : typeof val === "string" ? fromString(val, encoding) : val;
+      if (!needle.length) return Math.min(byteOffset, this.length);
+      for (let i = Math.min(byteOffset, this.length - needle.length); i >= 0; i--) {
+        let j = 0;
+        while (j < needle.length && this[i + j] === needle[j]) j++;
+        if (j === needle.length) return i;
+      }
+      return -1;
+    }
+    swap16() { for (let i = 0; i + 1 < this.length; i += 2) { const t = this[i]; this[i] = this[i + 1]; this[i + 1] = t; } return this; }
+    swap32() { for (let i = 0; i + 3 < this.length; i += 4) { this.subarray(i, i + 4).reverse(); } return this; }
+    swap64() { for (let i = 0; i + 7 < this.length; i += 8) { this.subarray(i, i + 8).reverse(); } return this; }
+    readUIntLE(o, n) { let v = 0, m = 1; for (let i = 0; i < n; i++, m *= 256) v += this[o + i] * m; return v; }
+    readUIntBE(o, n) { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + this[o + i]; return v; }
+    readIntLE(o, n) { const v = this.readUIntLE(o, n); return v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v; }
+    readIntBE(o, n) { const v = this.readUIntBE(o, n); return v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v; }
+    writeUIntLE(v, o, n) { for (let i = 0; i < n; i++) { this[o + i] = v & 0xff; v = Math.floor(v / 256); } return o + n; }
+    writeUIntBE(v, o, n) { for (let i = n - 1; i >= 0; i--) { this[o + i] = v & 0xff; v = Math.floor(v / 256); } return o + n; }
+    writeIntLE(v, o, n) { return this.writeUIntLE(v < 0 ? v + 2 ** (8 * n) : v, o, n); }
+    writeIntBE(v, o, n) { return this.writeUIntBE(v < 0 ? v + 2 ** (8 * n) : v, o, n); }
 
-    readUInt8(o = 0) { return this[o]; }
-    readInt8(o = 0) { return (this[o] << 24) >> 24; }
-    readUInt16LE(o = 0) { return this[o] | (this[o + 1] << 8); }
-    readUInt16BE(o = 0) { return (this[o] << 8) | this[o + 1]; }
-    readUInt32LE(o = 0) { return (this[o] | (this[o + 1] << 8) | (this[o + 2] << 16)) + this[o + 3] * 0x1000000; }
-    readUInt32BE(o = 0) { return this[o] * 0x1000000 + ((this[o + 1] << 16) | (this[o + 2] << 8) | this[o + 3]); }
-    readBigUInt64LE(o = 0) { return new DataView(this.buffer, this.byteOffset).getBigUint64(o, true); }
-    readDoubleLE(o = 0) { return new DataView(this.buffer, this.byteOffset).getFloat64(o, true); }
-    writeUInt8(v, o = 0) { this[o] = v & 0xff; return o + 1; }
-    writeUInt16LE(v, o = 0) { this[o] = v & 0xff; this[o + 1] = (v >>> 8) & 0xff; return o + 2; }
-    writeUInt32LE(v, o = 0) { new DataView(this.buffer, this.byteOffset).setUint32(o, v, true); return o + 4; }
-    writeBigUInt64LE(v, o = 0) { new DataView(this.buffer, this.byteOffset).setBigUint64(o, v, true); return o + 8; }
-    writeDoubleLE(v, o = 0) { new DataView(this.buffer, this.byteOffset).setFloat64(o, v, true); return o + 8; }
 
     toJSON() { return { type: "Buffer", data: [...this] }; }
     get [Symbol.toStringTag]() { return "Uint8Array"; }
@@ -136,6 +150,32 @@ function makeBuffer(internalBinding) {
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
   }
+
+  // Fixed-width reads/writes, all generated over DataView: (U)Int8/16/32,
+  // BigInt64, Float/Double, LE/BE, plus Node's lowercase `Uint` aliases.
+  const dv = (buf) => new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const widths = [["Int8", "Int8", 1], ["UInt8", "Uint8", 1], ["Int16", "Int16", 2], ["UInt16", "Uint16", 2],
+    ["Int32", "Int32", 4], ["UInt32", "Uint32", 4], ["BigInt64", "BigInt64", 8], ["BigUInt64", "BigUint64", 8],
+    ["Float", "Float32", 4], ["Double", "Float64", 8]];
+  for (const [name, dvName, size] of widths) {
+    for (const end of size === 1 ? [""] : ["LE", "BE"]) {
+      const le = end === "LE";
+      const read = function (o = 0) {
+        if (o < 0 || o + size > this.length) throw new RangeError(`The value of "offset" is out of range. It must be >= 0 and <= ${this.length - size}. Received ${o}`);
+        return dv(this)[`get${dvName}`](o, le);
+      };
+      const write = function (v, o = 0) {
+        if (o < 0 || o + size > this.length) throw new RangeError(`The value of "offset" is out of range. It must be >= 0 and <= ${this.length - size}. Received ${o}`);
+        dv(this)[`set${dvName}`](o, v, le);
+        return o + size;
+      };
+      for (const n of new Set([name, name.replace("UInt", "Uint")])) {
+        Buffer.prototype[`read${n}${end}`] = read;
+        Buffer.prototype[`write${n}${end}`] = write;
+      }
+    }
+  }
+  for (const n of ["readUIntLE", "readUIntBE", "writeUIntLE", "writeUIntBE"]) Buffer.prototype[n.replace("UInt", "Uint")] = Buffer.prototype[n];
 
   Buffer.poolSize = 8192;
   return Buffer;

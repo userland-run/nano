@@ -248,6 +248,8 @@ async function boot(ctx) {
   let resolveExit;
   const exitP = new Promise((r) => { resolveExit = r; });
   loop._onExit = (code) => { try { sync("proc.exit", { code }); } catch {} resolveExit(code); };
+  // Running out of work exits with process.exitCode (an explicit exit(code) wins).
+  loop.naturalExitCode = () => (globalThis.process?.exitCode ?? 0) | 0;
 
   // 4b. Initialize the upstream internal modules that the full bootstrap/node.js
   // normally sets up (we run a lean boot, so do the load-bearing ones here).
@@ -370,6 +372,13 @@ async function boot(ctx) {
       chdir(d) { p._cwd = d; hostState.chdir(d); },
       nextTick: (cb, ...a) => loop.nextTick(cb, ...a),
       hrtime: makeHrtime(),
+      uptime: () => performance.now() / 1000,
+      // The host engine owns the heap; report what it exposes (or plausible zeros).
+      memoryUsage: Object.assign(() => {
+        const m = globalThis.performance?.memory;
+        const heapUsed = m?.usedJSHeapSize ?? 0, heapTotal = m?.totalJSHeapSize ?? heapUsed;
+        return { rss: heapTotal, heapTotal, heapUsed, external: 0, arrayBuffers: 0 };
+      }, { rss: () => globalThis.performance?.memory?.totalJSHeapSize ?? 0 }),
       exit(code) { doExit(code ?? p.exitCode ?? 0); },
       on(ev, fn) { (listeners.get(ev) ?? listeners.set(ev, []).get(ev)).push(fn); return p; },
       once(ev, fn) { const w = (...a) => { p.off(ev, w); fn(...a); }; return p.on(ev, w); },
@@ -581,7 +590,7 @@ async function boot(ctx) {
   // the factories only run at require-time, after everything is initialized.
   function shimFactory(norm) {
     switch (norm) {
-      case "fs": return () => makeFsModule({ internalBinding, sync, busAsync, Buffer, EventEmitter: requireModule("events") });
+      case "fs": return () => makeFsModule({ internalBinding, sync, busAsync, Buffer, EventEmitter: requireModule("events"), cwd: () => globalThis.process?.cwd?.() ?? init.cwd ?? "/" });
       // fs/promises → the lean fs shim's promise API (avoids the upstream
       // internal/fs/watchers chain, which needs an fs_event_wrap binding).
       case "fs/promises": case "node:fs/promises": return () => requireModule("fs").promises;

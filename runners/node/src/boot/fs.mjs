@@ -9,9 +9,57 @@
 
 const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0x40, O_TRUNC = 0x200, O_APPEND = 0x400, O_EXCL = 0x80;
 
-function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
+// Node-shaped errors: `code`, negative `errno`, `syscall`, `path` and the
+// "ENOENT: no such file or directory, open '/x'" message libraries match on.
+const ERRNO = { EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EAGAIN: 11, EACCES: 13, EEXIST: 17, EXDEV: 18, ENOTDIR: 20,
+  EISDIR: 21, EINVAL: 22, EMFILE: 24, ENOSPC: 28, EROFS: 30, ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40 };
+const DESC = { EPERM: "operation not permitted", ENOENT: "no such file or directory", EIO: "i/o error",
+  EBADF: "bad file descriptor", EAGAIN: "resource temporarily unavailable", EACCES: "permission denied",
+  EEXIST: "file already exists", EXDEV: "cross-device link not permitted", ENOTDIR: "not a directory",
+  EISDIR: "illegal operation on a directory", EINVAL: "invalid argument", EMFILE: "too many open files",
+  ENOSPC: "no space left on device", EROFS: "read-only file system", ENAMETOOLONG: "name too long",
+  ENOSYS: "function not implemented", ENOTEMPTY: "directory not empty", ELOOP: "too many symbolic links encountered" };
+const SYSCALL = { "fs.open": "open", "fs.read": "read", "fs.write": "write", "fs.close": "close", "fs.stat": "stat",
+  "fs.lstat": "lstat", "fs.readdir": "scandir", "fs.mkdir": "mkdir", "fs.unlink": "unlink", "fs.rename": "rename",
+  "fs.symlink": "symlink", "fs.readlink": "readlink", "fs.realpath": "realpath", "fs.link": "link",
+  "fs.truncate": "open", "fs.chmod": "chmod", "fs.utimes": "utime", "fs.copyfile": "copyfile", "fs.access": "access" };
+function nodeError(code, syscall, path, dest) {
+  const e = new Error(`${code}: ${DESC[code] ?? "unknown error"}, ${syscall}${path !== undefined ? ` '${path}'` : ""}${dest !== undefined ? ` -> '${dest}'` : ""}`);
+  e.code = code;
+  e.errno = -(ERRNO[code] ?? 0);
+  e.syscall = syscall;
+  if (path !== undefined) e.path = path;
+  if (dest !== undefined) e.dest = dest;
+  return e;
+}
+
+/** Resolve `p` against `cwd` and fold "." / ".." (POSIX, like path.resolve). */
+function resolvePath(cwd, p) {
+  const parts = [];
+  for (const seg of (p.startsWith("/") ? p : cwd + "/" + p).split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop(); else parts.push(seg);
+  }
+  return "/" + parts.join("/");
+}
+
+function makeFsModule({ sync: rawSync, busAsync, Buffer, EventEmitter, cwd = () => "/" }) {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
+  // Every bus call made here resolves relative paths against the process cwd
+  // (the bus speaks absolute paths) and throws Node-shaped errors that name
+  // the path as the caller wrote it.
+  const sync = (op, args = {}) => {
+    const call = { ...args };
+    if (typeof call.path === "string") call.path = resolvePath(cwd(), call.path);
+    if (typeof call.path2 === "string") call.path2 = resolvePath(cwd(), call.path2);
+    try { return rawSync(op, call); } catch (e) {
+      if (!e || typeof e.code !== "string" || !ERRNO[e.code]) throw e;
+      const syscall = op === "fs.unlink" && args.flags & 0x200 ? "rmdir" : (SYSCALL[op] ?? op);
+      const twoPath = op === "fs.rename" || op === "fs.link" || op === "fs.copyfile";
+      throw nodeError(e.code, syscall, args.path ?? args.target, twoPath || op === "fs.symlink" ? (op === "fs.symlink" ? args.path : args.path2) : undefined);
+    }
+  };
 
   // fs.watch over the Kernel watch events (async plane). Returns an FSWatcher
   // (EventEmitter) emitting ('rename'|'change', filename). Coalescing happens
@@ -79,6 +127,7 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
     const fd = sync("fs.open", { path: String(path), flags: O_RDONLY }).fd;
     try {
       const st = sync("fs.stat", { path: String(path) });
+      if (st.isDir) throw nodeError("EISDIR", "read");
       const out = new Uint8Array(st.size);
       let pos = 0;
       while (pos < st.size) {
@@ -87,22 +136,27 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
         out.set(new Uint8Array(r.data), pos);
         pos += r.bytes;
       }
-      return encoding ? dec.decode(out) : Buffer.from(out.buffer);
+      const buf = Buffer.from(out.buffer);
+      return encoding ? buf.toString(encoding) : buf;
     } finally { sync("fs.close", { fd }); }
   };
 
   const writeFileSync = (path, data, options) => {
-    const flags = flagToInt(typeof options === "object" ? options?.flag : "w");
-    const bytes = typeof data === "string" ? enc.encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data));
-    const fd = sync("fs.open", { path: String(path), flags, mode: 0o644 }).fd;
+    const flags = flagToInt((typeof options === "object" ? options?.flag : undefined) ?? "w");
+    const encoding = typeof options === "string" ? options : options?.encoding;
+    const bytes = typeof data === "string" ? (encoding && encoding !== "utf8" && encoding !== "utf-8" ? Buffer.from(data, encoding) : enc.encode(data))
+      : (data instanceof Uint8Array ? data : new Uint8Array(data));
+    const fd = sync("fs.open", { path: String(path), flags, mode: typeof options === "object" && options?.mode ? options.mode : 0o644 }).fd;
     try {
-      let pos = 0;
-      while (pos < bytes.length) { const r = sync("fs.write", { fd, data: bytes.subarray(pos), pos }); pos += r.bytes; if (r.bytes === 0) break; }
+      // Bus writes are positional: O_APPEND starts at the current end of file.
+      let pos = flags & O_APPEND ? sync("fs.stat", { path: String(path) }).size : 0;
+      const start = pos;
+      while (pos - start < bytes.length) { const r = sync("fs.write", { fd, data: bytes.subarray(pos - start), pos }); pos += r.bytes; if (r.bytes === 0) break; }
     } finally { sync("fs.close", { fd }); }
   };
 
   const appendFileSync = (path, data, options) =>
-    writeFileSync(path, data, { flag: "a", ...(typeof options === "object" ? options : {}) });
+    writeFileSync(path, data, { flag: "a", ...(typeof options === "object" ? options : typeof options === "string" ? { encoding: options } : {}) });
 
   const existsSync = (path) => { try { sync("fs.access", { path: String(path) }); return true; } catch { return false; } };
   const statSync = (path) => makeStats(sync("fs.stat", { path: String(path) }));
@@ -111,10 +165,15 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
     const recursive = options?.recursive;
     const p = String(path);
     if (recursive) {
+      // Returns the first directory actually created (undefined if none), like Node.
       const parts = p.split("/").filter(Boolean);
-      let cur = "";
-      for (const part of parts) { cur += "/" + part; try { sync("fs.mkdir", { path: cur, mode: options?.mode ?? 0o777 }); } catch (e) { if (e.code !== "EEXIST") throw e; } }
-      return p;
+      let cur = p.startsWith("/") ? "" : ".", first;
+      for (const part of parts) {
+        cur += "/" + part;
+        try { sync("fs.mkdir", { path: cur, mode: options?.mode ?? 0o777 }); first ??= p.startsWith("/") ? cur : cur.slice(2); }
+        catch (e) { if (e.code !== "EEXIST") throw e; }
+      }
+      return first;
     }
     sync("fs.mkdir", { path: p, mode: options?.mode ?? 0o777 });
   };
@@ -124,7 +183,15 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
   const renameSync = (a, b) => sync("fs.rename", { path: String(a), path2: String(b) });
   const readdirSync = (path, options) => {
     const names = sync("fs.readdir", { path: String(path) }).names;
-    if (options?.withFileTypes) return names.map((n) => ({ name: n, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false }));
+    if (options?.withFileTypes) {
+      return names.map((n) => {
+        let st = null;
+        try { st = sync("fs.lstat", { path: String(path) + "/" + n }); } catch {}
+        return { name: n, parentPath: String(path), path: String(path),
+          isFile: () => !!st?.isFile, isDirectory: () => !!st?.isDir, isSymbolicLink: () => !!st?.isSymlink,
+          isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false };
+      });
+    }
     return names;
   };
   const realpathSync = (path) => sync("fs.realpath", { path: String(path) }).path;
@@ -133,6 +200,20 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
   const linkSync = (a, b) => sync("fs.link", { path: String(a), path2: String(b) });
   const chmodSync = (path, mode) => sync("fs.chmod", { path: String(path), mode });
   const copyFileSync = (src, dest) => writeFileSync(dest, readFileSync(src));
+  const truncateSync = (path, len = 0) => sync("fs.truncate", { path: String(path), length: len });
+  const toSec = (t) => (t instanceof Date ? t.getTime() / 1000 : Number(t));
+  const utimesSync = (path, atime, mtime) => sync("fs.utimes", { path: String(path), atime: toSec(atime), mtime: toSec(mtime) });
+  const accessSync = (path, mode) => { sync("fs.access", { path: String(path), mode }); };
+  const mkdtempSync = (prefix) => {
+    const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    for (let tries = 0; tries < 100; tries++) {
+      let suffix = "";
+      for (let i = 0; i < 6; i++) suffix += abc[(Math.random() * abc.length) | 0];
+      try { sync("fs.mkdir", { path: String(prefix) + suffix, mode: 0o700 }); return String(prefix) + suffix; }
+      catch (e) { if (e.code !== "EEXIST") throw e; }
+    }
+    throw nodeError("EEXIST", "mkdtemp", String(prefix) + "XXXXXX");
+  };
 
   // --- fd-based sync ops (open/read/write/close/fstat/ftruncate/fsync) ---
   // Real tools (tsc, esbuild) write output through an fd, not writeFileSync.
@@ -244,13 +325,18 @@ function makeFsModule({ sync, busAsync, Buffer, EventEmitter }) {
     link: async (a, b) => linkSync(a, b),
     chmod: async (p, m) => chmodSync(p, m),
     copyFile: async (s, d) => copyFileSync(s, d),
-    access: async (p) => { sync("fs.access", { path: String(p) }); },
+    access: async (p, mode) => accessSync(p, mode),
+    truncate: async (p, len) => truncateSync(p, len),
+    utimes: async (p, a, m) => utimesSync(p, a, m),
+    mkdtemp: async (prefix) => mkdtempSync(prefix),
   };
 
   return {
     readFileSync, writeFileSync, appendFileSync, existsSync, statSync, lstatSync,
     mkdirSync, rmdirSync, rmSync, unlinkSync, renameSync, readdirSync, realpathSync,
     readlinkSync, symlinkSync, linkSync, chmodSync, copyFileSync,
+    truncateSync, utimesSync, accessSync, mkdtempSync,
+    truncate: cb(truncateSync), utimes: cb(utimesSync), mkdtemp: cb(mkdtempSync),
     openSync, closeSync, writeSync, readSync, fstatSync, ftruncateSync, fsyncSync, fdatasyncSync,
     open: cb(openSync), close: cb(closeSync), read: cb(readSync), write: cb(writeSync),
     fstat: cb(fstatSync), ftruncate: cb(ftruncateSync), fsync: cb(fsyncSync),
