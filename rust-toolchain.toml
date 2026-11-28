@@ -1,3 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+#
+# Pinned nightly: the shared-memory wasm build recompiles core/alloc with
+# +atomics,+bulk-memory via build-std (needs rust-src), and later nightlies'
+# wasm-ld reject the env host imports this one links. Bump deliberately, in its
+# own PR, with the full test suite green.
 [toolchain]
-channel = "nightly"
-targets = ["wasm32-unknown-unknown"]
+channel = "nightly-2026-02-17"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown", "wasm32-wasip1"]

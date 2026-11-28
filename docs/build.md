@@ -2,11 +2,25 @@
 
 ## Prerequisites
 
-- **Rust** (stable toolchain) with `wasm32-unknown-unknown` target
-- **Node.js** (v18+) for running tests and the demo dev server
+- **Rust** via `rustup`: the exact **nightly** pinned in `rust-toolchain.toml`
+  (currently `nightly-2026-02-17`, with `rust-src` and the `wasm32-unknown-unknown` +
+  `wasm32-wasip1` targets). The shared-memory wasm recompiles `core`/`alloc` with
+  `+atomics,+bulk-memory` via build-std, which needs nightly + `rust-src`; later
+  nightlies' `wasm-ld` reject the host imports this one links. Install it with
+  `bash .github/scripts/install-toolchain.sh` (what CI runs) — don't override it with
+  `RUSTUP_TOOLCHAIN` or `+toolchain`. Bump it deliberately, in its own PR, with the
+  full suite green.
+- **Node.js** v20+ for running tests (CI runs 20, 22 and 24)
+- **Git LFS** for the guest images (`git lfs pull`); the Makefile refuses to embed an
+  un-pulled LFS pointer file
 - **Docker** (optional, for building the devenv tarball)
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. The WASM target is added automatically.
+Every `cargo build` runs `--locked` against the committed `Cargo.lock` files; use
+`make CARGO_LOCKED= <target>` only while deliberately updating dependencies.
+
+`wasm/*.wasm` are build outputs and are not tracked: run `make build-minimal` (and
+`make build-boa`) before `bash test/run_tests.sh`. Released copies are attached to
+each GitHub Release.
 
 ## Build Targets
 
@@ -97,7 +111,8 @@ make test             # Build minimal + run all tests
 make test-devenv      # Build bundled + run all tests including devenv tools
 
 # Individual test commands:
-bash test/run_tests.sh              # Run tests (requires wasm/nano.wasm)
+bash test/run_tests.sh              # Run tests (emulator phases SKIP without wasm/nano.wasm)
+bash test/run_tests.sh --strict     # CI mode: an un-allow-listed SKIP fails (NANO_ALLOW_SKIP=<ERE>)
 bash test/run_tests.sh --build      # Build test ELFs first (needs riscv64 cross-compiler)
 bash test/run_tests.sh --verbose    # With instruction tracing
 

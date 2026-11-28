@@ -9,6 +9,20 @@ OUT_DIR = wasm
 # (more reliable than the `-Z build-std` flag across cargo versions).
 BUILD_STD = CARGO_UNSTABLE_BUILD_STD=core,alloc,panic_abort
 
+# Every build resolves exactly the committed Cargo.lock (reproducible releases).
+# Override with `make CARGO_LOCKED= build` while deliberately updating deps.
+CARGO_LOCKED ?= --locked
+
+# require_elf <path>: fail unless <path> is a real ELF. A clone without
+# `git lfs pull` leaves ~130-byte LFS pointer files where the guest images
+# should be, and embedding one of those yields a runtime that can't boot.
+define require_elf
+	@test -f $(1) || (echo "ERROR: $(1) not found." && exit 1)
+	@if [ "$$(head -c 4 $(1) | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]; then \
+		if head -c 40 $(1) | grep -q git-lfs; then echo "ERROR: $(1) is a Git LFS pointer - run 'git lfs pull'"; \
+		else echo "ERROR: $(1) is not an ELF"; fi; exit 1; fi
+endef
+
 # Scripting component (Boa). Built as an independent crate with its OWN linear
 # memory, so it must NOT inherit nano's .cargo/config.toml rustflags
 # (--shared-memory/--import-memory). RUSTFLAGS via the environment fully
@@ -24,36 +38,36 @@ WASM_OPT_FEATURES = --enable-bulk-memory --enable-sign-ext --enable-nontrapping-
 # are NOT embedded — they install from the catalog into the guest VFS on demand.
 # No bundled-binary prerequisites; small and fast to build.
 build:
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.wasm
 
 # Legacy all-in-one: bundle busybox + node + devenv into wasm/nano.wasm for a
 # fully-offline build (no catalog/CDN at first use). Requires the prebuilt images.
 build-full:
-	@test -f runners/riscv/images/busybox || (echo "ERROR: runners/riscv/images/busybox not found." && exit 1)
-	@test -f runners/riscv/images/node || (echo "ERROR: runners/riscv/images/node not found." && exit 1)
+	$(call require_elf,runners/riscv/images/busybox)
+	$(call require_elf,runners/riscv/images/node)
 	@test -f build/devenv.tar.gz || (echo "ERROR: build/devenv.tar.gz not found. Run 'make devenv' first." && exit 1)
 	gzip -9 -k -f runners/riscv/images/busybox && mv runners/riscv/images/busybox.gz build/busybox.gz
 	gzip -9 -k -f runners/riscv/images/node && mv runners/riscv/images/node.gz build/node.gz
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release --features demo
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release --features demo
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.wasm
 
 # Minimal build: bare emulator, no bundled binaries (fast, for development/testing).
 # Keeps the `trace` feature so `node test/run.mjs --trace` still counts syscalls.
 build-minimal:
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release --no-default-features --features trace
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release --no-default-features --features trace
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.wasm
 
 # Release artifact: plain conformance runtime → wasm/nano.min.wasm (no bundled
 # binaries, no per-syscall trace). Used for the pass/fail + golden-output run.
 build-min:
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release --no-default-features
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release --no-default-features
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.min.wasm
 
 # Release artifact: trace conformance runtime → wasm/nano.trace.wasm. Same bare
 # emulator, but emits a debug_log(0x0A | nr) on every syscall for coverage.
 build-trace:
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release --no-default-features --features trace
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release --no-default-features --features trace
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.trace.wasm
 
 # Release artifact: busybox-bundled runtime → wasm/nano.busybox.wasm. Bare
@@ -61,16 +75,16 @@ build-trace:
 # CI. Used by the SDK and terminal smoke runs that must actually execute
 # `echo`/`sort`/etc.
 build-busybox:
-	@test -f runners/riscv/images/busybox || (echo "ERROR: runners/riscv/images/busybox not found." && exit 1)
+	$(call require_elf,runners/riscv/images/busybox)
 	gzip -9 -k -f runners/riscv/images/busybox && mv runners/riscv/images/busybox.gz build/busybox.gz
-	$(BUILD_STD) cargo build --target $(WASM_TARGET) --release --no-default-features --features busybox
+	$(BUILD_STD) cargo build $(CARGO_LOCKED) --target $(WASM_TARGET) --release --no-default-features --features busybox
 	cp target/$(WASM_TARGET)/release/nanovm.wasm $(OUT_DIR)/nano.busybox.wasm
 
 # Scripting engine: build boa.wasm (independent crate). Size-optimizes with
 # wasm-opt when available, but never fails the build if wasm-opt is missing or
 # rejects the module — it only ever shrinks a valid artifact in place.
 build-boa:
-	RUSTFLAGS='$(BOA_RUSTFLAGS)' cargo build --release --target $(WASM_TARGET) --manifest-path $(BOA_DIR)/Cargo.toml
+	RUSTFLAGS='$(BOA_RUSTFLAGS)' cargo build $(CARGO_LOCKED) --release --target $(WASM_TARGET) --manifest-path $(BOA_DIR)/Cargo.toml
 	cp $(BOA_DIR)/target/$(WASM_TARGET)/release/boa.wasm $(OUT_DIR)/boa.wasm
 	@if command -v wasm-opt >/dev/null 2>&1; then \
 		echo "wasm-opt -Oz $(OUT_DIR)/boa.wasm"; \
@@ -88,7 +102,7 @@ build-boa:
 # rg = a minimal `rg --files` (recursive enumeration; opencode's turn blocker).
 build-rg:
 	rustup target add wasm32-wasip1 2>/dev/null || true
-	cargo build --release --target wasm32-wasip1 --manifest-path apps/core/build/rg/Cargo.toml
+	cargo build $(CARGO_LOCKED) --release --target wasm32-wasip1 --manifest-path apps/core/build/rg/Cargo.toml
 	cp apps/core/build/rg/target/wasm32-wasip1/release/rg.wasm apps/core/rg.wasm
 	@ls -lh apps/core/rg.wasm | awk '{print "rg.wasm:", $$5}'
 
@@ -96,7 +110,7 @@ build-rg:
 # pure-Rust `image` crate; the catalog's first kind:"wasm-app" image tool.
 build-photon:
 	rustup target add wasm32-wasip1 2>/dev/null || true
-	cargo build --release --target wasm32-wasip1 --manifest-path apps/core/build/photon/Cargo.toml
+	cargo build $(CARGO_LOCKED) --release --target wasm32-wasip1 --manifest-path apps/core/build/photon/Cargo.toml
 	cp apps/core/build/photon/target/wasm32-wasip1/release/photon.wasm apps/core/photon.wasm
 	@ls -lh apps/core/photon.wasm | awk '{print "photon.wasm:", $$5}'
 
@@ -104,7 +118,7 @@ build-photon:
 # JPEG/PNG/WebP/HEIF; the catalog's `exifstrip` wasm-app (tools page /tools/exif/).
 build-exifstrip:
 	rustup target add wasm32-wasip1 2>/dev/null || true
-	cargo build --release --target wasm32-wasip1 --manifest-path apps/core/build/exifstrip/Cargo.toml
+	cargo build $(CARGO_LOCKED) --release --target wasm32-wasip1 --manifest-path apps/core/build/exifstrip/Cargo.toml
 	cp apps/core/build/exifstrip/target/wasm32-wasip1/release/exifstrip.wasm apps/core/exifstrip.wasm
 	@ls -lh apps/core/exifstrip.wasm | awk '{print "exifstrip.wasm:", $$5}'
 

@@ -3,15 +3,17 @@
 
 specs/
 
-# Rust
+# Rust (Cargo.lock files are committed: builds run with --locked)
 target/
-Cargo.lock
 
-# WASM build artifacts
-
+# WASM build artifacts — `make build*` outputs; releases attach the canonical
+# copies (catalog/sdk/terminal CI fetch those by tag). nano-syscalls.json stays
+# tracked: it is the reviewed syscall manifest.
+wasm/*.wasm
 pkg/
 
-# Editors
+# Editors / tooling
+.serena/
 *.swp
 *.swo
 *~
