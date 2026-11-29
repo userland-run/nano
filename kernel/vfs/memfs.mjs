@@ -200,6 +200,9 @@ class MemFS {
 
     if ((flags & O_DIRECTORY) && !node.isDir) return ENOTDIR;
 
+    // Write access, O_CREAT or O_TRUNC on a directory is EISDIR (Linux).
+    if (node.isDir && ((flags & 3) !== 0 || (flags & (O_CREAT | O_TRUNC)))) return EISDIR;
+
     if (node.isDir) {
       const hostFd = this.nextHostFd++;
       const entries = [".", "..", ...node.children.keys()];

@@ -21,6 +21,11 @@ const SYS_UNLINKAT: u64 = 35;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_CHDIR: u64 = 49;
 const SYS_FCHMODAT: u64 = 53;
+const SYS_SYMLINKAT: u64 = 36;
+const SYS_LINKAT: u64 = 37;
+const SYS_TRUNCATE: u64 = 45;
+const SYS_FTRUNCATE: u64 = 46;
+const SYS_FCHMOD: u64 = 52;
 const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
 const SYS_PIPE2: u64 = 59;
@@ -746,13 +751,53 @@ pub unsafe fn handle(vm: &mut Vm) {
                 return;
             }
         }
+        // A NULL path means "the dirfd itself" (futimens) — not for AT_FDCWD.
+        SYS_UTIMENSAT if a1 == 0 && a0 as i32 == -100 => EFAULT,
         SYS_UTIMENSAT => {
             sys_fs_request(vm, SYS_UTIMENSAT as i32, a0 as i32, a1, a2 as i64, a3 as i64);
             return;
         }
+        // truncate(path, len) / ftruncate(fd, len): the host owns file sizes.
+        SYS_TRUNCATE | SYS_FTRUNCATE if (a1 as i64) < 0 => EINVAL,
+        SYS_TRUNCATE => {
+            if a0 == 0 {
+                EFAULT
+            } else {
+                sys_fs_request(vm, SYS_TRUNCATE as i32, -100, a0, a1 as i64, 0);
+                return;
+            }
+        }
+        SYS_FTRUNCATE => {
+            sys_fs_request(vm, SYS_FTRUNCATE as i32, a0 as i32, 0, a1 as i64, 0);
+            return;
+        }
+        SYS_FCHMOD => {
+            sys_fs_request(vm, SYS_FCHMOD as i32, a0 as i32, 0, (a1 & 0o7777) as i64, 0);
+            return;
+        }
+        // linkat(olddirfd, oldpath, newdirfd, newpath, flags): AT_SYMLINK_FOLLOW
+        // (0x400) and AT_EMPTY_PATH (0x1000) are the only valid flags.
+        SYS_LINKAT => {
+            if a4 & !0x1400 != 0 {
+                EINVAL
+            } else {
+                sys_fs_request_2paths(vm, SYS_LINKAT as i32, a0 as i32, a1, a2 as i32, a3, a4 as i64);
+                return;
+            }
+        }
+        // symlinkat(target, newdirfd, linkpath): the link path is resolved
+        // against newdirfd (FS_PATH, fd); the target is stored verbatim (FS_PATH2).
+        SYS_SYMLINKAT => {
+            if a0 == 0 || a2 == 0 {
+                EFAULT
+            } else {
+                sys_fs_request_2paths(vm, SYS_SYMLINKAT as i32, a1 as i32, a2, -100, a0, 0);
+                return;
+            }
+        }
         SYS_RENAMEAT2 => {
             // Copy first path, then second path into path2
-            sys_fs_request_rename(vm, a0 as i32, a1, a2 as i32, a3, a4 as i64);
+            sys_fs_request_2paths(vm, SYS_RENAMEAT2 as i32, a0 as i32, a1, a2 as i32, a3, a4 as i64);
             return;
         }
         SYS_STATX => {
@@ -1949,10 +1994,11 @@ unsafe fn sys_fs_request(
     vm.status = STATUS_FS_PENDING;
 }
 
-/// renameat2(olddirfd, oldpath, newdirfd, newpath, flags): fd = olddirfd,
-/// arg1 = newdirfd, arg2 = flags; paths in FS_PATH / FS_PATH2.
-unsafe fn sys_fs_request_rename(
+/// A two-path request (renameat2, linkat, symlinkat): fd = the first path's
+/// dirfd, arg1 = the second's, arg2 = flags; paths in FS_PATH / FS_PATH2.
+unsafe fn sys_fs_request_2paths(
     vm: &mut Vm,
+    syscall_nr: i32,
     old_dirfd: i32,
     old_path_addr: u64,
     new_dirfd: i32,
@@ -1967,7 +2013,7 @@ unsafe fn sys_fs_request_rename(
         vm.x[10] = r as u64;
         return;
     }
-    vm.fs_request.syscall_nr = SYS_RENAMEAT2 as i32;
+    vm.fs_request.syscall_nr = syscall_nr;
     vm.fs_request.fd = old_dirfd;
     vm.fs_request.arg1 = new_dirfd as i64;
     vm.fs_request.arg2 = flags;

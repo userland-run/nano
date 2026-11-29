@@ -16,6 +16,7 @@ import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { randomFill } from "./random.mjs";
 import { checkElf } from "./elf-check.mjs";
+import { applyUtimens } from "./utimens.mjs";
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
 // ============================================================
@@ -95,6 +96,11 @@ const SYS_MKDIRAT    = 34;
 const SYS_UNLINKAT   = 35;
 const SYS_FACCESSAT  = 48;
 const SYS_FCHMODAT   = 53;
+const SYS_SYMLINKAT  = 36;
+const SYS_LINKAT     = 37;
+const SYS_TRUNCATE   = 45;
+const SYS_FTRUNCATE  = 46;
+const SYS_FCHMOD     = 52;
 const SYS_OPENAT     = 56;
 const SYS_CLOSE      = 57;
 const SYS_GETDENTS64 = 61;
@@ -2579,7 +2585,7 @@ class NanoVM {
     // Path-taking *at() syscalls resolve relative paths against their dirfd
     // (the request's fd field); execve/chdir and the rest use the cwd.
     const AT_CALLS = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
-      SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2];
+      SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE];
     const path = this._resolvePath(rawPath, AT_CALLS.includes(syscallNr) ? gfd : AT_FDCWD);
 
     if (syscallNr === SYS_EXECVE) {
@@ -3052,7 +3058,68 @@ class NanoVM {
       }
 
       case SYS_UTIMENSAT: {
-        result = 0; // stub
+        // arg1 = struct timespec times[2] (0 = now), arg2 = flags. An empty
+        // path with a dirfd is futimens(fd).
+        const AT_SYMLINK_NOFOLLOW = 0x100;
+        if (arg2 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { result = -22; break; }
+        let node;
+        if (!rawPath) {
+          if (gfd === AT_FDCWD) { result = -2; break; } // "" relative to the cwd (NULL is EFAULT in Rust)
+          const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+          const desc = fe && this._desc(fe);
+          if (!desc) { result = -9; break; }
+          node = desc.node;
+        } else {
+          node = memfs.resolve(path, !(arg2 & AT_SYMLINK_NOFOLLOW));
+          if (!node) { result = -2; break; }
+        }
+        const timesG = arg1 >>> 0;
+        if (timesG && !this._guestOk(timesG, 32)) { result = -14; break; }
+        result = applyUtimens(dv, timesG ? ramPtr + timesG : -1, node);
+        break;
+      }
+
+      case SYS_TRUNCATE: {
+        result = rawPath ? memfs.truncate(path, arg1) : -2;
+        break;
+      }
+
+      case SYS_FTRUNCATE: {
+        // Linux: EINVAL unless a regular file open for writing.
+        const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+        if (!fe || fe.fd_type === 0) { result = -9; break; }
+        const desc = this._desc(fe);
+        if (!desc || !desc.node.isFile || (desc.flags & 3) === 0) { result = -22; break; }
+        result = memfs.ftruncate(fe.host_fd, arg1);
+        break;
+      }
+
+      case SYS_FCHMOD: {
+        const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+        if (!fe || fe.fd_type === 0) { result = -9; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = 0; break; } // pipes/sockets/ttys: nothing to record
+        desc.node.mode = (desc.node.mode & ~0o7777) | (arg1 & 0o7777);
+        result = 0;
+        break;
+      }
+
+      case SYS_LINKAT: {
+        // fd = olddirfd, arg1 = newdirfd, arg2 = flags (AT_SYMLINK_FOLLOW 0x400).
+        const path2 = this._resolvePath(rawPath2(), arg1);
+        if (typeof path2 === "number") { result = path2; break; }
+        if (!rawPath || !rawPath2()) { result = -2; break; }
+        let src = path;
+        if (arg2 & 0x400) { const real = memfs.realpath(path); if (typeof real === "number") { result = real; break; } src = real; }
+        result = memfs.link(src, path2);
+        break;
+      }
+
+      case SYS_SYMLINKAT: {
+        // path = the link (resolved against newdirfd); path2 = the target, verbatim.
+        const target = rawPath2();
+        if (!target || !rawPath) { result = -2; break; }
+        result = memfs.symlink(path, target);
         break;
       }
 

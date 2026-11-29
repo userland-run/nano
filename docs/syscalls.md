@@ -39,7 +39,12 @@ Syscalls are handled in two ways:
 | 276 | renameat2 | Move/rename |
 | 48 | faccessat | Access check |
 | 53 | fchmodat | Change file permissions |
-| 88 | utimensat | Update timestamps |
+| 88 | utimensat | Update timestamps (mtime, UTIME_NOW/UTIME_OMIT; futimens via a NULL path) |
+| 36 | symlinkat | Create a symbolic link (EEXIST on an existing name) |
+| 37 | linkat | Create a hard link (AT_SYMLINK_FOLLOW) |
+| 45 | truncate | Set a file's size by path |
+| 46 | ftruncate | Set an open file's size (EINVAL unless open for writing) |
+| 52 | fchmod | Change an open file's permissions |
 | 81 | sync | Returns 0 (MemFS is always consistent) |
 | 82 | fsync | Returns 0 |
 | 83 | fdatasync | Returns 0 |

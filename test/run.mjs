@@ -16,6 +16,7 @@ import { fileURLToPath } from "url";
 import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
 import { randomFill } from "../runners/riscv/host/random.mjs";
+import { applyUtimens } from "../runners/riscv/host/utimens.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -447,7 +448,8 @@ const SYS_GETCWD = 17, SYS_MKDIRAT = 34, SYS_UNLINKAT = 35,
       SYS_WRITE = 64, SYS_READV = 65, SYS_WRITEV = 66, SYS_PREAD64 = 67, SYS_PREADV = 69, SYS_PWRITEV = 70,
       SYS_READLINKAT = 78, SYS_NEWFSTATAT = 79, SYS_FSTAT = 80,
       SYS_UTIMENSAT = 88, SYS_RENAMEAT2 = 276, SYS_STATX = 291,
-      SYS_DUP3 = 24, SYS_FCNTL = 25, SYS_CHDIR = 49, SYS_MMAP = 222;
+      SYS_DUP3 = 24, SYS_FCNTL = 25, SYS_CHDIR = 49, SYS_MMAP = 222,
+      SYS_SYMLINKAT = 36, SYS_LINKAT = 37, SYS_TRUNCATE = 45, SYS_FTRUNCATE = 46, SYS_FCHMOD = 52;
 
 function processFsRequest() {
   const reqPtr  = X.vm_fs_request_ptr(vmPtr);
@@ -473,9 +475,9 @@ function processFsRequest() {
 
   // *at() syscalls resolve relative paths against their dirfd (the fd field).
   const atCall = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
-    SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2].includes(syscallNr);
+    SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE].includes(syscallNr);
   const path = resolvePath(rawPath, atCall ? gfd : -100);
-  const path2 = syscallNr === SYS_RENAMEAT2 && rawPath2 ? resolvePath(rawPath2, arg1) : "";
+  const path2 = (syscallNr === SYS_RENAMEAT2 || syscallNr === SYS_LINKAT) && rawPath2 ? resolvePath(rawPath2, arg1) : "";
 
   let result = 0;
 
@@ -754,7 +756,57 @@ function processFsRequest() {
     }
 
     case SYS_UTIMENSAT: {
-      result = 0; // stub
+      // Mirrors runners/riscv/host/nanovm.mjs (arg1 = times, arg2 = flags).
+      if (arg2 & ~0x1100) { result = -22; break; }
+      let node;
+      if (!rawPath) {
+        const fe = gfd >= 0 && gfd < MAX_FDS ? fdRead(dv, gfd) : null;
+        const desc = fe && fdDesc(fe);
+        if (!desc) { result = gfd === -100 ? -2 : -9; break; }
+        node = desc.node;
+      } else {
+        node = memfs.resolve(path, !(arg2 & 0x100));
+        if (!node) { result = -2; break; }
+      }
+      result = applyUtimens(dv, arg1 ? ramPtr + (arg1 >>> 0) : -1, node);
+      break;
+    }
+
+    case SYS_TRUNCATE: {
+      result = rawPath ? memfs.truncate(path, arg1) : -2;
+      break;
+    }
+
+    case SYS_FTRUNCATE: {
+      const fe = gfd >= 0 && gfd < MAX_FDS ? fdRead(dv, gfd) : null;
+      if (!fe || fe.fd_type === 0) { result = -9; break; }
+      const desc = fdDesc(fe);
+      if (!desc || !desc.node.isFile || (desc.flags & 3) === 0) { result = -22; break; }
+      result = memfs.ftruncate(fe.host_fd, arg1);
+      break;
+    }
+
+    case SYS_FCHMOD: {
+      const fe = gfd >= 0 && gfd < MAX_FDS ? fdRead(dv, gfd) : null;
+      if (!fe || fe.fd_type === 0) { result = -9; break; }
+      const desc = fdDesc(fe);
+      if (desc) desc.node.mode = (desc.node.mode & ~0o7777) | (arg1 & 0o7777);
+      result = 0;
+      break;
+    }
+
+    case SYS_LINKAT: {
+      if (!rawPath || !rawPath2) { result = -2; break; }
+      if (typeof path2 === "number") { result = path2; break; }
+      let src = path;
+      if (arg2 & 0x400) { const real = memfs.realpath(path); if (typeof real === "number") { result = real; break; } src = real; }
+      result = memfs.link(src, path2);
+      break;
+    }
+
+    case SYS_SYMLINKAT: {
+      if (!rawPath || !rawPath2) { result = -2; break; }
+      result = memfs.symlink(path, rawPath2);
       break;
     }
 

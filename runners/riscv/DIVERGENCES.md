@@ -26,32 +26,6 @@ of `*` matches any differing value (outputs that vary run to run).
 | SD-events-11 | events | `epoll_pwait ready` | `0` | `1` | WS-3d: epoll does not report readiness for PIPE fds |
 | SD-events-12 | events | `epoll data` | `0` | `42` | WS-3d: epoll does not report readiness for PIPE fds |
 | SD-events-13 | events | `epoll events` | `0x0` | `0x1` | WS-3d: epoll does not report readiness for PIPE fds |
-| SD-fileio-01 | fileio | `openat dir as file for write` | `4` | `-EISDIR` | WS-5: opening a directory for writing is allowed (should be EISDIR) |
-| SD-fileio-08 | fileio | `ftruncate grow` | `-ENOSYS` | `0` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-09 | fileio | `size` | `15` | `20` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-10 | fileio | `pread hole` | `0` | `5` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-11 | fileio | `hole is zeros` | `no` | `yes` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-12 | fileio | `ftruncate shrink` | `-ENOSYS` | `0` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-13 | fileio | `read after shrink` | `15` | `4` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-14 | fileio | `ftruncate negative` | `-ENOSYS` | `-EINVAL` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-15 | fileio | `statx size` | `15` | `4` | WS-3d: ftruncate is not implemented (ENOSYS); sizes downstream follow |
-| SD-fileio-16 | fileio | `mtime sec` | `*` | `1234567890` | WS-3d: utimensat is a stub: explicit timestamps are ignored |
-| SD-fileio-17 | fileio | `utimensat missing` | `0` | `-ENOENT` | WS-3d: utimensat stub does not resolve the path (no ENOENT) |
-| SD-fileio-18 | fileio | `dup` | `5` | `4` | WS-5: knock-on: the bogus directory open above holds fd 4 |
-| SD-fileio-19 | fileio | `size after append` | `17` | `6` | WS-3d: knock-on of ftruncate (file was never shrunk) |
-| SD-fileio-20 | fileio | `linkat` | `-ENOSYS` | `0` | WS-3d: linkat is not implemented (ENOSYS) |
-| SD-fileio-21 | fileio | `nlink` | `1` | `2` | WS-3d: linkat is not implemented (ENOSYS) |
-| SD-fileio-22 | fileio | `symlinkat` | `-ENOSYS` | `0` | WS-3d: linkat is not implemented (ENOSYS) |
-| SD-fileio-23 | fileio | `readlinkat` | `-ENOENT` | `1` | WS-3d: linkat is not implemented (ENOSYS) |
-| SD-fileio-24 | fileio | `lstat mode` | `0x81a4` | `0xa1ff` | WS-3d: symlinkat is not implemented (ENOSYS); the link never exists |
-| SD-fileio-25 | fileio | `renameat2 into sub` | `-ENOENT` | `0` | WS-3d: knock-on of linkat: the hardlink to move never existed |
-| SD-fileio-26 | fileio | `rmdir non-empty` | `0` | `-ENOTEMPTY` | WS-3d: knock-on of linkat: the hardlink to move never existed |
-| SD-fileio-27 | fileio | `unlinkat file` | `-ENOENT` | `0` | WS-3d: linkat is not implemented (ENOSYS) |
-| SD-fileio-28 | fileio | `rmdir empty` | `-ENOENT` | `0` | WS-3d: knock-on of linkat: the hardlink to move never existed |
-| SD-fileio-29 | fileio | `fchmod` | `-ENOSYS` | `0` | WS-3d: fchmod is not implemented (ENOSYS) |
-| SD-fileio-30 | fileio | `mode after fchmod` | `0x81a4` | `0x8180` | WS-3d: fchmod is not implemented (ENOSYS) |
-| SD-fileio-31 | fileio | `getdents64 entries` | `3` | `4` | WS-3d: knock-on of symlinkat (one entry missing) |
-| SD-fileio-32 | fileio | `getdents64 has a and l` | `no` | `yes` | WS-3d: knock-on of symlinkat (one entry missing) |
 | SD-net-01 | net | `SO_TYPE value` | `0` | `1` | WS-3d: getsockopt is a stub that reports 0 for every option |
 | SD-net-02 | net | `bind in use` | `0` | `-EADDRINUSE` | WS-3d: bind does not detect a port already bound by a listening socket |
 | SD-net-06 | net | `socketpair AF_UNIX` | `-ENOSYS` | `0` | WS-3d: socketpair (AF_UNIX) is not implemented |
