@@ -15,6 +15,7 @@
 import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { randomFill } from "./random.mjs";
+import { checkElf } from "./elf-check.mjs";
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
 // ============================================================
@@ -1941,11 +1942,19 @@ class NanoVM {
   }
 
   /** Read a NUL-terminated C string from guest address `gptr`. */
-  _readGuestCStr(gptr) {
+  /**
+   * Read a NUL-terminated guest string, never past guest RAM. Returns null
+   * when it runs off RAM or exceeds `max` bytes without a NUL (Linux's
+   * MAX_ARG_STRLEN for argv/envp strings).
+   */
+  _readGuestCStr(gptr, max = 131072) {
     if (!gptr) return "";
-    const view = new Uint8Array(this._memory.buffer, this._ramPtr + (gptr >>> 0));
-    let e = 0;
-    while (e < view.length && e < 8192 && view[e] !== 0) e++;
+    const g = Number(gptr);
+    if (!Number.isSafeInteger(g) || g < 0 || g >= this._ramSize) return null;
+    const lim = Math.min(max, this._ramSize - g);
+    const view = new Uint8Array(this._memory.buffer, this._ramPtr + g, lim);
+    const e = view.indexOf(0);
+    if (e < 0) return null;
     // `.slice()` (not `.subarray()`) — copies into a non-shared ArrayBuffer.
     // The browser's TextDecoder rejects views backed by the SharedArrayBuffer
     // that `_memory.buffer` is (WASM memory is shared:true). Node's is lenient,
@@ -1953,17 +1962,26 @@ class NanoVM {
     return new TextDecoder().decode(view.slice(0, e));
   }
 
-  /** Read a NULL-terminated array of guest string pointers (argv/envp). */
+  /**
+   * Read a NULL-terminated array of guest string pointers (argv/envp).
+   * Returns -14 (EFAULT) for a pointer or string outside guest RAM, and -7
+   * (E2BIG) past Linux's limits (ARG_MAX-ish 2 MiB total, 128 KiB per string).
+   */
   _readGuestStrArray(gptr) {
     const out = [];
     if (!gptr) return out;
     const dv = new DataView(this._memory.buffer);
-    let p = this._ramPtr + (gptr >>> 0);
-    for (let i = 0; i < 4096; i++) {
-      const strPtr = Number(dv.getBigUint64(p, true));
+    let total = 0;
+    for (let i = 0; ; i++) {
+      const at = Number(gptr) + i * 8;
+      if (at + 8 > this._ramSize) return -14;
+      const strPtr = Number(dv.getBigUint64(this._ramPtr + at, true));
       if (strPtr === 0) break;
-      out.push(this._readGuestCStr(strPtr));
-      p += 8;
+      const str = this._readGuestCStr(strPtr);
+      if (str === null) return this._readGuestCStr(strPtr, Infinity) === null ? -14 : -7;
+      total += str.length + 1 + 8;
+      if (total > 2 * 1024 * 1024) return -7;
+      out.push(str);
     }
     return out;
   }
@@ -2170,8 +2188,11 @@ class NanoVM {
    */
   _doExecve(dv, execPath, argvPtr, envpPtr) {
     const X = this._exports;
+    const fail = (errno) => { this._setA0(dv, errno); dv.setInt32(this._vmPtr + 528, STATUS_OK, true); };
     const argv = this._readGuestStrArray(argvPtr);
     const envp = this._readGuestStrArray(envpPtr);
+    if (typeof argv === "number") return fail(argv);
+    if (typeof envp === "number") return fail(envp);
 
     // Kernel routing seam (spec §14.2): consult the spawn routing table
     // BEFORE the VM-side resolution. A program pinned to a non-vm tier with a
@@ -2218,13 +2239,11 @@ class NanoVM {
     const elfBytes = (busyboxNode && target === busyboxNode && this._busyboxElf)
       ? this._busyboxElf
       : (target.data && target.data.length ? target.data : null);
-    if (!elfBytes || elfBytes.length < 4 ||
-        elfBytes[0] !== 0x7f || elfBytes[1] !== 0x45 ||
-        elfBytes[2] !== 0x4c || elfBytes[3] !== 0x46) {
-      this._setA0(dv, -8); // ENOEXEC — not an ELF image
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
-      return;
-    }
+    // Everything elf.rs would reject is rejected HERE, while the old image is
+    // still intact and execve can return an error to it (point of no return
+    // is _resetVM below).
+    const bad = elfBytes ? checkElf(elfBytes, this._ramSize) : -8;
+    if (bad) return fail(bad);
 
     // Preserve inherited fds + cwd + tty/termios across the image replacement.
     // Like a real execve, the controlling tty's state (isatty + winsize + the
@@ -2252,8 +2271,11 @@ class NanoVM {
     const loadRc = X.vm_load_elf(v, 0, elfBytes.length);
     const dv2 = new DataView(this._memory.buffer);
     if (loadRc !== 0) {
-      this._setA0(dv2, -8); // ENOEXEC
-      dv2.setInt32(v + 528, STATUS_OK, true);
+      // Past the point of no return there is no image to return to: like
+      // Linux, the process dies (SIGSEGV), it doesn't resume garbage.
+      dv2.setInt32(v + 532, 128 + 11, true);  // exit_code
+      dv2.setInt32(v + 3944, 11, true);       // term_sig = SIGSEGV
+      dv2.setInt32(v + 528, STATUS_FAULT, true);
       return;
     }
     this._setupArgv(argv.length ? argv : [execPath], envp);

@@ -364,6 +364,41 @@ await test("a crashing child dies by SIGILL (exit 132, WIFSIGNALED) and the shel
   assertEqual(r.signal, 4, "exec'd crash: reports SIGILL");
 });
 
+await test("execve of an unloadable image fails with ENOEXEC and the caller survives", async () => {
+  if (!existsSync(helloPath)) { console.log("    (skipped: test/hello.elf missing)"); return; }
+  const good = readFileSync(helloPath);
+  const mutate = (fn) => { const b = new Uint8Array(good); fn(new DataView(b.buffer)); return b; };
+  // A PT_LOAD far outside guest RAM: elf.rs refuses it — but the old host only
+  // found out after resetting the VM, so the caller was already destroyed
+  // (it then ran garbage and died by SIGILL).
+  const firstLoad = (d) => { let ph = Number(d.getBigUint64(32, true)); while (d.getUint32(ph, true) !== 1) ph += 56; return ph; };
+  vm.addFile("/tmp/far.elf", mutate((d) => d.setBigUint64(firstLoad(d) + 16, 0x7fff_0000_0000n, true)), 0o755);
+  vm.addFile("/tmp/x86.elf", mutate((d) => d.setUint16(18, 62, true)), 0o755); // EM_X86_64
+  const { code, out } = await sh([
+    "/tmp/far.elf 2>/dev/null; echo far-rc-$?",
+    "/tmp/x86.elf 2>/dev/null; echo x86-rc-$?",
+    "echo survived",
+  ].join("\n"));
+  assert(out.includes("survived\n"), `the shell outlives both failed execs (out=${JSON.stringify(out)})`);
+  assert(/far-rc-\d+/.test(out) && /x86-rc-\d+/.test(out), `both report a status (out=${JSON.stringify(out)})`);
+  assertEqual(code, 0, "script exit code");
+  // exec in place (no fork in between): the shell itself gets the error back.
+  vm.addFile("/tmp/__x.sh", "exec /tmp/far.elf\necho not-reached\n");
+  const r = await vm.run("sh /tmp/__x.sh", { maxSteps: 400_000_000 });
+  assertEqual(r.exitCode, 126, "a failed exec ends the shell with 126, not a crash");
+  assertEqual(r.signal, undefined, "no signal death");
+  assert(/exec/.test(r.stdout), `the shell reports the failed exec (out=${JSON.stringify(r.stdout)})`);
+});
+
+await test("guest string reads stop at the end of guest RAM", async () => {
+  const ram = vm._ramSize;
+  new Uint8Array(vm._memory.buffer, vm._ramPtr + ram - 4, 4).set([65, 66, 67, 68]); // no NUL before RAM ends
+  assertEqual(vm._readGuestCStr(ram - 4), null, "unterminated at the RAM boundary → null (EFAULT)");
+  assertEqual(vm._readGuestCStr(ram + 16), null, "pointer past RAM → null");
+  assertEqual(vm._readGuestCStr(2 ** 40), null, "64-bit pointer is not truncated into RAM");
+  new Uint8Array(vm._memory.buffer, vm._ramPtr + ram - 4, 4).fill(0);
+});
+
 await test("signal 64 (SIGRTMAX) is handled or kills by default — never aborts the VM", async () => {
   // Signal tables were sized 64 but indexed by signal number: `kill -64`
   // read past the end and aborted the whole wasm instance.
