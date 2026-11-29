@@ -288,6 +288,9 @@
       "emulator.net.connect",
       "emulator.net.sendto-recvfrom",
       "emulator.ipc.pipe"
+    ],
+    "wasi-testsuite (wasip1)": [
+      "wasm.wasi.shim"
     ]
   },
   "unmapped": {

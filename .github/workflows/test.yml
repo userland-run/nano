@@ -116,7 +116,8 @@ jobs:
           RESULTS_NDJSON: ${{ github.workspace }}/ledger.ndjson
           # Expected skips in nano-only CI: the devenv bundle needs a slow
           # Docker build; opencode's assets are a terminal-repo build output.
-          NANO_ALLOW_SKIP: "^(Devenv tool tests|nodert real-app: opencode)$"
+          # wasi-testsuite (a 100 MB fetch) runs once, in the coverage job.
+          NANO_ALLOW_SKIP: "^(Devenv tool tests|nodert real-app: opencode|wasi-testsuite \\(wasip1\\))$"
         run: bash test/run_tests.sh --strict
       - name: Convert ledger to results contract
         if: always() && matrix.node == 20 && github.ref == 'refs/heads/main'
@@ -171,6 +172,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+      - name: Cache the pinned wasi-testsuite
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: runners/wasm/test/.cache/wasi-testsuite
+          key: wasi-testsuite-${{ hashFiles('runners/wasm/test/wasi-testsuite-fetch.sh') }}
+      - name: Fetch the pinned wasi-testsuite
+        run: bash runners/wasm/test/wasi-testsuite-fetch.sh
       - name: Install pinned c8 + typescript
         run: |
           npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/tools" c8@10.1.3 typescript@5.9.3

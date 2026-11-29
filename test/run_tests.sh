@@ -213,6 +213,9 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     # apps/core image + metadata tools on wasm32-wasip1 (catalog wasm-apps)
     run_suite "wasm-app: photon" node "$PROJECT_ROOT/runners/wasm/test/photon.mjs"
     run_suite "wasm-app: exifstrip" node "$PROJECT_ROOT/runners/wasm/test/exifstrip.mjs"
+    # The official WebAssembly/wasi-testsuite (wasip1); fetch it with
+    # runners/wasm/test/wasi-testsuite-fetch.sh. Known gaps: wasi-testsuite.known
+    run_suite "wasi-testsuite (wasip1)" node "$PROJECT_ROOT/runners/wasm/test/wasi-testsuite.mjs"
     # M2 ESM blob-URL loader (§9.2)
     run_suite "nodert ESM loader" node "$NODERT_DIR/test/esm.mjs"
     # M2 worker_threads + fs.watch (§10.3, §6.1)

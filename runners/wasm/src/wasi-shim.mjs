@@ -15,6 +15,7 @@
 // Rust std instantiate without a LinkError.
 
 // WASI errno values (wasi_snapshot_preview1 `errno` enum).
+const WASI_ENOTSOCK = 57;
 const WASI_ESUCCESS = 0, WASI_E2BIG = 1, WASI_EACCES = 2, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EEXIST = 20,
   WASI_EFBIG = 22, WASI_EINVAL = 28, WASI_EIO = 29, WASI_EISDIR = 31, WASI_ELOOP = 32, WASI_EMLINK = 34,
   WASI_ENAMETOOLONG = 37, WASI_ENOENT = 44, WASI_ENOMEM = 48, WASI_ENOSPC = 51, WASI_ENOSYS = 52,
@@ -92,6 +93,7 @@ function createWasiShim(ctx) {
 
   // fd table: 0/1/2 stdio; 3.. preopens; higher = opened files/dirs.
   const fds = new Map();
+  const notSock = (fd) => (fds.has(fd) ? WASI_ENOTSOCK : WASI_EBADF);
   fds.set(0, { type: "stdin" });
   fds.set(1, { type: "stdout" });
   fds.set(2, { type: "stderr" });
@@ -280,7 +282,10 @@ function createWasiShim(ctx) {
         if (lst?.isSymlink) return WASI_ELOOP;
       }
       if (st && st.isDir) {
-        if (wantWrite) return WASI_EISDIR;
+        // fs_rights_base is a ceiling, not intent: wasi-libc and Rust's std
+        // request write rights when they open a directory. Only an actual
+        // write-ish open flag (O_TRUNC) is EISDIR on a directory, as on Linux.
+        if (oflags & OFLAG_TRUNC) return WASI_EISDIR;
         const fd = allocFd();
         fds.set(fd, { type: "dir", hostPath: res.hostPath, readonly: res.readonly });
         view().setUint32(openedFdPtr, fd, true);
@@ -636,8 +641,10 @@ function createWasiShim(ctx) {
     proc_exit: (code) => { onExit(code); throw new WasiExit(code); },
     proc_raise: () => WASI_ENOSYS,
     // wasip1 has no sockets (P3) — sock_* return ENOTSUP.
-    sock_accept: () => WASI_ENOTSUP, sock_recv: () => WASI_ENOTSUP, sock_send: () => WASI_ENOTSUP,
-    sock_shutdown: () => WASI_ENOTSUP,
+    // No fd here is ever a socket (no preopened sockets): an open fd is
+    // ENOTSOCK, anything else EBADF — what wasi-libc's callers check.
+    sock_accept: (fd) => notSock(fd), sock_recv: (fd) => notSock(fd), sock_send: (fd) => notSock(fd),
+    sock_shutdown: (fd) => notSock(fd),
     fd_sync: (fd) => (fds.has(fd) ? WASI_ESUCCESS : WASI_EBADF),
     fd_datasync: (fd) => (fds.has(fd) ? WASI_ESUCCESS : WASI_EBADF),
     fd_advise: (fd) => (fds.has(fd) ? WASI_ESUCCESS : WASI_EBADF),
