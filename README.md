@@ -11,13 +11,15 @@ A RISC-V Linux userland emulator compiled to WebAssembly. Runs BusyBox, Node.js,
 
 ## What it does
 
-NanoVM emulates an RV64GC RISC-V CPU with ~80 Linux syscalls, enough to run:
+NanoVM emulates an RV64GC RISC-V CPU (plus the Zba/Zbb/Zbs/Zicond bit-manipulation extensions) with
+99 Linux syscalls — the authoritative list is generated from the code into
+[`wasm/nano-syscalls.json`](wasm/nano-syscalls.json) and checked against [docs/syscalls.md](docs/syscalls.md) in CI — enough to run:
 
 - **BusyBox** — echo, cat, ls, sort, grep, head, tail, and more
 - **Node.js v25** — full runtime with `require()`, fs, path, crypto, http, streams, Buffer, EventEmitter, async/await
 - **npm toolchain** — TypeScript compiler, ESLint, Prettier
 
-Everything runs inside a single WASM module. The emulator handles memory management (brk/mmap), file I/O (via an in-memory POSIX filesystem), sockets, epoll, timerfds, futex-based threading, and ELF loading.
+Everything runs inside a single WASM module. The emulator handles memory management (brk/mmap), file I/O (via an in-memory POSIX filesystem), sockets, epoll, timerfds, futex-based threading, and ELF loading. Floating point follows IEEE 754 exactly — every rounding mode, accumulated exception flags, a fused multiply-add — and a crash ends the guest with the right signal status (SIGILL → 132), as on Linux.
 
 The default build is **slim** (~2.3 MB, a bare emulator with no bundled binaries): BusyBox, Node.js, and
 the dev tools are not embedded — they install on demand from the signed
@@ -26,11 +28,16 @@ build (`make build-full`, ~68 MB) embeds BusyBox + Node.js + devenv for offline 
 
 ## Quick start
 
+Prerequisites: `rustup` (the pinned nightly in `rust-toolchain.toml` installs itself; or run
+`bash .github/scripts/install-toolchain.sh`), Node.js 20+, and Git LFS for the guest images
+(`git lfs pull`). `wasm/*.wasm` are build outputs, not checked in — released copies are attached to
+each [GitHub Release](https://github.com/userland-run/nano/releases).
+
 ```bash
 # Build the WASM module (~2.3MB slim default, no bundled binaries)
 make build
 
-# Run tests
+# Run the test suite (builds the trace-enabled emulator first)
 make test
 
 # Run a BusyBox command
@@ -45,8 +52,8 @@ node test/run.mjs runners/riscv/images/node --cmd node -e "console.log(process.a
 NanoVM follows Fabrice Bellard's approach to high-performance WASM interpreters:
 
 - **Monolithic `exec()` function** — Dense dispatch compiles to WASM `br_table` (O(1) jump tables). Source code is split across files with `#[inline(always)]`; fat LTO fuses everything into a single function.
-- **`#![no_std]` Rust** — No standard library, no heap allocation in the hot path. Zero crate dependencies (math like `sqrt` lowers straight to WASM opcodes).
-- **Minimal host boundary** — 5 WASM imports, ~30 exports. Filesystem I/O goes through a shared-memory protocol, not per-instruction callbacks.
+- **`#![no_std]` Rust** — No standard library, no heap allocation in the hot path. One crate dependency (`vte`, the no_std terminal parser); math like `sqrt` lowers straight to WASM opcodes, and the FP and integer semantics live in host-testable modules (`fpu.rs`, `alu.rs`).
+- **Small host boundary** — 5 function imports plus the shared memory; 85 exports. Filesystem I/O goes through a shared-memory protocol, not per-instruction callbacks.
 - **Cooperative threading** — clone/futex-based multithreading with context switching at syscall boundaries.
 
 The WASM binary is ~2.3MB for the slim default (no bundled binaries), or ~68MB with BusyBox + Node.js + devenv embedded (`make build-full`).
@@ -65,10 +72,13 @@ runners/
 ├── node/           Node.js on the host JS engine (the `node` delegate)
 ├── wasm/           wasm32-wasip1 command tier (the `wasm` delegate)
 └── boa/            Sandboxed JS: crate/ (nano-boa → boa.wasm) + host/boa.mjs
-apps/core/          Upstream tools → wasm (ripgrep, coreutils) that run on runners/wasm
+apps/core/          Tools compiled to wasm32-wasip1 that run on runners/wasm (rg, photon, exifstrip)
 integration/        Cross-runner tests (differential-vs-oracle, cross-tier chains)
 bench/              Cross-runner workload benchmarks
-test/               RISC-V ELF conformance harness + the top-level test orchestrator
+test/               The test orchestrator (run_tests.sh), ELF harness and suites
+├── isa/            The official riscv-tests suites, built for a Linux user hart
+└── sysdiff/        Syscall differential: freestanding programs vs real Linux (qemu-user)
+tools/              Manifest generator, coverage report + ratchet, status-hub converters
 build/              Devenv Docker build scripts
 ```
 
@@ -103,16 +113,26 @@ repos that turn the raw VM into a product:
 
 ## Tests
 
+```bash
+bash test/run_tests.sh             # everything; emulator phases SKIP without wasm/nano.wasm
+bash test/run_tests.sh --strict    # CI mode: an unexpected SKIP fails
+make cov                           # + JS coverage (c8) and the syscalls executed, vs. floors
 ```
-$ make test
-============================================
-  NanoVM Test Suite
-============================================
---- MemFS Unit Tests ---      50 passed
---- ELF Execution Tests ---    6 passed (hello, test_suite, rvc, memory, syscalls, float)
---- BusyBox Smoke Tests ---   17 passed (echo, cat, head, tail, sort, id, ...)
---- Devenv Tool Tests ---      6 passed (node, tsc, npm, eslint, prettier)
-============================================
-  Results: 24 passed, 0 failed
-============================================
-```
+
+One run covers, among others:
+
+- **ISA conformance** — the official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)
+  user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/Zbs/Zicond): 151 of 152 pass; the one known failure
+  is listed in [`test/isa/KNOWN_FAILURES`](test/isa/KNOWN_FAILURES).
+- **Syscall differential** — five freestanding programs run on nano and on real Linux (qemu-user); every
+  remaining difference is a triaged entry in [`runners/riscv/DIVERGENCES.md`](runners/riscv/DIVERGENCES.md),
+  and an unregistered one fails the run.
+- **ELF and BusyBox tests** — hand-written RV64 programs (FP/IEEE, bit-manipulation, crash signals) and
+  BusyBox applets, through both the test harness and the shipped host (`test_nanovm_host.mjs`: fork/exec,
+  pipes, signals, mmap).
+- **Kernel, Node.js runner, WASI runner, Boa** — unit suites, capability-bypass regressions, and a
+  differential of nodert against real Node on the builtins programs use
+  ([`runners/node/DIVERGENCES.md`](runners/node/DIVERGENCES.md) lists the known gaps).
+
+CI runs the suite on Node 20, 22 and 24, re-checks the Linux reference results, and enforces coverage
+floors ([`test/coverage-baseline.json`](test/coverage-baseline.json)) that only ever go up.
