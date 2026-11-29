@@ -75,6 +75,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- `runners/riscv/host/nanovm.mjs` is split: its private machinery moved to `processes.mjs`,
+  `exec-bridge.mjs`, `guest-io.mjs` and `net-device.mjs`, mixed into `NanoVM.prototype` like
+  `fs-dispatch.mjs` (2,951 → 1,939 lines). The public API is unchanged; `cwd()` now declares
+  `string` and `memory` `WebAssembly.Memory`.
 - The weekly bench job gates on `bench/baseline.json` (recorded on the CI runner): a
   benchmark more than 35% below its baseline guest MIPS fails. Where no instructions are
   counted, it still compares the slowdown.

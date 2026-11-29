@@ -96,7 +96,7 @@ An RV64 Linux userland in WebAssembly: one emulated machine, its processes, and 
 - `snapshotAppReady(opts?: object): Promise<object>` — Snapshot a long-running server WHEN IT IS READY, not at a guest sentinel.
 - `nodeSnapshot(opts?: {}): Promise<any>` — Node-specific convenience over {@link snapshotApp}. Prefer driving snapshotApp from an app recipe (the node specifics below live in the catalog node recipe); kept for backward compatibility.
 - `get exports: any` — The current process's wasm instance exports (the raw ABI in docs/host-api.md).
-- `get memory: any` — The current process's shared `WebAssembly.Memory`: the Vm struct and guest RAM.
+- `get memory: WebAssembly.Memory` — The current process's shared `WebAssembly.Memory`: the Vm struct and guest RAM.
 - `get virtualServer: …` — The HTTP bridge to servers listening in the guest (docs/virtual-server.md).
 - `instructionCount(): number` — Total guest instructions retired so far (for an insns/sec readout).
 - `get serving: boolean` — Whether a guest server is listening this run.

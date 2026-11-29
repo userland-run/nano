@@ -140,8 +140,13 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
 
 ### Browser host (`runners/riscv/host/`)
 
-- `runners/riscv/host/nanovm.mjs` — the `NanoVM` class: wasm setup, run loop, fork/exec, tty, net, snapshots (the package's main entry)
-- `runners/riscv/host/fs-dispatch.mjs` — the FS_PENDING request dispatcher (every forwarded syscall), mixed into `NanoVM.prototype`
+- `runners/riscv/host/nanovm.mjs` — the `NanoVM` class: the public API, wasm setup, the run loop, tty, snapshots (the package's main entry)
+- Private machinery mixed into `NanoVM.prototype` (each method's `this` is the VM; only `_` members live there, so the class keeps the whole public surface):
+  - `fs-dispatch.mjs` — the FS_PENDING request dispatcher (every forwarded syscall)
+  - `processes.mjs` — pipes, processes as wasm instances (`fork: "instances"`), shared fd objects, serialized fork
+  - `exec-bridge.mjs` — execve, the cross-tier exec bridge, console output
+  - `guest-io.mjs` — the guest fd table, path resolution, sentinel devices, guest strings
+  - `net-device.mjs` — the `/dev/__net__` network device
 - `runners/riscv/host/vm-constants.mjs` — Vm offsets (from `vm-layout.generated.mjs`), fd types, syscall numbers, status codes, the ABI handshake
 - `runners/riscv/host/virtual-server.mjs` / `snapshot-format.mjs` — the HTTP injection bridge; snapshot (de)serialization
 - `runners/riscv/host/memfs.mjs` — In-memory POSIX filesystem (re-exports the kernel MemFS)
