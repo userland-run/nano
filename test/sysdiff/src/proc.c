@@ -71,6 +71,15 @@ int main(void) {
   T("getrandom 64", sc3(NR_getrandom, r, 64, 0));
   T("getrandom 0", sc3(NR_getrandom, r, 0, 0));
   T("getrandom bad flags", sc3(NR_getrandom, r, 8, 0x100));
+  // Quality, not just shape: 64 KiB of getrandom output must look uniform. For
+  // 256 bins chi-square averages 255 (sd ~23); > 400 is ~never a good CSPRNG.
+  static u8 big[65536];
+  static u32 hist[256];
+  T("getrandom 64 KiB", sc3(NR_getrandom, big, sizeof big, 0));
+  for (u32 i = 0; i < sizeof big; i++) hist[big[i]]++;
+  u64 chi = 0;
+  for (int i = 0; i < 256; i++) { i64 d = (i64)hist[i] - 256; chi += (u64)(d * d); }
+  B("getrandom bytes uniform (chi-square < 400)", chi / 256 < 400);
 
   // limits / scheduling
   struct rlimit rl = {0, 0};

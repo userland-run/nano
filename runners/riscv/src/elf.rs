@@ -215,19 +215,11 @@ pub unsafe fn setup_stack(
 
     let mut sp = sp;
 
-    // Write 16 random bytes for AT_RANDOM
+    // 16 bytes for AT_RANDOM from the host CSPRNG (libc seeds its stack
+    // canary and pointer guard from these).
     sp -= 16;
     let random_addr = sp;
-    let mut i = 0;
-    while i < 4 {
-        let r = crate::host::emscripten_random();
-        let bytes = r.to_bits().to_le_bytes();
-        mem::write_u8(vm.ram_base, sp + i * 4, bytes[0]);
-        mem::write_u8(vm.ram_base, sp + i * 4 + 1, bytes[1]);
-        mem::write_u8(vm.ram_base, sp + i * 4 + 2, bytes[2]);
-        mem::write_u8(vm.ram_base, sp + i * 4 + 3, bytes[3]);
-        i += 1;
-    }
+    crate::host::host_random_fill(mem::ea(vm.ram_base, sp), 16);
 
     // Align to 16 bytes
     sp &= !0xF;

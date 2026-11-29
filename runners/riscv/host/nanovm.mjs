@@ -14,6 +14,7 @@
 
 import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "./vectored.mjs";
+import { randomFill } from "./random.mjs";
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
 // ============================================================
@@ -191,7 +192,8 @@ class NanoVM {
         memory: this._memory,
         abort_js() { throw new Error("VM abort"); },
         debug_log(v) { if (SC_LEDGER && ((v >>> 24) & 0xff) === 0x0A) SC_LEDGER(v & 0xffff); },
-        emscripten_random() { return Math.random(); },
+        emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
+        host_random_fill(ptr, len) { randomFill(self._memory.buffer, ptr >>> 0, len >>> 0); },
         emscripten_date_now() { return Date.now(); },
         console_write(fd, ptr, len) {
           // Feed the in-wasm terminal grid first, zero-copy: ptr/len already
@@ -291,6 +293,8 @@ class NanoVM {
     for (const a of applets) m.createSymlink("/bin/" + a, "busybox");
     m.createDir("/dev");
     m.createFile("/dev/null", "");
+    m.createFile("/dev/urandom", "");
+    m.createFile("/dev/random", "");
     m.createDir("/etc");
     m.createFile("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
     m.createFile("/etc/group", "root:x:0:\n");
@@ -1920,6 +1924,12 @@ class NanoVM {
       : null;
   }
 
+  /** /dev/urandom or /dev/random: reads return CSPRNG bytes, writes are discarded. */
+  _isDevRandom(node) {
+    return !!node && (node.name === "urandom" || node.name === "random") && !!node.parent &&
+      node.parent.name === "dev" && node.parent.parent === this._memfs.root;
+  }
+
   /** The seeded /dev/null node (a MemFS file): reads are EOF, writes are discarded. */
   _isDevNull(node) {
     return !!node && node.name === "null" && !!node.parent && node.parent.name === "dev" &&
@@ -2761,6 +2771,12 @@ class NanoVM {
         const desc = this._desc(fe);
         if (!desc) { result = -9; break; }
         if (this._isDevNull(desc.node)) { result = 0; break; } // /dev/null: always EOF
+        if (this._isDevRandom(desc.node)) { // /dev/(u)random: CSPRNG bytes, never EOF
+          randomFill(this._memory.buffer, ramPtr + bufPtr, count);
+          this._noteWrite(bufPtr, count);
+          result = count;
+          break;
+        }
         const n = memfs.pread(fe.host_fd, this._memory, ramPtr + bufPtr, count, desc.offset);
         if (n > 0) { desc.offset += n; this._noteWrite(bufPtr, n); }
         result = n;
@@ -2786,6 +2802,11 @@ class NanoVM {
         const desc = this._desc(fe);
         if (!desc) { result = -9; break; }
         if (this._isDevNull(desc.node)) { result = write ? iovTotal(dv, ramPtr, bufPtr, arg1) : 0; break; }
+        if (this._isDevRandom(desc.node)) {
+          result = write ? iovTotal(dv, ramPtr, bufPtr, arg1)
+            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len, o, guest) => { randomFill(this._memory.buffer, p, len); this._noteWrite(guest, len); return len; });
+          break;
+        }
         let off = positional ? arg2 : desc.offset;
         if (write && !positional && (desc.flags & O_APPEND)) {
           const sz = memfs.lseekSize(fe.host_fd);
@@ -2835,7 +2856,7 @@ class NanoVM {
         if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
         const desc = this._desc(fe);
         if (!desc) { result = -9; break; }
-        if (this._isDevNull(desc.node)) { result = count; break; } // /dev/null: discard
+        if (this._isDevNull(desc.node) || this._isDevRandom(desc.node)) { result = count; break; } // discard
         // O_APPEND is a property of the description: every write lands at EOF.
         let writeOff = desc.offset;
         if (desc.flags & O_APPEND) {

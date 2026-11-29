@@ -75,5 +75,8 @@ mode after fchmod: 0x8180
 getdents64 entries: 4
 getdents64 has a and l: yes
 getdents64 on file: -ENOTDIR
+open /dev/urandom: yes
+read /dev/urandom: 16
+two reads differ: yes
 close: 0
 read closed: -EBADF

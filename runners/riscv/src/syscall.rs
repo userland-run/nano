@@ -1979,20 +1979,16 @@ unsafe fn sys_uname(vm: &mut Vm, buf: u64) -> i64 {
 }
 
 unsafe fn sys_getrandom(vm: &mut Vm, buf: u64, count: u32) -> i64 {
-    // Fill buffer with random bytes using emscripten_random
-    let mut i = 0u32;
-    while i < count {
-        let r = host::emscripten_random();
-        let bytes = r.to_bits().to_le_bytes();
-        let remaining = count - i;
-        let n = if remaining >= 4 { 4 } else { remaining };
-        let mut j = 0u32;
-        while j < n {
-            mem::write_u8(vm.ram_base, buf + (i + j) as u64, bytes[j as usize]);
-            j += 1;
-        }
-        i += n;
+    // Linux caps one call at 32 MiB - 1 (a short read for larger requests).
+    let count = if count > 33_554_431 { 33_554_431 } else { count };
+    if count == 0 {
+        return 0;
     }
+    if !mem::range_ok(buf, count as u64) {
+        return EFAULT;
+    }
+    host::host_random_fill(mem::ea(vm.ram_base, buf), count);
+    mem::note_store_range(buf, count as u64);
     count as i64
 }
 

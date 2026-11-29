@@ -15,6 +15,7 @@ import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
+import { randomFill } from "../runners/riscv/host/random.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -107,7 +108,8 @@ const imports = {
         if (syscallTrace.length > 500) syscallTrace.shift();
       }
     },
-    emscripten_random() { return Math.random(); },
+    emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
+    host_random_fill(ptr, len) { randomFill(memory.buffer, ptr >>> 0, len >>> 0); },
     emscripten_date_now() { return Date.now(); },
     console_write(fd, ptr, len) {
       const bytes = new Uint8Array(memory.buffer, ptr, len);

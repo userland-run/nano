@@ -143,6 +143,14 @@ int main(void) {
   B("getdents64 has a and l", seen_a && seen_l);
   T("getdents64 on file", sc3(NR_getdents64, fd, dents, sizeof dents));
   sc1(NR_close, dfd);
+  // /dev/urandom: always readable, never EOF, never the same twice
+  i64 ur = sc3(NR_openat, AT_FDCWD, "/dev/urandom", O_RDONLY);
+  B("open /dev/urandom", ur >= 0);
+  char r1[16], r2[16];
+  T("read /dev/urandom", sc3(NR_read, ur, r1, 16));
+  sc3(NR_read, ur, r2, 16);
+  B("two reads differ", !mem_eq(r1, r2, 16));
+  sc1(NR_close, ur);
   T("close", sc1(NR_close, fd));
   T("read closed", sc3(NR_read, fd, buf, 1));
   return 0;

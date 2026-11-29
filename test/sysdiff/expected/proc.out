@@ -21,6 +21,8 @@ machine: riscv64
 getrandom 64: 64
 getrandom 0: 0
 getrandom bad flags: -EINVAL
+getrandom 64 KiB: 65536
+getrandom bytes uniform (chi-square < 400): yes
 prlimit64 NOFILE get: 0
 NOFILE soft > 0: yes
 NOFILE soft <= hard: yes
