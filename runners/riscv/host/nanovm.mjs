@@ -1389,7 +1389,43 @@ class NanoVM {
       ? new Uint8Array(this._memory.buffer, X.vm_blocks_ptr(), X.vm_blocks_size()).slice()
       : null;
 
-    return { vmStruct, lowRAM, lowEnd, stackRAM, stackStart, memfs, sockets, evloop, blocks };
+    // The ABI + build that wrote it: the Vm struct follows VM_ABI_VERSION, and
+    // the socket/event-loop/block-cache dumps are raw Rust statics of this build.
+    const abi = VM_ABI_VERSION;
+    const build = nanoWasmVersion(X, this._memory);
+    return { abi, build, vmStruct, lowRAM, lowEnd, stackRAM, stackStart, memfs, sockets, evloop, blocks };
+  }
+
+  /**
+   * Check that `snap` fits this VM before restore writes any of it, and pick
+   * the dumps that are safe to write back. Throws on a snapshot from another
+   * ABI, or one whose RAM regions or Rust-static dumps don't fit this
+   * instance; the decoded-block cache (a pure cache) is dropped instead when
+   * it comes from another build.
+   */
+  _snapshotFit(snap) {
+    const X = this._exports;
+    const fail = (why) => { throw new Error(`restoreAndRun: ${why}; retake the snapshot with this nano.wasm`); };
+    if (snap.abi != null && snap.abi !== VM_ABI_VERSION) fail(`the snapshot is VM ABI ${snap.abi}, this nano.wasm speaks ABI ${VM_ABI_VERSION}`);
+    if (!snap.vmStruct || snap.vmStruct.length !== VM_STRUCT_SIZE) fail(`its Vm struct is ${snap.vmStruct?.length} bytes, not ${VM_STRUCT_SIZE}`);
+    const snapRam = new DataView(snap.vmStruct.buffer, snap.vmStruct.byteOffset, snap.vmStruct.byteLength).getUint32(VM.ram_size, true);
+    const ram = this._ramSize;
+    const lowEnd = snap.lowEnd, stackStart = snap.stackStart;
+    const intIn = (n, lo, hi) => Number.isSafeInteger(n) && n >= lo && n <= hi;
+    if (!intIn(snapRam, 1, ram)) fail(`it needs ${snapRam} bytes of guest RAM, this VM has ${ram}`);
+    if (!intIn(lowEnd, 0, snapRam) || !intIn(stackStart, lowEnd, snapRam)) fail("its RAM regions are out of range");
+    if (snap.lowRAM.length > lowEnd || stackStart + snap.stackRAM.length > snapRam) fail("its RAM regions are out of range");
+    const dump = (bytes, ptr, size, what) => {
+      if (!bytes || !bytes.length) return null;
+      if (!X[ptr]) fail(`this nano.wasm can't restore the ${what}`);
+      if (bytes.length !== X[size]()) fail(`its ${what} is ${bytes.length} bytes, this build's is ${X[size]()}`);
+      return bytes;
+    };
+    const sockets = dump(snap.sockets, "vm_sockets_ptr", "vm_sockets_size", "socket table");
+    const evloop = dump(snap.evloop, "vm_evloop_dump", "vm_evloop_size", "event-loop state");
+    const sameBuild = snap.build != null && snap.build === nanoWasmVersion(X, this._memory);
+    const blocks = sameBuild && snap.blocks?.length && X.vm_blocks_ptr && snap.blocks.length === X.vm_blocks_size() ? snap.blocks : null;
+    return { sockets, evloop, blocks };
   }
 
   /**
@@ -1403,6 +1439,7 @@ class NanoVM {
    */
   async restoreAndRun(snap, script, opts = {}) {
     const { onStdout, maxSteps = 2_000_000 } = opts;
+    const fit = this._snapshotFit(snap); // throws before anything is written
 
     this._stdout = "";
     this._onStdout = onStdout || null;
@@ -1414,10 +1451,8 @@ class NanoVM {
     // 1. Reset block cache + syscall statics
     if (X.vm_snapshot_restore_reset) {
       X.vm_snapshot_restore_reset();
-    } else {
-      // Fallback: reset separately
-      if (X.vm_reset_blocks) X.vm_reset_blocks();
-      if (X.vm_reset_statics) X.vm_reset_statics();
+    } else if (X.vm_reset_blocks) {
+      X.vm_reset_blocks(); // a wasm without the combined reset
     }
 
     // 1b. Restore the socket table + event-loop statics AFTER the reset zeroed
@@ -1425,19 +1460,17 @@ class NanoVM {
     // keeps watching them (epoll interest list / eventfd / timerfd). vm_evloop_dump
     // returns the (stable) scratch address; we overwrite it with the saved bytes
     // and load() copies them back into the statics.
-    if (snap.sockets && X.vm_sockets_ptr) {
-      mem.set(snap.sockets, X.vm_sockets_ptr());
-    }
-    if (snap.evloop && X.vm_evloop_dump) {
-      mem.set(snap.evloop, X.vm_evloop_dump());
+    // Sizes were checked by _snapshotFit; the block cache only from this build.
+    if (fit.sockets) mem.set(fit.sockets, X.vm_sockets_ptr());
+    if (fit.evloop) {
+      mem.set(fit.evloop, X.vm_evloop_dump());
       X.vm_evloop_load();
     }
-    if (snap.blocks && X.vm_blocks_ptr) {
-      mem.set(snap.blocks, X.vm_blocks_ptr());
-    }
+    if (fit.blocks) mem.set(fit.blocks, X.vm_blocks_ptr());
 
-    // 2. Restore VM struct
+    // 2. Restore VM struct; its RAM base is this instance's, not the writer's.
     mem.set(snap.vmStruct, v);
+    new DataView(this._memory.buffer).setUint32(v + VM.ram_base, this._ramPtr, true);
 
     // 3. Restore guest RAM (dual-region: low heap/mmap + high stack)
     mem.set(snap.lowRAM, this._ramPtr);
@@ -3528,9 +3561,12 @@ class VirtualServer {
 // ============================================================
 // Snapshot ↔ bytes — serialize a snapshot() to one portable Uint8Array (and
 // back) so it can be gzipped, shipped in a recipe, and restored on a fresh VM.
-// Format v1: "NSN1" | u32 metaLen | meta(JSON) | vmStruct|lowRAM|stackRAM|
-// sockets|evloop|blocks | memfs-node-data-blobs (in node order). The big regions
-// are already Uint8Arrays; the 1.3GB RAM is mostly zero pages → ~170MB gzipped.
+// "NSN1" | u32 metaLen | meta(JSON) | vmStruct|lowRAM|stackRAM|sockets|evloop|
+// blocks | memfs-node-data-blobs (in node order). The big regions are already
+// Uint8Arrays; the 1.3GB RAM is mostly zero pages → ~170MB gzipped.
+// meta.v 2 (current) adds `abi` + `build` (restore refuses another ABI and
+// drops another build's block cache) and the MemFS timestamps; v1 is still
+// read. deserializeSnapshot checks every length against the input.
 // ============================================================
 const _SNAP_MAGIC = [0x4e, 0x53, 0x4e, 0x31]; // "NSN1"
 
@@ -3538,7 +3574,9 @@ function serializeSnapshot(snap) {
   const emptyU8 = new Uint8Array(0);
   const regions = [snap.vmStruct, snap.lowRAM, snap.stackRAM, snap.sockets || emptyU8, snap.evloop || emptyU8, snap.blocks || emptyU8];
   const meta = {
-    v: 1,
+    v: 2,
+    abi: snap.abi ?? null,
+    build: snap.build ?? null,
     lowEnd: snap.lowEnd,
     stackStart: snap.stackStart,
     regions: {
@@ -3549,11 +3587,15 @@ function serializeSnapshot(snap) {
       evloop: snap.evloop ? snap.evloop.length : 0,
       blocks: snap.blocks ? snap.blocks.length : 0,
     },
-    memfs: snap.memfs.map((n) => ({
-      id: n.id, parentId: n.parentId, name: n.name, mode: n.mode, nlink: n.nlink, size: n.size,
-      dataLen: n.data ? n.data.length : -1,
-      target: n.target === undefined ? null : n.target,
-    })),
+    memfs: snap.memfs.map((n) => {
+      const e = {
+        id: n.id, parentId: n.parentId, name: n.name, mode: n.mode, nlink: n.nlink, size: n.size,
+        dataLen: n.data ? n.data.length : -1,
+        target: n.target === undefined ? null : n.target,
+      };
+      for (const k of ["mtime", "mtimeNsec", "atime", "atimeNsec"]) if (n[k] != null) e[k] = n[k];
+      return e;
+    }),
   };
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
   let total = 8 + metaBytes.length;
@@ -3569,28 +3611,51 @@ function serializeSnapshot(snap) {
   return out;
 }
 
+/**
+ * Parse serializeSnapshot() bytes. Every length is checked against the input:
+ * a truncated, padded or corrupt snapshot throws instead of restoring garbage.
+ * @param {Uint8Array|ArrayBuffer} bytes
+ */
 function deserializeSnapshot(bytes) {
-  if (bytes[0] !== 0x4e || bytes[1] !== 0x53 || bytes[2] !== 0x4e || bytes[3] !== 0x31) {
-    throw new Error("deserializeSnapshot: bad magic");
-  }
+  const fail = (why) => { throw new Error(`deserializeSnapshot: ${why}`); };
+  if (bytes instanceof ArrayBuffer) bytes = new Uint8Array(bytes);
+  if (!(bytes instanceof Uint8Array)) fail("expected a Uint8Array");
+  if (bytes.length < 8 || _SNAP_MAGIC.some((b, i) => bytes[i] !== b)) fail("bad magic (not a NanoVM snapshot)");
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const metaLen = dv.getUint32(4, true);
-  const meta = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + metaLen)));
+  if (metaLen > bytes.length - 8) fail("truncated metadata");
+  let meta;
+  try { meta = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(8, 8 + metaLen))); } catch { fail("corrupt metadata"); }
+  if (!meta || (meta.v !== 1 && meta.v !== 2)) fail(`unsupported format version ${meta?.v}`);
+  const r = meta.regions;
+  if (!r || typeof r !== "object" || !Array.isArray(meta.memfs)) fail("corrupt metadata");
   let o = 8 + metaLen;
-  const take = (len) => { const s = bytes.subarray(o, o + len).slice(); o += len; return s; };
-  const vmStruct = take(meta.regions.vmStruct);
-  const lowRAM = take(meta.regions.lowRAM);
-  const stackRAM = take(meta.regions.stackRAM);
-  const sockets = meta.regions.sockets ? take(meta.regions.sockets) : null;
-  const evloop = meta.regions.evloop ? take(meta.regions.evloop) : null;
-  const blocks = meta.regions.blocks ? take(meta.regions.blocks) : null;
+  const take = (len, what) => {
+    if (!Number.isSafeInteger(len) || len < 0) fail(`bad ${what} length`);
+    if (len > bytes.length - o) fail(`truncated (${what})`);
+    const s = bytes.subarray(o, o + len).slice();
+    o += len;
+    return s;
+  };
+  const vmStruct = take(r.vmStruct, "vmStruct");
+  const lowRAM = take(r.lowRAM, "lowRAM");
+  const stackRAM = take(r.stackRAM, "stackRAM");
+  const sockets = r.sockets ? take(r.sockets, "sockets") : null;
+  const evloop = r.evloop ? take(r.evloop, "evloop") : null;
+  const blocks = r.blocks ? take(r.blocks, "blocks") : null;
   const memfs = meta.memfs.map((n) => {
+    if (!n || typeof n !== "object") fail("corrupt MemFS entry");
     const node = { id: n.id, parentId: n.parentId, name: n.name, mode: n.mode, nlink: n.nlink, size: n.size };
-    if (n.dataLen >= 0) node.data = take(n.dataLen);
-    if (n.target !== null) node.target = n.target;
+    for (const k of ["mtime", "mtimeNsec", "atime", "atimeNsec"]) if (n[k] != null) node[k] = n[k];
+    if (n.dataLen !== -1) node.data = take(n.dataLen, `file ${n.name}`);
+    if (n.target != null) node.target = n.target;
     return node;
   });
-  return { vmStruct, lowRAM, lowEnd: meta.lowEnd, stackRAM, stackStart: meta.stackStart, memfs, sockets, evloop, blocks };
+  if (o !== bytes.length) fail(`${bytes.length - o} trailing bytes`);
+  return {
+    abi: meta.abi ?? null, build: meta.build ?? null,
+    vmStruct, lowRAM, lowEnd: meta.lowEnd, stackRAM, stackStart: meta.stackStart, memfs, sockets, evloop, blocks,
+  };
 }
 
 export { NanoVM, MemFS, serializeSnapshot, deserializeSnapshot };

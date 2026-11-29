@@ -200,15 +200,26 @@ if (runVM) {
   const root = resolve(__dirname, "..");
   const wasmPath = resolve(root, "wasm/nano.wasm");
 
+  const busyboxPath = resolve(root, "runners/riscv/images/busybox");
+  const busybox = existsSync(busyboxPath) ? readFileSync(busyboxPath) : null;
   if (!existsSync(wasmPath)) {
     console.log("  SKIP: wasm/nano.wasm not found (run 'make build' first)");
     skipped++;
+  } else if (!busybox || busybox[0] !== 0x7f || busybox[1] !== 0x45) {
+    console.log("  SKIP: runners/riscv/images/busybox missing or an LFS pointer (git lfs pull)");
+    skipped++;
   } else {
     const wasmBytes = readFileSync(wasmPath);
+    // The slim runtime bundles no guest image: install busybox like an embedder.
+    const newVM = async (ramMB) => {
+      const vm = await NanoVM.create({ ramMB, wasm: wasmBytes });
+      vm.addFile("/bin/busybox", new Uint8Array(busybox), 0o755);
+      return vm;
+    };
 
     // Create a minimal VM for busybox snapshot test
     await testAsync("busybox snapshot round-trip", async () => {
-      const vm = await NanoVM.create({ ramMB: 512, wasm: wasmBytes });
+      const vm = await newVM(512);
 
       // Run a busybox command that produces known output, but first
       // we need to test the snapshot mechanism works by triggering it
@@ -226,6 +237,67 @@ if (runVM) {
       assert(snap.stackRAM.length > 0, "stack RAM captured");
       assert(snap.memfs.length > 0, "MemFS serialized");
 
+      vm.destroy();
+    });
+
+    const { serializeSnapshot, deserializeSnapshot } = await import("../runners/riscv/host/nanovm.mjs");
+    const { VM, VM_ABI_VERSION } = await import("../runners/riscv/host/vm-layout.generated.mjs");
+    const throwsMsg = (fn, re, what) => {
+      try { fn(); } catch (e) { assert(re.test(e.message), `${what}: ${e.message}`); return; }
+      throw new Error(`${what}: did not throw`);
+    };
+    const rejectsMsg = async (p, re, what) => {
+      try { await p; } catch (e) { assert(re.test(e.message), `${what}: ${e.message}`); return; }
+      throw new Error(`${what}: did not throw`);
+    };
+
+    await testAsync("snapshot format v2: ABI + build, timestamps, strict bounds", async () => {
+      const vm = await newVM(512);
+      await vm.run("touch /tmp/stamp");
+      const snap = vm.snapshot();
+      assertEqual(snap.abi, VM_ABI_VERSION, "snapshot records the ABI");
+      assert(typeof snap.build === "string" && /^\d+\.\d+\.\d+/.test(snap.build), `snapshot records the build (${snap.build})`);
+      const bytes = serializeSnapshot(snap);
+      const back = deserializeSnapshot(bytes);
+      assertEqual(back.abi, snap.abi, "abi round-trips");
+      assertEqual(back.build, snap.build, "build round-trips");
+      const stamp = (s) => s.memfs.find((n) => n.name === "stamp");
+      assert(stamp(snap).mtime > 0 && stamp(back).mtime === stamp(snap).mtime, "file mtime survives (v1 dropped it)");
+      assertEqual(back.vmStruct.length, snap.vmStruct.length, "vm struct round-trips");
+      // Malformed input throws a precise error instead of restoring garbage.
+      throwsMsg(() => deserializeSnapshot(bytes.subarray(0, bytes.length - 1)), /truncated/, "truncated");
+      const padded = new Uint8Array(bytes.length + 3); padded.set(bytes);
+      throwsMsg(() => deserializeSnapshot(padded), /3 trailing bytes/, "trailing bytes");
+      const badMagic = bytes.slice(); badMagic[0] = 0;
+      throwsMsg(() => deserializeSnapshot(badMagic), /bad magic/, "magic");
+      const hugeMeta = bytes.slice(); new DataView(hugeMeta.buffer).setUint32(4, 0xffffffff, true);
+      throwsMsg(() => deserializeSnapshot(hugeMeta), /truncated metadata/, "metadata length");
+      const badJson = bytes.slice(); badJson[8] = 0x5d; // "]" — not JSON
+      throwsMsg(() => deserializeSnapshot(badJson), /corrupt metadata/, "metadata JSON");
+      throwsMsg(() => deserializeSnapshot(bytes.subarray(0, 5)), /bad magic/, "tiny input");
+      vm.destroy();
+    });
+
+    await testAsync("restore refuses a snapshot that doesn't fit, before writing anything", async () => {
+      const vm = await newVM(512);
+      await vm.run("echo hi");
+      const snap = vm.snapshot();
+      await rejectsMsg(vm.restoreAndRun({ ...snap, abi: VM_ABI_VERSION + 1 }, ""), new RegExp(`VM ABI ${VM_ABI_VERSION + 1}`), "another ABI");
+      await rejectsMsg(vm.restoreAndRun({ ...snap, vmStruct: snap.vmStruct.subarray(1) }, ""), /Vm struct/, "another struct size");
+      if (snap.sockets?.length) {
+        await rejectsMsg(vm.restoreAndRun({ ...snap, sockets: new Uint8Array(snap.sockets.length + 8) }, ""), /socket table/, "another socket table");
+      }
+      await rejectsMsg(vm.restoreAndRun({ ...snap, lowRAM: new Uint8Array(snap.lowEnd + 1) }, ""), /out of range/, "low RAM past lowEnd");
+      const bigRam = snap.vmStruct.slice();
+      new DataView(bigRam.buffer).setUint32(VM.ram_size, 0x7fff0000, true);
+      await rejectsMsg(vm.restoreAndRun({ ...snap, vmStruct: bigRam }, ""), /bytes of guest RAM/, "needs more RAM");
+      // A smaller VM can't take a bigger one's snapshot.
+      const small = await newVM(256);
+      await rejectsMsg(small.restoreAndRun(snap, ""), /bytes of guest RAM, this VM has/, "smaller VM");
+      small.destroy();
+      // Nothing was written: the VM still runs normally.
+      const r = await vm.run("echo still_ok");
+      assertEqual(r.stdout.trim(), "still_ok", "VM intact after refused restores");
       vm.destroy();
     });
   }

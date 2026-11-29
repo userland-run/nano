@@ -371,7 +371,7 @@ else
     # Dynamically linked programs: Alpine's musl userland (test/alpine/fetch.sh).
     run_suite "Alpine (dynamic musl)" node "$SCRIPT_DIR/test_alpine.mjs"
     # Snapshot/restore: RAM + registers + VFS round-trip, warm restore resumes
-    run_suite "snapshot/restore" node "$SCRIPT_DIR/test_snapshot.mjs"
+    run_suite "snapshot/restore" node "$SCRIPT_DIR/test_snapshot.mjs" --vm
     # Syscall differential: freestanding programs on nano vs their real-Linux
     # (qemu-user) transcripts; known gaps are registered in runners/riscv/DIVERGENCES.md
     run_suite "syscall differential vs Linux" node "$SCRIPT_DIR/sysdiff/run.mjs"
