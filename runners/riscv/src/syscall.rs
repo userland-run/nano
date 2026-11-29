@@ -634,14 +634,21 @@ unsafe fn setup_frame(vm: &mut Vm, sig: u32) {
 /// was entered (the VM runs again).
 pub unsafe fn fault_to_handler(vm: &mut Vm) -> bool {
     let sig = vm.term_sig as u32;
-    if !matches!(sig, 4 | 5) || SIG_HANDLERS[sig as usize] <= 1 || vm.sig_mask & (1u64 << (sig - 1)) != 0 {
+    if !matches!(sig, 4 | 5 | 11) || SIG_HANDLERS[sig as usize] <= 1 || vm.sig_mask & (1u64 << (sig - 1)) != 0 {
         return false;
     }
     vm.status = STATUS_RUNNING;
     vm.exit_code = 0;
     vm.term_sig = 0;
-    // si_code: ILL_ILLOPC / TRAP_BRKPT (both 1); si_addr = the faulting pc.
-    raise_signal_info(vm, sig, SigInfo { code: 1, pid: 0, status: 0, addr: vm.fault_pc });
+    // si_code: ILL_ILLOPC / TRAP_BRKPT (1) with si_addr = the faulting pc;
+    // SIGSEGV: SEGV_MAPERR (1, nothing mapped) or SEGV_ACCERR (2, the page's
+    // permissions), with si_addr = the address the instruction touched.
+    let info = if sig == 11 {
+        SigInfo { code: if mem::last_fault_maperr() { 1 } else { 2 }, pid: 0, status: 0, addr: vm.fault_addr }
+    } else {
+        SigInfo { code: 1, pid: 0, status: 0, addr: vm.fault_pc }
+    };
+    raise_signal_info(vm, sig, info);
     setup_frame(vm, sig);
     vm.status == STATUS_RUNNING
 }
@@ -1438,7 +1445,7 @@ unsafe fn sys_brk(vm: &mut Vm, addr: u64) -> i64 {
 
     // A shrinking break unmaps the pages it gives back; growth maps them.
     if new_brk < old_brk {
-        mem::prot_set(new_brk, old_brk - new_brk, mem::DENY_ALL);
+        mem::prot_set(new_brk, old_brk - new_brk, mem::UNMAPPED);
     } else if new_brk > old_brk {
         mem::prot_set(old_brk, new_brk - old_brk, 0);
     }
@@ -1684,7 +1691,7 @@ unsafe fn sys_munmap(vm: &mut Vm, addr: u64, length: u64) -> i64 {
         return EINVAL;
     }
     // Unmapped pages fault until something maps them again.
-    mem::prot_set(addr, length.saturating_add(PAGE_SIZE - 1) & PAGE_MASK, mem::DENY_ALL);
+    mem::prot_set(addr, length.saturating_add(PAGE_SIZE - 1) & PAGE_MASK, mem::UNMAPPED);
     file_map_remove(addr, addr.saturating_add((length + PAGE_SIZE - 1) & PAGE_MASK));
     // Frontier reclaim: the mmap bump allocator normally never shrinks, so a
     // long-running guest (e.g. `opencode serve`, whose V8 GC churns tens of

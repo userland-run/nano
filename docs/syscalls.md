@@ -60,7 +60,7 @@ Syscalls are handled in two ways:
 | 222 | mmap | Anonymous, file-backed and fixed mappings in guest VA space, with their PROT_* permissions (PROT_NONE reservations included) |
 | 216 | mremap | Grows in place at the bump frontier, or moves with MREMAP_MAYMOVE (used by V8 heap growth) |
 | 215 | munmap | Frees the range for reuse by later mappings; its pages fault until mapped again |
-| 226 | mprotect | Validates (alignment, prot bits, range) and sets the pages' permissions: a guest load, store or instruction fetch the page denies raises SIGSEGV, as do page 0 (when the image leaves it unmapped), pages below the image, unmapped pages and addresses past RAM. A SIGSEGV handler can't run yet (the process is killed) |
+| 226 | mprotect | Validates (alignment, prot bits, range) and sets the pages' permissions: a guest load, store or instruction fetch the page denies raises SIGSEGV, as do page 0 (when the image leaves it unmapped), pages below the image, unmapped pages and addresses past RAM. The SIGSEGV is precise: a handler gets si_addr and SEGV_MAPERR / SEGV_ACCERR, and can fix the page and resume |
 | 233 | madvise | MADV_DONTNEED zeroes anonymous pages (file-backed pages are kept); other known advice accepted, unknown EINVAL |
 
 ### Process & Thread (internal)

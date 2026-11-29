@@ -241,7 +241,7 @@ unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Opt
         k += 1;
     }
     if is_main && lowest != u64::MAX && lowest >= PAGE_SIZE {
-        mem::prot_set(0, lowest & PAGE_MASK, mem::DENY_ALL);
+        mem::prot_set(0, lowest & PAGE_MASK, mem::UNMAPPED);
     }
 
     // Set up brk at page-aligned boundary above highest segment

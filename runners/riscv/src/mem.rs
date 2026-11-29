@@ -158,15 +158,25 @@ pub unsafe fn ea_guest(base: u32, addr: u64) -> u32 {
 // One byte per 4 KiB guest page: the access the page DENIES. 0, the default,
 // allows everything, so a page no mapping call described stays accessible as
 // it always was; pages are restricted only by mprotect, munmap, a shrinking
-// brk, ELF segment flags and the range below the image. A denied load, store
-// or fetch maps to FAULT_ADDR like an out-of-range one, so it traps and the
-// host delivers SIGSEGV. Only the first byte's page is checked (an access
-// straddling into a denied page goes through). Syscall-side copies (mem::ea)
-// don't consult it.
+// brk, ELF segment flags and the range below the image. Only the first byte's
+// page is checked (an access straddling into a denied page goes through).
+// Syscall-side copies (mem::ea) don't consult it.
+//
+// A denied (or out-of-range) load, store or fetch doesn't trap. The address is
+// a branchless select that yields FAULT_SINK instead (ea_sel), and the
+// accessor compares the result with the sink's address, so a fault costs no
+// extra memory access on the fast path: ld_* returns None and st_* false
+// without touching memory (fetches set `faulted()`). The interpreter ends the
+// instruction there, uncommitted, and raises a precise SIGSEGV (si_addr, the
+// faulting pc), so a guest handler can run, fix the page and resume
+// (cpu::mem_fault, syscall::fault_to_handler).
 pub const DENY_R: u8 = 1;
 pub const DENY_W: u8 = 2;
 pub const DENY_X: u8 = 4;
 pub const DENY_ALL: u8 = DENY_R | DENY_W | DENY_X;
+/// Nothing is mapped here (munmap, a shrinking brk, below the image), as
+/// opposed to a mapped PROT_NONE page: SEGV_MAPERR rather than SEGV_ACCERR.
+pub const UNMAPPED: u8 = DENY_ALL | 8;
 static mut PAGE_DENY: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
 /// Whether any page is restricted since the last reset (fork snapshots skip
 /// the table otherwise).
@@ -259,13 +269,112 @@ pub unsafe fn prot_restored(len: u32) {
     }
 }
 
+static mut MEM_FAULT: bool = false;
+static mut MEM_FAULT_ADDR: u64 = 0;
+/// The last fault hit an unmapped address (SEGV_MAPERR), not a protected page (SEGV_ACCERR).
+static mut MEM_FAULT_MAPERR: bool = false;
+/// Where a faulting access lands instead: loads read zeros, stores vanish.
+static mut FAULT_SINK: [u64; 2] = [0; 2];
+
+#[cold]
+#[inline(never)]
+unsafe fn fault_sink(addr: u64) -> u32 {
+    MEM_FAULT = true;
+    MEM_FAULT_ADDR = addr;
+    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_DENY[page_of(addr)] & 8 != 0;
+    FAULT_SINK = [0; 2];
+    core::ptr::addr_of_mut!(FAULT_SINK) as u32
+}
+
 #[inline(always)]
 unsafe fn ea_checked(base: u32, addr: u64, deny: u8) -> u32 {
     if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_DENY[page_of(addr)] & deny == 0 {
         base.wrapping_add(addr as u32)
     } else {
-        FAULT_ADDR
+        fault_sink(addr)
     }
+}
+
+#[inline(always)]
+unsafe fn access_ok(addr: u64, deny: u8) -> bool {
+    addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_DENY[page_of(addr)] & deny == 0
+}
+
+/// Record a denied access (cold); the caller then raises SIGSEGV.
+#[cold]
+#[inline(never)]
+unsafe fn fault_at(addr: u64) {
+    MEM_FAULT = true;
+    MEM_FAULT_ADDR = addr;
+    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_DENY[page_of(addr)] & 8 != 0;
+}
+
+// The interpreter's guest loads and stores: the permission test is the only
+// branch, and a denied access returns None / false (recorded by fault_at)
+// without touching memory, so the instruction ends uncommitted.
+/// Branchless: the guest address, or FAULT_SINK when the page denies `deny`.
+#[inline(always)]
+unsafe fn ea_sel(base: u32, addr: u64, deny: u8) -> u32 {
+    let sink = core::ptr::addr_of_mut!(FAULT_SINK) as u32;
+    if access_ok(addr, deny) { base.wrapping_add(addr as u32) } else { sink }
+}
+macro_rules! guest_load {
+    ($name:ident, $t:ty) => {
+        #[inline(always)]
+        pub unsafe fn $name(base: u32, addr: u64) -> Option<$t> {
+            let ea = ea_sel(base, addr, DENY_R);
+            let v = (ea as *const $t).read_unaligned();
+            if ea == core::ptr::addr_of_mut!(FAULT_SINK) as u32 {
+                fault_at(addr);
+                None
+            } else {
+                Some(v)
+            }
+        }
+    };
+}
+macro_rules! guest_store {
+    ($name:ident, $t:ty) => {
+        #[inline(always)]
+        pub unsafe fn $name(base: u32, addr: u64, val: $t) -> bool {
+            let ea = ea_sel(base, addr, DENY_W);
+            if ea == core::ptr::addr_of_mut!(FAULT_SINK) as u32 {
+                fault_at(addr);
+                return false;
+            }
+            note_store(addr);
+            (ea as *mut $t).write_unaligned(val);
+            true
+        }
+    };
+}
+guest_load!(ld_u8, u8);
+guest_load!(ld_u16, u16);
+guest_load!(ld_u32, u32);
+guest_load!(ld_u64, u64);
+guest_load!(ld_i8, i8);
+guest_load!(ld_i16, i16);
+guest_load!(ld_i32, i32);
+guest_store!(st_u8, u8);
+guest_store!(st_u16, u16);
+guest_store!(st_u32, u32);
+guest_store!(st_u64, u64);
+
+/// Whether a guest access since the last take_fault() was denied.
+#[inline(always)]
+pub unsafe fn faulted() -> bool {
+    MEM_FAULT
+}
+
+/// Clear the fault flag; returns the faulting address and whether it was unmapped.
+pub unsafe fn take_fault() -> (u64, bool) {
+    MEM_FAULT = false;
+    (MEM_FAULT_ADDR, MEM_FAULT_MAPERR)
+}
+
+/// Whether the last fault taken was SEGV_MAPERR (else SEGV_ACCERR).
+pub unsafe fn last_fault_maperr() -> bool {
+    MEM_FAULT_MAPERR
 }
 
 /// An instruction fetch: traps on a page without execute permission.
@@ -281,40 +390,6 @@ pub unsafe fn exec_ok(addr: u64) -> bool {
     PAGE_DENY[page_of(addr)] & DENY_X == 0
 }
 
-#[inline(always)]
-pub unsafe fn g_read_u8(base: u32, addr: u64) -> u8 { *(ea_checked(base, addr, DENY_R) as *const u8) }
-#[inline(always)]
-pub unsafe fn g_read_u16(base: u32, addr: u64) -> u16 { (ea_checked(base, addr, DENY_R) as *const u16).read_unaligned() }
-#[inline(always)]
-pub unsafe fn g_read_u32(base: u32, addr: u64) -> u32 { (ea_checked(base, addr, DENY_R) as *const u32).read_unaligned() }
-#[inline(always)]
-pub unsafe fn g_read_u64(base: u32, addr: u64) -> u64 { (ea_checked(base, addr, DENY_R) as *const u64).read_unaligned() }
-#[inline(always)]
-pub unsafe fn g_read_i8(base: u32, addr: u64) -> i8 { g_read_u8(base, addr) as i8 }
-#[inline(always)]
-pub unsafe fn g_read_i16(base: u32, addr: u64) -> i16 { g_read_u16(base, addr) as i16 }
-#[inline(always)]
-pub unsafe fn g_read_i32(base: u32, addr: u64) -> i32 { g_read_u32(base, addr) as i32 }
-#[inline(always)]
-pub unsafe fn g_write_u8(base: u32, addr: u64, val: u8) {
-    note_store(addr);
-    *(ea_checked(base, addr, DENY_W) as *mut u8) = val;
-}
-#[inline(always)]
-pub unsafe fn g_write_u16(base: u32, addr: u64, val: u16) {
-    note_store(addr);
-    (ea_checked(base, addr, DENY_W) as *mut u16).write_unaligned(val);
-}
-#[inline(always)]
-pub unsafe fn g_write_u32(base: u32, addr: u64, val: u32) {
-    note_store(addr);
-    (ea_checked(base, addr, DENY_W) as *mut u32).write_unaligned(val);
-}
-#[inline(always)]
-pub unsafe fn g_write_u64(base: u32, addr: u64, val: u64) {
-    note_store(addr);
-    (ea_checked(base, addr, DENY_W) as *mut u64).write_unaligned(val);
-}
 
 /// True when [addr, addr+len) lies entirely inside guest RAM.
 #[inline(always)]

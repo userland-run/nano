@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
-// Memory faults vs Linux (v1.0 WS-3c): a null-pointer load / store / call, a
-// wild store, a load below the image and from a PROT_NONE page kill the
-// process with SIGSEGV; mprotect argument checks. A SIGSEGV handler can't run
-// yet (registered in runners/riscv/DIVERGENCES.md).
+// Memory faults vs Linux (v1.0 WS-3c): null-pointer, wild, below-image,
+// PROT_NONE, read-only, non-executable and unmapped accesses raise SIGSEGV;
+// mprotect argument checks; a SIGSEGV handler runs with si_addr / si_code and
+// can fix the page so the faulting instruction resumes.
 #include "sys.h"
 
 #define SIGSEGV 11
@@ -49,6 +49,32 @@ static void munmapped_load(void) { sc2(NR_munmap, (i64)g_gone, 4096); sc1(NR_exi
 static void text_store(void) { *(volatile u32 *)(void *)main = 0; sc1(NR_exit, 7); }
 struct k_sigaction { u64 handler, flags, mask; };
 static void segv_handler(int s) { (void)s; sc1(NR_exit, 42); }
+// SA_SIGINFO: si_code at +8, si_addr at +16 (the riscv64 siginfo_t).
+static u8 *g_fix;
+static volatile u64 g_si_addr;
+static volatile i32 g_si_code;
+static void fixing_handler(int s, void *si, void *uc) {
+  (void)s; (void)uc;
+  g_si_code = *(i32 *)((u8 *)si + 8);
+  g_si_addr = *(u64 *)((u8 *)si + 16);
+  sc3(NR_mprotect, (i64)g_fix, 4096, PROT_READ | PROT_WRITE); // make the store legal, then return
+}
+/// The faulting store re-executes after the handler returns: exit 5 + 10 (si_addr right) + 100*si_code.
+static void resume_after_fix(void) {
+  struct k_sigaction { u64 handler, flags, mask; } a = {(u64)fixing_handler, SA_SIGINFO, 0};
+  sc4(NR_rt_sigaction, SIGSEGV, &a, 0, 8);
+  sc3(NR_mprotect, (i64)g_fix, 4096, PROT_NONE);
+  ((volatile u8 *)g_fix)[8] = 5;
+  sc1(NR_exit, g_fix[8] + (g_si_addr == (u64)(g_fix + 8) ? 10 : 0) + 100 * g_si_code);
+}
+static void code_handler(int s, void *si, void *uc) { (void)s; (void)uc; sc1(NR_exit, 50 + *(i32 *)((u8 *)si + 8)); }
+/// si_code for an unmapped page (SEGV_MAPERR = 1): exit 51.
+static void maperr_code(void) {
+  struct k_sigaction { u64 handler, flags, mask; } a = {(u64)code_handler, SA_SIGINFO, 0};
+  sc4(NR_rt_sigaction, SIGSEGV, &a, 0, 8);
+  sc2(NR_munmap, (i64)g_gone, 4096);
+  sc1(NR_exit, ((volatile u8 *)g_gone)[0]);
+}
 static void handled_segv(void) {
   struct k_sigaction a = {(u64)segv_handler, 0, 0};
   sc4(NR_rt_sigaction, SIGSEGV, &a, 0, 8);
@@ -82,6 +108,9 @@ int main(void) {
   in_child("load from a page after munmap", munmapped_load);
   in_child("store into the program's own text", text_store);
   in_child("SIGSEGV handler runs", handled_segv);
+  g_fix = (u8 *)sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  in_child("SIGSEGV handler fixes the page; the store resumes (si_addr, SEGV_ACCERR)", resume_after_fix);
+  in_child("SIGSEGV on an unmapped page is SEGV_MAPERR", maperr_code);
   S("parent alive", "yes");
   return 0;
 }

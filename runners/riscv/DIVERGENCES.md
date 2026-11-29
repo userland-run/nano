@@ -12,6 +12,7 @@ workstream that addresses it. Format:
 `id | program | check | nano value | linux value | rationale` — a nano value
 of `*` matches any differing value (outputs that vary run to run).
 
+None are open: every check in the corpus matches Linux.
+
 | id | program | check | nano | linux | rationale |
 |---|---|---|---|---|---|
-| SD-memprot-03 | memprot | `SIGSEGV handler runs` | `sig 11` | `exit 42` | WS-3c: a memory fault (an unmapped or protected page, a null pointer) is a wasm trap, which loses the interpreter's register state, so SIGSEGV can't reach a handler; the process is killed (the default action) |

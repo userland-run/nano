@@ -363,6 +363,12 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
             break;
         }
         let raw = (mem::ea_guest_x(base, pc) as *const u32).read_unaligned();
+        if mem::faulted() {
+            // Not executable: an empty block, so the baseline path fetches it
+            // again and raises the fault at the right point.
+            mem::take_fault();
+            break;
+        }
         let (insn, step): (u32, u8) = if raw & 3 != 3 {
             let expanded = decode::expand_compressed(raw as u16);
             if expanded == 0 { break; }
@@ -479,51 +485,60 @@ unsafe fn exec_block(
             // Integer-only block dispatch — no FP/AMO/CSR handlers
             // (blocks are terminated before those ops in build_block)
             match op_id {
+                // A load or store whose page denies it (mem::faulted) ends the
+                // block at this instruction, before it writes rd or memory, with
+                // a precise SIGSEGV (mem_fault).
                 OP_LD => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::g_read_u64(base, addr); }
+                    let Some(v) = mem::ld_u64(base, addr) else { mem_fault(vm, pc); return pc; };
+                    if rd != 0 { x[rd] = v; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LW => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::g_read_i32(base, addr) as i64 as u64; }
+                    let Some(v) = mem::ld_i32(base, addr) else { mem_fault(vm, pc); return pc; };
+                    let v = v as i64 as u64;
+                    if rd != 0 { x[rd] = v; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LWU => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::g_read_u32(base, addr) as u64; }
+                    let Some(v) = mem::ld_u32(base, addr) else { mem_fault(vm, pc); return pc; };
+                    let v = v as u64;
+                    if rd != 0 { x[rd] = v; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LOAD_OTHER => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 {
-                        x[rd] = match f3 {
-                            0 => mem::g_read_i8(base, addr) as i64 as u64,
-                            1 => mem::g_read_i16(base, addr) as i64 as u64,
-                            4 => mem::g_read_u8(base, addr) as u64,
-                            5 => mem::g_read_u16(base, addr) as u64,
-                            _ => 0,
-                        };
-                    }
+                    let v = match f3 {
+                        0 => mem::ld_i8(base, addr).map(|b| b as i64 as u64),
+                        1 => mem::ld_i16(base, addr).map(|h| h as i64 as u64),
+                        4 => mem::ld_u8(base, addr).map(|b| b as u64),
+                        5 => mem::ld_u16(base, addr).map(|h| h as u64),
+                        _ => Some(0),
+                    };
+                    let Some(v) = v else { mem_fault(vm, pc); return pc; };
+                    if rd != 0 { x[rd] = v; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_SD => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    mem::g_write_u64(base, addr, x[rs2]);
+                    if !mem::st_u64(base, addr, x[rs2]) { mem_fault(vm, pc); return pc; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_SW => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    mem::g_write_u32(base, addr, x[rs2] as u32);
+                    if !mem::st_u32(base, addr, x[rs2] as u32) { mem_fault(vm, pc); return pc; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_STORE_OTHER => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    match f3 {
-                        0 => mem::g_write_u8(base, addr, x[rs2] as u8),
-                        1 => mem::g_write_u16(base, addr, x[rs2] as u16),
-                        _ => {}
-                    }
+                    let ok = match f3 {
+                        0 => mem::st_u8(base, addr, x[rs2] as u8),
+                        1 => mem::st_u16(base, addr, x[rs2] as u16),
+                        _ => true,
+                    };
+                    if !ok { mem_fault(vm, pc); return pc; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_ADDI => {
@@ -785,7 +800,7 @@ unsafe fn exec_block(
                 OP_AMO => {
                     let insn = imm as u32;
                     let funct7 = (insn >> 25) & 0x7f;
-                    exec_amo(base, x, &mut pc, step, insn, rd, f3, rs1, rs2, funct7);
+                    if !exec_amo(base, x, &mut pc, step, insn, rd, f3, rs1, rs2, funct7) { mem_fault(vm, pc); return pc; }
                 }
                 _ => {
                     pc = pc.wrapping_add(step);
@@ -857,6 +872,10 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         // Single 32-bit fetch (1 WASM i32.load instruction); a page without
         // execute permission faults.
         let raw = (mem::ea_guest_x(base, pc) as *const u32).read_unaligned();
+        if mem::faulted() {
+            mem_fault(vm, pc);
+            break;
+        }
 
         let (insn, step): (u32, u64);
 
@@ -893,11 +912,17 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         match opcode_5 {
             // LOAD
             0x00 => {
-                exec_load(base, &mut x, &mut pc, step, insn, rd, funct3, rs1);
+                if !exec_load(base, &mut x, &mut pc, step, insn, rd, funct3, rs1) {
+                    mem_fault(vm, pc); // the helper left pc on the faulting instruction
+                    break;
+                }
             }
             // LOAD-FP
             0x01 => {
-                exec_load_fp(base, &mut f, &mut x, &mut pc, step, insn, rd, funct3, rs1);
+                if !exec_load_fp(base, &mut f, &mut x, &mut pc, step, insn, rd, funct3, rs1) {
+                    mem_fault(vm, pc); // the helper left pc on the faulting instruction
+                    break;
+                }
             }
             // MISC-MEM (FENCE)
             0x03 => {
@@ -923,15 +948,24 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // STORE
             0x08 => {
-                exec_store(base, &x, &mut pc, step, insn, funct3, rs1, rs2);
+                if !exec_store(base, &x, &mut pc, step, insn, funct3, rs1, rs2) {
+                    mem_fault(vm, pc); // the helper left pc on the faulting instruction
+                    break;
+                }
             }
             // STORE-FP
             0x09 => {
-                exec_store_fp(base, &f, &x, &mut pc, step, insn, funct3, rs1, rs2);
+                if !exec_store_fp(base, &f, &x, &mut pc, step, insn, funct3, rs1, rs2) {
+                    mem_fault(vm, pc); // the helper left pc on the faulting instruction
+                    break;
+                }
             }
             // AMO
             0x0B => {
-                exec_amo(base, &mut x, &mut pc, step, insn, rd, funct3, rs1, rs2, funct7);
+                if !exec_amo(base, &mut x, &mut pc, step, insn, rd, funct3, rs1, rs2, funct7) {
+                    mem_fault(vm, pc); // the helper left pc on the faulting instruction
+                    break;
+                }
             }
             // OP
             0x0C => {
@@ -1074,6 +1108,20 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
 
 pub const SIGILL: i32 = 4;
 pub const SIGTRAP: i32 = 5;
+pub const SIGSEGV: i32 = 11;
+
+/// A guest load, store or fetch at `pc` hit a page that denies it (or an
+/// address outside guest RAM): end the instruction there, uncommitted, with
+/// SIGSEGV; fault_addr is the address it touched. vm_step then runs the
+/// guest's SIGSEGV handler if one is installed (syscall::fault_to_handler),
+/// else the process dies of it.
+#[cold]
+#[inline(never)]
+unsafe fn mem_fault(vm: &mut Vm, pc: u64) {
+    let (addr, _) = mem::take_fault();
+    fatal_signal(vm, SIGSEGV, pc);
+    vm.fault_addr = addr;
+}
 
 /// End the guest with a fatal signal (illegal instruction, breakpoint, …):
 /// exit status 128+sig and `term_sig` set, so the host reports a signal
@@ -1137,25 +1185,27 @@ unsafe fn exec_load(
     rd: usize,
     funct3: u32,
     rs1: usize,
-) {
+) -> bool {
     let imm = imm_i(insn);
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
 
-    let val: u64 = match funct3 {
-        0 => mem::g_read_i8(base, addr) as i64 as u64,    // LB
-        1 => mem::g_read_i16(base, addr) as i64 as u64,   // LH
-        2 => mem::g_read_i32(base, addr) as i64 as u64,   // LW
-        3 => mem::g_read_u64(base, addr),                  // LD
-        4 => mem::g_read_u8(base, addr) as u64,            // LBU
-        5 => mem::g_read_u16(base, addr) as u64,           // LHU
-        6 => mem::g_read_u32(base, addr) as u64,           // LWU
-        _ => 0,
+    let val: Option<u64> = match funct3 {
+        0 => mem::ld_i8(base, addr).map(|v| v as i64 as u64),  // LB
+        1 => mem::ld_i16(base, addr).map(|v| v as i64 as u64), // LH
+        2 => mem::ld_i32(base, addr).map(|v| v as i64 as u64), // LW
+        3 => mem::ld_u64(base, addr),                          // LD
+        4 => mem::ld_u8(base, addr).map(|v| v as u64),         // LBU
+        5 => mem::ld_u16(base, addr).map(|v| v as u64),        // LHU
+        6 => mem::ld_u32(base, addr).map(|v| v as u64),        // LWU
+        _ => Some(0),
     };
-
+    // A denied load: nothing committed, pc stays on it (the caller raises SIGSEGV).
+    let Some(val) = val else { return false };
     if rd != 0 {
         x[rd] = val;
     }
     *pc = pc.wrapping_add(step);
+    true
 }
 
 /// LOAD-FP: flw, fld
@@ -1170,23 +1220,25 @@ unsafe fn exec_load_fp(
     rd: usize,
     funct3: u32,
     rs1: usize,
-) {
+) -> bool {
     let imm = imm_i(insn);
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
 
     match funct3 {
         2 => {
             // FLW - load 32-bit float, NaN-box it
-            let bits = mem::g_read_u32(base, addr);
+            let Some(bits) = mem::ld_u32(base, addr) else { return false };
             f[rd] = 0xFFFFFFFF00000000 | bits as u64;
         }
         3 => {
             // FLD - load 64-bit double
-            f[rd] = mem::g_read_u64(base, addr);
+            let Some(bits) = mem::ld_u64(base, addr) else { return false };
+            f[rd] = bits;
         }
         _ => {}
     }
     *pc = pc.wrapping_add(step);
+    true
 }
 
 /// STORE: sb, sh, sw, sd
@@ -1200,19 +1252,23 @@ unsafe fn exec_store(
     funct3: u32,
     rs1: usize,
     rs2: usize,
-) {
+) -> bool {
     let imm = imm_s(insn);
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
     let val = x[rs2];
 
-    match funct3 {
-        0 => mem::g_write_u8(base, addr, val as u8),       // SB
-        1 => mem::g_write_u16(base, addr, val as u16),     // SH
-        2 => mem::g_write_u32(base, addr, val as u32),     // SW
-        3 => mem::g_write_u64(base, addr, val),            // SD
-        _ => {}
+    let ok = match funct3 {
+        0 => mem::st_u8(base, addr, val as u8),   // SB
+        1 => mem::st_u16(base, addr, val as u16), // SH
+        2 => mem::st_u32(base, addr, val as u32), // SW
+        3 => mem::st_u64(base, addr, val),        // SD
+        _ => true,
+    };
+    if !ok {
+        return false;
     }
     *pc = pc.wrapping_add(step);
+    true
 }
 
 /// STORE-FP: fsw, fsd
@@ -1227,16 +1283,20 @@ unsafe fn exec_store_fp(
     funct3: u32,
     rs1: usize,
     rs2: usize,
-) {
+) -> bool {
     let imm = imm_s(insn);
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
 
-    match funct3 {
-        2 => mem::g_write_u32(base, addr, f[rs2] as u32), // FSW
-        3 => mem::g_write_u64(base, addr, f[rs2]),         // FSD
-        _ => {}
+    let ok = match funct3 {
+        2 => mem::st_u32(base, addr, f[rs2] as u32), // FSW
+        3 => mem::st_u64(base, addr, f[rs2]),        // FSD
+        _ => true,
+    };
+    if !ok {
+        return false;
     }
     *pc = pc.wrapping_add(step);
+    true
 }
 
 /// OP-IMM (base + Zbb/Zbs immediates); the caller has vetted the encoding.
@@ -1328,7 +1388,7 @@ unsafe fn exec_amo(
     rs1: usize,
     rs2: usize,
     funct7: u32,
-) {
+) -> bool {
     let addr = x[rs1];
     let amo_op = funct7 >> 2;
 
@@ -1336,21 +1396,21 @@ unsafe fn exec_amo(
         2 => {
             match amo_op {
                 0x02 => {
-                    let val = mem::g_read_i32(base, addr) as i64 as u64;
+                    let Some(val) = mem::ld_i32(base, addr) else { return false };
                     RESERVATION = addr;
-                    if rd != 0 { x[rd] = val; }
+                    if rd != 0 { x[rd] = val as i64 as u64; }
                 }
                 0x03 => {
                     let ok = RESERVATION == addr;
                     RESERVATION = NO_RESERVATION;
-                    if ok { mem::g_write_u32(base, addr, x[rs2] as u32); }
+                    if ok && !mem::st_u32(base, addr, x[rs2] as u32) { return false; }
                     if rd != 0 { x[rd] = (!ok) as u64; }
                 }
                 _ => {
-                    let old = mem::g_read_i32(base, addr);
+                    let Some(old) = mem::ld_i32(base, addr) else { return false };
                     let src = x[rs2] as i32;
                     let new_val = amo_op_32(amo_op, old, src);
-                    mem::g_write_u32(base, addr, new_val as u32);
+                    if !mem::st_u32(base, addr, new_val as u32) { return false; }
                     if rd != 0 { x[rd] = old as i64 as u64; }
                 }
             }
@@ -1358,21 +1418,21 @@ unsafe fn exec_amo(
         3 => {
             match amo_op {
                 0x02 => {
-                    let val = mem::g_read_u64(base, addr);
+                    let Some(val) = mem::ld_u64(base, addr) else { return false };
                     RESERVATION = addr;
                     if rd != 0 { x[rd] = val; }
                 }
                 0x03 => {
                     let ok = RESERVATION == addr;
                     RESERVATION = NO_RESERVATION;
-                    if ok { mem::g_write_u64(base, addr, x[rs2]); }
+                    if ok && !mem::st_u64(base, addr, x[rs2]) { return false; }
                     if rd != 0 { x[rd] = (!ok) as u64; }
                 }
                 _ => {
-                    let old = mem::g_read_u64(base, addr);
+                    let Some(old) = mem::ld_u64(base, addr) else { return false };
                     let src = x[rs2];
                     let new_val = amo_op_64(amo_op, old, src);
-                    mem::g_write_u64(base, addr, new_val);
+                    if !mem::st_u64(base, addr, new_val) { return false; }
                     if rd != 0 { x[rd] = old; }
                 }
             }
@@ -1380,6 +1440,7 @@ unsafe fn exec_amo(
         _ => {}
     }
     *pc = pc.wrapping_add(step);
+    true
 }
 
 #[inline(always)]

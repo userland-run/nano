@@ -18,4 +18,6 @@ run code after mprotect PROT_EXEC: exit 7
 load from a page after munmap: sig 11
 store into the program's own text: sig 11
 SIGSEGV handler runs: exit 42
+SIGSEGV handler fixes the page; the store resumes (si_addr, SEGV_ACCERR): exit 215
+SIGSEGV on an unmapped page is SEGV_MAPERR: exit 51
 parent alive: yes

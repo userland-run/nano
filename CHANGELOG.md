@@ -13,9 +13,13 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 ### Added
 - Page permissions (WS-3c): guest loads, stores and instruction fetches obey
   `mmap`/`mprotect` `PROT_*` and the ELF segment flags. Unmapped pages (after `munmap`, a
-  shrinking `brk`, below the image) fault too. A violation raises SIGSEGV, like
-  Linux; a guest SIGSEGV handler can't run yet, so the process is killed (SD-memprot-03).
-  The cost is within noise (guest MIPS within ±1.5%). New exports `vm_prot_ptr` /
+  shrinking `brk`, below the image) fault too. A violation raises SIGSEGV, like Linux.
+  The SIGSEGV is precise: a guest handler runs with `si_addr` and SEGV_MAPERR or
+  SEGV_ACCERR, and can fix the page and resume the faulting instruction. That's what Go's
+  nil-pointer panics and V8's wasm trap handler rely on. A null-pointer fault used to be
+  a wasm trap that killed the process even with a handler. The emulator's divergence
+  registry is now empty: the syscall differential matches Linux on all 328 checks. The
+  cost is within noise: guest MIPS +2% on the benchmarks. New exports `vm_prot_ptr` /
   `vm_prot_len` / `vm_prot_restored` let a serialized fork save the table.
 - Persistence: `vm.persist(path)` / `kernel.vfs.persist(path)` keeps a directory across
   reloads in the Origin Private File System (or any `FileSystemDirectoryHandle`). The
