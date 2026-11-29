@@ -71,7 +71,7 @@ step("every entry point imports under Node; NanoVM boots the packaged wasm", () 
     import { readFileSync } from "node:fs";
     import { fileURLToPath } from "node:url";
     const want = {
-      "@userland-run/nano": ["NanoVM", "MemFS", "serializeSnapshot", "deserializeSnapshot", "nanoWasmVersion"],
+      "@userland-run/nano": ["NanoVM", "MemFS", "serializeSnapshot", "deserializeSnapshot", "nanoWasmVersion", "registerVmDelegate", "createVmDelegate"],
       "@userland-run/nano/kernel": ["Kernel", "KernelVfs", "MemFS", "ERRNO", "PROTOCOL_MAJOR", "SabChannel", "ST", "capProfiles", "spawnWorker"],
       "@userland-run/nano/runners/node": ["runNode", "registerNodertDelegate"],
       "@userland-run/nano/runners/wasm": ["runWasm", "registerWasmDelegate", "createWasiShim"],

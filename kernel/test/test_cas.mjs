@@ -5,10 +5,10 @@
 
 // K8-core / M3-b tests: the CAS store (content-addressed, integrity-verified,
 // immutable) and node_modules materialization by HARDLINKING from it (pnpm
-// model — shared inodes, O(entries), no copy).
+// model — shared inodes, O(entries), no copy). nodert loading a CAS package:
+// integration/cas-nodert.mjs.
 
 import { Kernel, registerBuiltinServices, materializePackages } from "../index.mjs";
-import { runNode } from "../../runners/node/src/host/runtime.mjs";
 
 let passed = 0, failed = 0, current = "";
 function assert(c, m) { if (!c) { console.error(`  FAIL: ${current} - ${m}`); failed++; return false; } return true; }
@@ -101,31 +101,6 @@ await test("bin symlinks land in node_modules/.bin", async () => {
 });
 
 function hexOf() { return ""; } // not used for assertion; nlink is the check
-
-await test("nodert require()s a CAS-materialized package (CJS)", async () => {
-  const k = new Kernel();
-  await registerBuiltinServices(k);
-  k.vfs.mkdir("/app", 0o755);
-  await materializePackages(k, "/app", {
-    "leftpad": { packageJson: { name: "leftpad", version: "1.0.0", main: "index.js" }, files: { "index.js": { bytes: text(`module.exports = (s, n, c = " ") => String(s).padStart(n, c);`) }, "package.json": { bytes: text(`{"name":"leftpad","version":"1.0.0","main":"index.js"}`) } } },
-  });
-  k.vfs.rootMem.createFile("/app/main.js", `console.log(require("leftpad")("42", 5, "0"))`);
-  const r = await runNode(k, { argv: ["node", "/app/main.js"], entryPath: "/app/main.js", cwd: "/app", env: {}, timeoutMs: 20000 });
-  assertEqual(r.stdout, "00042\n", "require the CAS package");
-  assertEqual(r.exitCode, 0, "exit 0");
-});
-
-await test("nodert ESM imports a CAS package (CJS interop)", async () => {
-  const k = new Kernel();
-  await registerBuiltinServices(k);
-  k.vfs.mkdir("/app", 0o755);
-  await materializePackages(k, "/app", {
-    "leftpad": { packageJson: { name: "leftpad", version: "1.0.0", main: "index.js" }, files: { "index.js": { bytes: text(`module.exports = (s, n, c = " ") => String(s).padStart(n, c);`) }, "package.json": { bytes: text(`{"name":"leftpad","version":"1.0.0","main":"index.js"}`) } } },
-  });
-  k.vfs.rootMem.createFile("/app/m.mjs", `import leftpad from "leftpad"; console.log(leftpad("7", 3, "0"))`);
-  const r = await runNode(k, { argv: ["node", "/app/m.mjs"], entryPath: "/app/m.mjs", cwd: "/app", env: {}, timeoutMs: 20000 });
-  assertEqual(r.stdout, "007\n", "ESM import of a CJS package");
-});
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);

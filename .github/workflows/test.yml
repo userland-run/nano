@@ -233,6 +233,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: reuse lint (pinned reuse 5.0.2)
         run: pipx run --spec reuse==5.0.2 reuse lint
+      # Runners import only kernel/; the kernel imports no runner.
+      - name: dependency rule
+        run: node tools/check-deps.mjs
 
   # Nightly: the JS fuzz smoke at 50x with a fresh seed per run. A failure
   # prints the exact `--seed/--case` repro; add it as a regression test.

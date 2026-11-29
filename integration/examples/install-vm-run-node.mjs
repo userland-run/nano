@@ -13,16 +13,16 @@
 //     the tool — runs on the browser's own JS engine at ~68x the VM's speed.
 //
 // Both tiers share the same Kernel VFS, so files installed by the VM are run by
-// nodert with zero copying. Run: node nodert/examples/install-vm-run-nodert.mjs
+// nodert with zero copying. Run: node integration/examples/install-vm-run-node.mjs
 
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Kernel, registerBuiltinServices } from "../../../kernel/index.mjs";
-import { NanoVM } from "../../riscv/host/nanovm.mjs";
-import { createVmDelegate } from "../src/host/vm-delegate.mjs";
-import { registerNodertDelegate } from "../src/host/delegate.mjs";
-import { createNodeEngine } from "../src/host/engine.mjs";
+import { Kernel, registerBuiltinServices } from "../../kernel/index.mjs";
+import { NanoVM } from "../../runners/riscv/host/nanovm.mjs";
+import { createVmDelegate } from "../../runners/riscv/host/vm-delegate.mjs";
+import { registerNodertDelegate } from "../../runners/node/src/host/delegate.mjs";
+import { createNodeEngine } from "../../runners/node/src/host/engine.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
@@ -31,7 +31,7 @@ const OC = [
   join(root, "..", "terminal", "dist", "opencode"),
 ].find((d) => existsSync(join(d, "nano-files.json")));
 const WASM = join(root, "wasm", "nano.wasm");
-const BUSYBOX = join(root, "images", "busybox");
+const BUSYBOX = join(root, "runners", "riscv", "images", "busybox");
 
 if (!OC || !existsSync(WASM) || !existsSync(BUSYBOX)) {
   console.error("skip: needs terminal/public/opencode + wasm/nano.wasm + images/busybox");

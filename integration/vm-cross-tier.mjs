@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { Kernel, registerBuiltinServices, materializePackages } from "../kernel/index.mjs";
 import { runNode } from "../runners/node/src/host/runtime.mjs";
 import { registerNodertDelegate } from "../runners/node/src/host/delegate.mjs";
-import { createVmDelegate } from "../runners/node/src/host/vm-delegate.mjs";
+import { createVmDelegate } from "../runners/riscv/host/vm-delegate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmPath = process.env.NANOVM_WASM || join(here, "..", "wasm", "nano.wasm");

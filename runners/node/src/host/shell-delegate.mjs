@@ -14,7 +14,7 @@
 // delegate in the terminal/SDK where the live NanoVM is registered; this lean
 // shell is the headless/portable stand-in with identical cross-tier routing.
 
-const BUILTINS = new Set(["echo", "true", "false", "cd", "pwd", "export", ":", "exit"]);
+import { splitStatements, tokenize, expand, shQuote, basename, BUILTINS, runBuiltin } from "../../../../kernel/proc/sh-lite.mjs";
 
 function registerShellDelegate(kernel) {
   return kernel.router.registerDelegate("vm", async (req) => {
@@ -77,56 +77,4 @@ async function runCommand(kernel, cmdline, ctx) {
   }
 }
 
-function runBuiltin(cmd, argv, ctx, env) {
-  switch (cmd) {
-    case "echo": {
-      let args = argv.slice(1), nl = true;
-      if (args[0] === "-n") { nl = false; args = args.slice(1); }
-      return { stdout: args.join(" ") + (nl ? "\n" : ""), stderr: "", code: 0 };
-    }
-    case "true": case ":": return { stdout: "", stderr: "", code: 0 };
-    case "false": return { stdout: "", stderr: "", code: 1 };
-    case "pwd": return { stdout: ctx.cwd + "\n", stderr: "", code: 0 };
-    case "cd": ctx.cwd = argv[1] ? join(ctx.cwd, argv[1]) : "/"; return { stdout: "", stderr: "", code: 0 };
-    case "export": for (const a of argv.slice(1)) { const eq = a.indexOf("="); if (eq > 0) ctx.env[a.slice(0, eq)] = a.slice(eq + 1); } return { stdout: "", stderr: "", code: 0 };
-    case "exit": return { stdout: "", stderr: "", code: parseInt(argv[1] ?? "0", 10) || 0 };
-    default: return { stdout: "", stderr: "", code: 0 };
-  }
-}
-
-// --- lean parsing ---
-function splitStatements(script) {
-  // Split on ; && || and newlines, keeping the operator that PRECEDED each part.
-  const out = []; let buf = "", op = ";";
-  for (let i = 0; i < script.length; i++) {
-    const c = script[i], c2 = script[i + 1];
-    if (c === "&" && c2 === "&") { push(); op = "&&"; i++; }
-    else if (c === "|" && c2 === "|") { push(); op = "||"; i++; }
-    else if (c === ";" || c === "\n") { push(); op = ";"; }
-    else buf += c;
-  }
-  push();
-  function push() { if (buf.trim()) out.push({ op, cmd: buf.trim() }); buf = ""; }
-  return out;
-}
-function tokenize(s) {
-  const out = []; let cur = "", q = null;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (q) { if (c === q) q = null; else cur += c; continue; }
-    if (c === '"' || c === "'") { q = c; continue; }
-    if (c === "\\") { cur += s[++i] ?? ""; continue; }
-    if (/\s/.test(c)) { if (cur) { out.push(cur); cur = ""; } continue; }
-    cur += c;
-  }
-  if (cur) out.push(cur);
-  return out;
-}
-function expand(s, env) {
-  return s.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (_, a, b) => env[a ?? b] ?? "");
-}
-function shQuote(s) { return /[\s"']/.test(s) ? `'${s.replace(/'/g, "'\\''")}'` : s; }
-function basename(p) { return String(p).slice(String(p).lastIndexOf("/") + 1); }
-function join(a, b) { if (b.startsWith("/")) return b; return (a.endsWith("/") ? a : a + "/") + b; }
-
-export { registerShellDelegate, splitStatements, tokenize, expand, basename, BUILTINS, runBuiltin };
+export { registerShellDelegate };

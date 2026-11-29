@@ -8,9 +8,9 @@
 // terminated worker never posts "exit", so a killed process used to leave its
 // run pending forever.
 
-import { Kernel, registerBuiltinServices } from "../../../kernel/index.mjs";
-import { runNode } from "../src/host/runtime.mjs";
-import { runWasm } from "../../wasm/src/wasm-runtime.mjs";
+import { Kernel, registerBuiltinServices } from "../kernel/index.mjs";
+import { runNode } from "../runners/node/src/host/runtime.mjs";
+import { runWasm } from "../runners/wasm/src/wasm-runtime.mjs";
 
 let passed = 0, failed = 0;
 const check = (ok, msg) => { if (ok) { passed++; console.log(`  PASS: ${msg}`); } else { failed++; console.error(`  FAIL: ${msg}`); } };

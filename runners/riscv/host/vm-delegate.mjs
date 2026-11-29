@@ -2,7 +2,7 @@
 // Copyright (C) 2026 And The Next GmbH - https://userland.run
 // Part of NanoVM; dual-licensed - see LICENSE.md.
 
-// nodert/src/host/vm-delegate.mjs — register a LIVE NanoVM (real BusyBox) as
+// runners/riscv/host/vm-delegate.mjs — register a LIVE NanoVM (real BusyBox) as
 // the Kernel "vm" spawn delegate, running over the SHARED VFS (spec §12,
 // UL-SPEC/applets §4). The delegate is a CROSS-TIER SHELL: it splits an
 // `sh -c "<script>"` into statements and dispatches each to the right tier —
@@ -16,10 +16,10 @@
 // (A single busybox PIPELINE `echo … | tr …` runs as one unit in the VM — pipes
 // are the emulator's job; cross-tier splitting is per top-level statement.)
 
-import { splitStatements, tokenize, expand, basename as shBasename, BUILTINS, runBuiltin } from "./shell-delegate.mjs";
+import { splitStatements, tokenize, expand, basename as shBasename, BUILTINS, runBuiltin } from "../../../kernel/proc/sh-lite.mjs";
 
 /**
- * @param {import("../../../../kernel/kernel.mjs").Kernel} kernel
+ * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
  * @param {any} vm  a NanoVM constructed with { kernel } so it shares the VFS
  * @param {{ maxSteps?: number }} [opts]
  * @returns {() => void} unregister
@@ -109,11 +109,13 @@ function shQuote(s) { return /[\s"'$`\\]/.test(s) ? `'${String(s).replace(/'/g, 
 /**
  * Convenience: create a NanoVM sharing `kernel`, install the busybox ELF into
  * the shared VFS, and register it as the vm delegate. Returns { vm, unregister }.
- * @param {import("../../../../kernel/kernel.mjs").Kernel} kernel
- * @param {{ NanoVM: any, wasm: Uint8Array, busybox?: Uint8Array, ramMB?: number }} cfg
+ * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
+ * @param {{ NanoVM?: any, wasm: Uint8Array, busybox?: Uint8Array, ramMB?: number }} cfg
+ *   (NanoVM defaults to this host's class)
  */
 async function createVmDelegate(kernel, cfg) {
-  const vm = await cfg.NanoVM.create({ wasm: cfg.wasm, ramMB: cfg.ramMB ?? 512, kernel });
+  const NanoVM = cfg.NanoVM ?? (await import("./nanovm.mjs")).NanoVM;
+  const vm = await NanoVM.create({ wasm: cfg.wasm, ramMB: cfg.ramMB ?? 512, kernel });
   if (cfg.busybox && !vm._busyboxElf) {
     kernel.vfs.rootMem.createExecutable("/bin/busybox", cfg.busybox);
   }

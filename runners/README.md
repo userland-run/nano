@@ -19,13 +19,14 @@ one another.
   (`kernel/platform.mjs`, the worker-spawn / module-URL abstraction).
 - No runner imports another runner's `src`/`host`. Cross-tier interaction goes
   through `router.route()` + `registerDelegate()` + the bus + the shared VFS.
+  A facility one runner offers the others is registered with the kernel
+  (`kernel.provide(name, impl)`, e.g. Boa as `"scripting"`).
+- The kernel imports no runner. Tests that exercise more than one runner live in
+  [`../integration`](../integration).
+- `node tools/check-deps.mjs` enforces this (a phase of `test/run_tests.sh` and a CI
+  step); JSDoc type imports are exempt, since they're erased.
 - **Apps** ([`../apps`](../apps)) target a runner's ABI (`wasm32-wasip1`,
   `riscv64-elf`) and are consumed via the catalog/CAS — they import nothing.
-
-### Known exception
-
-`riscv/host/nanovm.mjs` lazy-imports `boa/host/boa.mjs` for `NanoVM.scripting()`
-— the pre-existing scripting seam, to be routed through the Kernel later.
 
 ## Layout
 

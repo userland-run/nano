@@ -160,7 +160,7 @@ test-boa: build-boa
 # Integration: a Boa script driving the real emulator (needs bundled nano.wasm)
 test-boa-vm: build-boa
 	@test -f $(OUT_DIR)/nano.wasm || (echo "ERROR: $(OUT_DIR)/nano.wasm not found. Run 'make build' first." && exit 1)
-	node runners/boa/test/test_boa_vm.mjs
+	node integration/boa-vm.mjs
 
 # Verify the trace feature gate: build both release wasms, assert nano.trace.wasm
 # emits per-syscall events and nano.min.wasm does not.

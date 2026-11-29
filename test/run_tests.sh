@@ -165,6 +165,11 @@ echo ""
 # Phase 2c: Kernel unit tests (pure JS, no WASM needed)
 # ============================================================
 
+echo "--- Dependency rule ---"
+# Runners import only kernel/; the kernel imports no runner (cross-tier tests: integration/).
+run_suite "dependency rule" node "$PROJECT_ROOT/tools/check-deps.mjs"
+echo ""
+
 echo "--- Kernel Unit Tests ---"
 for kt in "$PROJECT_ROOT"/kernel/test/test_*.mjs; do
     [ -f "$kt" ] || continue
@@ -201,7 +206,9 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "nodert upstream-verbatim" node "$NODERT_DIR/test/upstream.mjs"
     # M1 net loopback + http server/client (§11)
     run_suite "nodert net+http" node "$NODERT_DIR/test/net-http.mjs"
-    run_suite "nodert SIGKILL across tiers" node "$PROJECT_ROOT/runners/node/test/signals.mjs"
+    run_suite "nodert SIGKILL across tiers" node "$PROJECT_ROOT/integration/signals-across-tiers.mjs"
+    run_suite "node → wasm cross-tier" node "$PROJECT_ROOT/integration/node-spawns-wasm.mjs"
+    run_suite "CAS ↔ nodert" node "$PROJECT_ROOT/integration/cas-nodert.mjs"
     # /dev/__net__ outbound device → Kernel fetch bridge → LLM bridge (nanoinfer)
     run_suite "nodert LLM bridge" node "$NODERT_DIR/test/llm-bridge.mjs"
     # WASM tier W-1: wasip1 apps as Kernel processes (runners/wasm, UL-SPEC/wasm-tier)
@@ -217,7 +224,7 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     # The emulator itself under random code / ELFs / syscall arguments (needs the wasm).
     run_suite "fuzz smoke (emulator)" node "$PROJECT_ROOT/test/fuzz/vm-fuzz.mjs"
     # Real BusyBox sh exec()s a wasm-app: blocking, bridged stdio (pipes/redirects), exit status
-    run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs"
+    run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/integration/execve-bridge.mjs"
     # apps/core image + metadata tools on wasm32-wasip1 (catalog wasm-apps)
     run_suite "wasm-app: photon" node "$PROJECT_ROOT/runners/wasm/test/photon.mjs"
     run_suite "wasm-app: exifstrip" node "$PROJECT_ROOT/runners/wasm/test/exifstrip.mjs"
@@ -457,7 +464,7 @@ else
     run_suite "scripting" node "$PROJECT_ROOT/runners/boa/test/test_boa.mjs" "$BOA_WASM"
     # A Boa script driving the real emulator (fs bridge, nano.run → busybox, caps)
     if [ "$HAVE_WASM" -eq 1 ] && [ "$BB_STATE" = "ok" ]; then
-        run_suite "scripting ↔ VM" env BOA_WASM="$BOA_WASM" node "$PROJECT_ROOT/runners/boa/test/test_boa_vm.mjs"
+        run_suite "scripting ↔ VM" env BOA_WASM="$BOA_WASM" node "$PROJECT_ROOT/integration/boa-vm.mjs"
     else
         skip "scripting ↔ VM" "needs wasm/nano.wasm + runners/riscv/images/busybox"
     fi

@@ -62,6 +62,15 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- The "vm" spawn delegate (BusyBox as the kernel's cross-tier shell) moved from the node
+  runner to the riscv host. `registerVmDelegate` / `createVmDelegate` are exported
+  from `@userland-run/nano`, not `@userland-run/nano/runners/node`, and `createVmDelegate`
+  no longer needs `{ NanoVM }`. The shell-word helpers both "vm" delegates share are in
+  `kernel/proc/sh-lite.mjs`.
+- The dependency rule is checked: `tools/check-deps.mjs` (a suite phase and a CI step)
+  fails when a runner imports another runner or the kernel imports a runner. The
+  cross-runner tests moved to `integration/`: signals-across-tiers, execve-bridge,
+  boa-vm, the CAS ↔ nodert cases, and a new node → wasm spawn test.
 - `NanoVM.scripting()` / `script()` take Boa from the kernel's "scripting" provider: call
   `registerBoaScripting(kernel)` (from `@userland-run/nano/boa`) and pass that kernel to
   `NanoVM.create`, or pass `{ runtime: BoaRuntime }`. NanoVM no longer imports the Boa

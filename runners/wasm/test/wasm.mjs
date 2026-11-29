@@ -15,8 +15,6 @@ import { runWasm, moduleCacheStats } from "../src/wasm-runtime.mjs";
 import { inspectWasm } from "../src/inspect.mjs";
 import { registerWasmDelegate } from "../src/wasm-delegate.mjs";
 import { createWasiShim } from "../src/wasi-shim.mjs";
-import { runNode } from "../../node/src/host/runtime.mjs";
-import { registerNodertDelegate } from "../../node/src/host/delegate.mjs";
 import { helloModule, exitModule, readFileModule, threadsModule } from "./wasm-fixtures.mjs";
 
 let passed = 0, failed = 0, current = "";
@@ -84,11 +82,9 @@ await test("wasm on PATH: routed via proc.spawn (kind:wasm)", async () => {
   registerWasmDelegate(k);
   const route = k.router.route(["greet.wasm"]);
   assertEqual(route.tier, "wasm", "routes .wasm to the wasm tier");
-  // Drive through the actual spawn path from a node parent.
-  registerNodertDelegate(k);
-  const src = `const cp=require("child_process"); const r=cp.spawnSync("greet.wasm",[],{encoding:"utf8"}); process.stdout.write("node saw: "+r.stdout)`;
-  const r = await runNode(k, { argv: ["node", "-e", src], source: src, cwd: "/", env: {}, timeoutMs: 20000 });
-  assertEqual(r.stdout, "node saw: greetings from PATH\n", "node → wasm cross-tier spawn");
+  // The spawn itself, from a node parent: integration/node-spawns-wasm.mjs.
+  const res = await k.router.delegateFor("wasm")({ argv: ["greet.wasm"], cwd: "/", env: {}, wait: true, parent: k.proc.get(1) });
+  assertEqual(res.stdout, "greetings from PATH\n", "the wasm delegate runs it");
 });
 
 // --- W-2: inspect, module cache, syscall counters ---

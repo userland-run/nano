@@ -2920,3 +2920,5 @@ Object.assign(NanoVM.prototype, fsDispatch);
 
 export { nanoWasmVersion } from "./vm-constants.mjs";
 export { NanoVM, MemFS, serializeSnapshot, deserializeSnapshot };
+// The "vm" spawn delegate: this VM as the kernel's BusyBox cross-tier shell.
+export { registerVmDelegate, createVmDelegate } from "./vm-delegate.mjs";

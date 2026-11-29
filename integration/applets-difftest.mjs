@@ -14,7 +14,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Kernel, registerBuiltinServices, registerKernelApplets } from "../kernel/index.mjs";
-import { createVmDelegate } from "../runners/node/src/host/vm-delegate.mjs";
+import { createVmDelegate } from "../runners/riscv/host/vm-delegate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const wasmPath = process.env.NANOVM_WASM || join(here, "..", "wasm", "nano.wasm");

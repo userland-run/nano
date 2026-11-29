@@ -358,6 +358,14 @@
       "emulator.process.fork",
       "emulator.ipc.pipe",
       "busybox.shell.ash"
+    ],
+    "node → wasm cross-tier": [
+      "wasm.spawn",
+      "wasm.stdio",
+      "kernel.proc.spawn"
+    ],
+    "CAS ↔ nodert": [
+      "nodert.cas"
     ]
   },
   "unmapped": {
@@ -374,6 +382,7 @@
     "browser: non-isolated page: the emulator runs and warns about worker tiers": "portability behavior, no registry feature yet",
     "browser: non-isolated page: a worker tier fails with an actionable error": "portability behavior, no registry feature yet",
     "browser: non-isolated page logs the isolation warning": "portability behavior, no registry feature yet",
-    "browser: no uncaught page errors": "page-health check"
+    "browser: no uncaught page errors": "page-health check",
+    "dependency rule": "a source-layout lint (runners import only kernel/), not a product feature"
   }
 }
