@@ -14,6 +14,7 @@
 // K0 scaffold: subsystems land phase by phase (K2 vfs, K3 proc/caps,
 // K4/K5 bus, K6 net, K7 pipes/signals/router).
 
+import { requireSharedMemory } from "./platform.mjs";
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from "./bus/opcodes.mjs";
 import { SyscallBusHub } from "./bus/hub.mjs";
 import { PortChannel } from "./bus/port-channel.mjs";
@@ -96,6 +97,7 @@ class Kernel {
     const portChannel = new PortChannel(this.hub, proc, port1, token);
     // Sync plane: one SAB per process, serviced without blocking (§4.2),
     // gated on the async-plane hello so unauthenticated clients can't call.
+    requireSharedMemory("A kernel process channel (nodert, wasm tier, Boa)");
     const sab = new SharedArrayBuffer(SYNC_HEADER + (opts.window ?? SYNC_WINDOW));
     const sabChannel = new SabChannel(this.hub, proc, sab, () => portChannel._helloDone);
     this._channels.set(pid, { portChannel, sabChannel });

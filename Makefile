@@ -164,6 +164,10 @@ test-boa-vm: build-boa
 
 # Verify the trace feature gate: build both release wasms, assert nano.trace.wasm
 # emits per-syscall events and nano.min.wasm does not.
+# Browser e2e (Chromium/Firefox/WebKit via Playwright; PLAYWRIGHT=<playwright/index.mjs>).
+test-browser: build-minimal build-boa
+	@for e in $${BROWSERS:-chromium firefox webkit}; do node test/browser/e2e.mjs $$e || exit 1; done
+
 test-trace: build-min build-trace
 	node test/test_trace.mjs
 

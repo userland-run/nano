@@ -185,11 +185,28 @@ class NanoVM {
     // Create shared memory
     const ramPages = Math.floor((ramMB * 1024 * 1024) / 65536);
     const maxPages = 32768; // 2GB hard max
-    this._memory = new WebAssembly.Memory({
-      initial: Math.min(ramPages, maxPages),
-      maximum: maxPages,
-      shared: true,
-    });
+    try {
+      this._memory = new WebAssembly.Memory({
+        initial: Math.min(ramPages, maxPages),
+        maximum: maxPages,
+        shared: true,
+      });
+    } catch (e) {
+      // Browsers that tie shared wasm memory to cross-origin isolation.
+      if (typeof globalThis.crossOriginIsolated === "boolean" && !globalThis.crossOriginIsolated) {
+        throw new Error("NanoVM needs shared WebAssembly memory, which this browser only allows on cross-origin " +
+          "isolated pages: serve the page with `Cross-Origin-Opener-Policy: same-origin` and " +
+          "`Cross-Origin-Embedder-Policy: require-corp` (see docs/browser-support.md in the nano repo)", { cause: e });
+      }
+      throw e;
+    }
+    // Chrome allows shared memory without isolation: the emulator itself runs,
+    // but the worker tiers (node, wasm apps, scripting) cannot. Say so once.
+    if (typeof globalThis.crossOriginIsolated === "boolean" && !globalThis.crossOriginIsolated && !NanoVM._warnedIsolation) {
+      NanoVM._warnedIsolation = true;
+      console.warn("NanoVM: page is not cross-origin isolated — the emulator runs, but node / wasm-app / script " +
+        "tiers need COOP/COEP headers (docs/browser-support.md)");
+    }
 
     // WASM imports
     const self = this;

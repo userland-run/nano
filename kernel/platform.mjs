@@ -95,4 +95,17 @@ function createModuleUrl(source) {
 
 const supportsBlobUrls = () => !isNode && typeof URL !== "undefined" && !!URL.createObjectURL;
 
-export { isNode, spawnWorker, workerContext, createModuleUrl, supportsBlobUrls };
+/**
+ * Throw an actionable error when SharedArrayBuffer is unavailable — in a
+ * browser that means the page is not cross-origin isolated. Every worker tier
+ * (nodert, wasm apps, Boa) needs it for its sync bus channel.
+ */
+function requireSharedMemory(what = "this runtime") {
+  if (typeof SharedArrayBuffer === "function") return;
+  throw new Error(
+    `${what} needs SharedArrayBuffer, which browsers only expose to cross-origin isolated pages: ` +
+    "serve the page with `Cross-Origin-Opener-Policy: same-origin` and " +
+    "`Cross-Origin-Embedder-Policy: require-corp` (see docs/browser-support.md in the nano repo)");
+}
+
+export { isNode, spawnWorker, workerContext, createModuleUrl, supportsBlobUrls, requireSharedMemory };

@@ -131,6 +131,49 @@ jobs:
           results-file: userland-results.json
           token: ${{ secrets.STATUS_DISPATCH_TOKEN }}
 
+  # The shipped modules, unbundled, in real browsers behind COOP/COEP
+  # (test/browser/e2e.mjs): boot, fork/exec, crash, virtual server, wasm tier,
+  # Boa, and the non-isolated failure mode.
+  browser:
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Pull the LFS guest images the e2e needs
+        run: git lfs pull --include="runners/riscv/images/busybox,apps/core/rg.wasm"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wasm
+          path: wasm
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install the pinned Playwright + ${{ matrix.engine }}
+        run: |
+          npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/pw" playwright@1.65.1
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps ${{ matrix.engine }}
+      - name: Browser e2e (${{ matrix.engine }})
+        env:
+          PLAYWRIGHT: ${{ runner.temp }}/pw/node_modules/playwright/index.mjs
+          RESULTS_NDJSON: ${{ github.workspace }}/ledger.ndjson
+        run: node test/browser/e2e.mjs ${{ matrix.engine }}
+      - name: Convert ledger to results contract
+        if: always() && github.ref == 'refs/heads/main'
+        run: node tools/harness-ledger-to-results.mjs ledger.ndjson --source nano --suite browser-${{ matrix.engine }} --map test/harness-feature-map.json > userland-results.json
+      - name: Publish to status hub
+        if: always() && github.ref == 'refs/heads/main'
+        uses: userland-run/status/.github/actions/publish-results@182a7f7e0c93b82e1257731e3ef42c824b1418dc # main
+        with:
+          source: nano
+          suite: browser-${{ matrix.engine }}
+          results-file: userland-results.json
+          token: ${{ secrets.STATUS_DISPATCH_TOKEN }}
+
   # Keeps the reference results honest on real Linux (this runner's kernel via
   # qemu-user): the syscall-differential corpus must reproduce
   # test/sysdiff/expected/*.out exactly, and every riscv-tests ELF must pass.

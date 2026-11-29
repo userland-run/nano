@@ -291,6 +291,28 @@
     ],
     "wasi-testsuite (wasip1)": [
       "wasm.wasi.shim"
+    ],
+    "browser: NanoVM boots from bytes and runs BusyBox": [
+      "emulator.elf.load",
+      "busybox.echo"
+    ],
+    "browser: fork/exec pipelines and files in the guest": [
+      "emulator.process.fork",
+      "emulator.process.execve",
+      "emulator.ipc.pipe",
+      "busybox.shell.ash"
+    ],
+    "browser: guest crash reports a signal": [
+      "emulator.process.exit"
+    ],
+    "browser: virtual server": [
+      "emulator.net.socket",
+      "emulator.net.bind-listen-accept"
+    ],
+    "browser: wasm tier": [
+      "wasm.wasip1.run",
+      "wasm.spawn",
+      "wasm.stdio"
     ]
   },
   "unmapped": {
@@ -301,6 +323,12 @@
     "real-VM cross-tier + applet difftest": "SKIP placeholder name",
     "nodert tier": "SKIP placeholder name",
     "BusyBox smoke tests": "SKIP placeholder name",
-    "Devenv tool tests": "SKIP placeholder name (devenv runs need --devenv)"
+    "Devenv tool tests": "SKIP placeholder name (devenv runs need --devenv)",
+    "browser: page is cross-origin isolated (SharedArrayBuffer available)": "environment precondition",
+    "browser: Boa: a sandboxed script runs and sees only what it was given": "Boa features live in the sdk area of the registry",
+    "browser: non-isolated page: the emulator runs and warns about worker tiers": "portability behavior, no registry feature yet",
+    "browser: non-isolated page: a worker tier fails with an actionable error": "portability behavior, no registry feature yet",
+    "browser: non-isolated page logs the isolation warning": "portability behavior, no registry feature yet",
+    "browser: no uncaught page errors": "page-health check"
   }
 }
