@@ -40,9 +40,10 @@ Limits, and what the default switch needs:
   serialized: that state lives in Rust statics, so a copy would split it between parent and
   child. Forking servers (busybox httpd) work this way. Moving the socket table to a shared
   owner removes the fallback.
-- **Memory.** A fork copies the parent's used memory in full, about 78 MiB RSS for a shell.
-  Copying only non-zero pages is the next step, before this becomes the default (and
-  before iOS).
+- **Memory.** A fork copies only the parent's non-zero 4 KiB pages; a fresh Memory's
+  untouched pages cost nothing. A forked shell costs about 12.7 MiB RSS (nine live
+  processes: +101 MiB). Copying every used page cost 77.8 MiB each (+623 MiB). That is
+  workable on desktop; iOS Safari still needs measuring before this becomes the default.
 - **Threads.** CLONE_VM threads are still cooperative inside one instance (Stage C).
 
 ## Today: serialized fork

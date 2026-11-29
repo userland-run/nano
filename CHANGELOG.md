@@ -17,6 +17,7 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - Pipes are bounded (64 KiB) and block; `wait4` waits for a running child; signals
     interrupt a blocked call.
   - `yes | head -1` terminates, and fork+exec is about 17× faster.
+  - A fork copies only non-zero pages: about 12.7 MiB RSS per forked shell.
   - Processes holding sockets still fork serialized. See `docs/concurrency.md`.
 - `vm_interrupt_pending` export.
 

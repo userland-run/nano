@@ -1071,7 +1071,28 @@ class NanoVM {
     const memory = new WebAssembly.Memory({ initial: this._memory.buffer.byteLength / 65536, maximum: 32768, shared: true });
     const src = new Uint8Array(this._memory.buffer), dst = new Uint8Array(memory.buffer);
     const bStart = X.vm_blocks_ptr ? X.vm_blocks_ptr() : 0, bEnd = bStart + (X.vm_blocks_size ? X.vm_blocks_size() : 0);
-    const copy = (from, to) => { if (to > from) dst.set(src.subarray(from, to), from); };
+    // Copy only the 4 KiB pages that aren't all zero: a fresh Memory is zero
+    // already, and its untouched pages cost no RSS. A parent's heap/mmap
+    // high-water mark is mostly pages it never wrote (a shell: ~78 MiB copied
+    // in full, a few MiB of it real).
+    const words = new Int32Array(this._memory.buffer);
+    const PAGE = 4096;
+    const copy = (from, to) => {
+      if (to <= from) return;
+      let run = -1; // start of a run of non-zero pages
+      for (let pg = from; pg < to; pg += PAGE) {
+        const end = Math.min(pg + PAGE, to);
+        let nonzero = false;
+        if ((pg & 3) === 0 && (end & 3) === 0) {
+          for (let w = pg >> 2, we = end >> 2; w < we; w++) if (words[w] !== 0) { nonzero = true; break; }
+        } else {
+          for (let b = pg; b < end; b++) if (src[b] !== 0) { nonzero = true; break; }
+        }
+        if (nonzero) { if (run < 0) run = pg; }
+        else if (run >= 0) { dst.set(src.subarray(run, pg), run); run = -1; }
+      }
+      if (run >= 0) dst.set(src.subarray(run, to), run);
+    };
     copy(0, Math.min(bStart || this._ramPtr, this._ramPtr));
     if (bEnd) copy(bEnd, this._ramPtr);
     copy(this._ramPtr, this._ramPtr + lowEnd);
