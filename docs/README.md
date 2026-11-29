@@ -21,6 +21,7 @@ faster tiers are validated against.
 | [Build Guide](build.md) | Build targets, feature flags, WASM memory config, and the test suite |
 | [Testing](testing.md) | The test layers, their known-gap registries, fuzzing, coverage ratchets |
 | [Browser support](browser-support.md) | COOP/COEP requirements, behavior without isolation, the tested browser matrix |
+| [Embedding](embedding.md) | Using NanoVM in your project: what you need (package, wasm, guest), the smallest program, files, I/O, the other tiers, snapshots |
 | [Trust model](trust-model.md) | What each tier enforces (and doesn't): emulator, nodert, wasm, Boa; which to use for untrusted code |
 | [Stability](stability.md) | The semver surface: host API, wasm ABI, bus IDL, syscall manifest; deprecations; supported environments |
 | [Release checklist](release-checklist.md) | Cutting a release: version, tag, what the release workflow checks and ships |

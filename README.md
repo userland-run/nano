@@ -134,6 +134,7 @@ The source pages also live in this repo under `docs/`:
 - [Host API](docs/host-api.md) — WASM imports/exports and FS_PENDING protocol
 - [Virtual Server](docs/virtual-server.md) — HTTP request injection for the preview iframe
 - [Build Guide](docs/build.md) — Build targets, feature flags, testing, devenv setup
+- [Embedding](docs/embedding.md) — Using NanoVM in your own project: what you need, the smallest program, the API by area
 - [Trust Model](docs/trust-model.md) — What each tier isolates, and which tier to use for untrusted code
 - [Stability](docs/stability.md) — What the version number promises (host API, wasm ABI, bus IDL, syscall manifest)
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release checklist](docs/release-checklist.md)
