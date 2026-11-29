@@ -61,7 +61,7 @@ Syscalls are handled in two ways:
 | 216 | mremap | Grows in place at the bump frontier, or moves with MREMAP_MAYMOVE (used by V8 heap growth) |
 | 215 | munmap | Stub (no-op; bump allocator never frees) |
 | 226 | mprotect | Stub (returns 0) |
-| 233 | madvise | Stub (returns 0) |
+| 233 | madvise | MADV_DONTNEED zeroes anonymous pages (file-backed pages are kept); other known advice accepted, unknown EINVAL |
 
 ### Process & Thread (internal)
 
@@ -70,8 +70,8 @@ Syscalls are handled in two ways:
 | 220 | clone | Creates thread slots; supports CLONE_VM, CLONE_THREAD, CLONE_SETTLS |
 | 93 | exit | Thread exit |
 | 94 | exit_group | Process exit |
-| 172 | getpid | Returns 1 |
-| 173 | getppid | Returns 1 |
+| 172 | getpid | 1 for the first process; a forked child has its own pid (kept across execve) |
+| 173 | getppid | The parent's pid (0 for the first process) |
 | 178 | gettid | Returns thread ID |
 | 96 | set_tid_address | Sets clear_child_tid pointer |
 | 98 | futex | FUTEX_WAIT, FUTEX_WAKE — cooperative thread switching |
@@ -85,16 +85,17 @@ Syscalls are handled in two ways:
 | 139 | rt_sigreturn | Returns from a signal handler |
 | 123 | sched_getaffinity | Reports 1 CPU |
 
-### Signals (stubs)
+### Signals (internal)
 
 | Nr | Name | Notes |
 |----|------|-------|
 | 134 | rt_sigaction | Stub (returns 0; handlers are never recorded or delivered) |
 | 135 | rt_sigprocmask | Stub (returns 0; mask is not tracked) |
-| 132 | sigaltstack | Records alternate stack |
-| 129 | kill | No-op |
-| 130 | tkill | No-op |
-| 131 | tgkill | No-op |
+| 132 | sigaltstack | Records alternate stack (ENOMEM below MINSIGSTKSZ, EINVAL on bad flags) |
+| 136 | rt_sigpending | Signals raised but not yet delivered |
+| 129 | kill | This process (own pid, 0, -1, -pid) locally; a suspended fork parent gets the signal queued until it resumes; a zombie child accepts it; else ESRCH |
+| 130 | tkill | A thread of this process (ESRCH otherwise) |
+| 131 | tgkill | A thread of this process (tgid must be its pid) |
 
 ### Time (internal)
 
@@ -130,8 +131,8 @@ Timerfds integrate with ppoll/epoll — readiness compares `Date.now()` with the
 | Nr | Name | Notes |
 |----|------|-------|
 | 198 | socket | AF_INET / AF_INET6 only, SOCK_STREAM / SOCK_DGRAM (AF_UNIX → EAFNOSUPPORT) |
-| 199 | socketpair | Not supported (ENOSYS) |
-| 200 | bind | Associates socket with port |
+| 199 | socketpair | AF_UNIX SOCK_STREAM (connected pair); datagram pairs EOPNOTSUPP |
+| 200 | bind | Associates socket with port (EADDRINUSE if another socket listens on it) |
 | 201 | listen | Marks socket as listening |
 | 202 | accept | Legacy accept (calls accept4) |
 | 242 | accept4 | Accept with flags (SOCK_NONBLOCK); pops from accept queue |
@@ -141,7 +142,7 @@ Timerfds integrate with ppoll/epoll — readiness compares `Date.now()` with the
 | 204 | getsockname | Returns bound address |
 | 205 | getpeername | Returns peer address |
 | 208 | setsockopt | Stub (returns 0) |
-| 209 | getsockopt | SO_ERROR returns 0 |
+| 209 | getsockopt | SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, SO_SNDBUF/RCVBUF, SO_ERROR; other options report 0 |
 | 210 | shutdown | Marks socket as shutdown |
 
 Sockets use 16KB ring buffers per slot. Connected sockets have peer indices — writing to a socket puts data in the peer's recv buffer.

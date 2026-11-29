@@ -115,7 +115,8 @@ pub struct Vm {
     // === brk/memory (offset 560, 40 bytes) ===
     pub brk_start: u64,          // 560..568 (init: u64::MAX sentinel)
     pub brk_current: u64,        // 568..576 (init: 0)
-    pub _reserved576: u64,       // 576..584
+    pub pid: i32,                // 576..580 (init: 1) — set by the host after fork
+    pub ppid: i32,               // 580..584 (init: 0)
     pub _reserved584: u64,       // 584..592
     pub stack_limit: u64,        // 592..600
 
@@ -294,6 +295,8 @@ impl Vm {
         self._tid_extra = 0;  // active thread slot = 0 (main)
         self.thread_count = 1; // 1 thread (main)
         self.thread_tids[0] = 1; // main thread TID = 1
+        self.pid = 1;
+        self.ppid = 0;
         self.run_status = STATUS_RUNNING;
     }
 }

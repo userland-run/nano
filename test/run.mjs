@@ -757,6 +757,11 @@ function processFsRequest() {
       break;
     }
 
+    case 129: { // kill(pid ≠ self): this harness runs one process — no such pid
+      result = -3;
+      break;
+    }
+
     case SYS_UTIMENSAT: {
       // Mirrors runners/riscv/host/nanovm.mjs (arg1 = times, arg2 = flags).
       if (arg2 & ~0x1100) { result = -22; break; }

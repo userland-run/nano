@@ -414,6 +414,26 @@ await test("signal 64 (SIGRTMAX) is handled or kills by default — never aborts
   assertEqual(code, 0, "script exit code");
 });
 
+await test("forked children have their own pid; a signal to a suspended parent arrives when it resumes", async () => {
+  // getpid/getppid used to be 1 everywhere and kill() always hit the caller:
+  // `kill -USR1 $PPID` from a child signalled the child itself.
+  const { code, out } = await sh([
+    "trap 'echo parent-got-usr1' USR1",
+    "echo parent=$$",
+    "sh -c 'echo child=$$ ppid=$PPID; kill -USR1 $PPID; echo child-alive'",
+    "echo after-child",
+    "kill -0 999999 2>/dev/null || echo no-such-pid",
+  ].join("\n"));
+  const parent = /parent=(\d+)/.exec(out)?.[1], child = /child=(\d+) ppid=(\d+)/.exec(out);
+  assert(parent && child, `pids printed (out=${JSON.stringify(out)})`);
+  assert(child && child[1] !== parent, `the child's pid differs from the parent's (${child?.[1]} vs ${parent})`);
+  assertEqual(child?.[2], parent, "the child's $PPID is the parent's pid");
+  assert(out.includes("child-alive\n"), "the child was not hit by its own kill");
+  assert(/parent-got-usr1\n(.|\n)*after-child|after-child(.|\n)*parent-got-usr1/.test(out), `the parent's trap ran (out=${JSON.stringify(out)})`);
+  assert(out.includes("no-such-pid\n"), "kill -0 on a nonexistent pid fails (ESRCH)");
+  assertEqual(code, 0, "script exit code");
+});
+
 await test("rename of a directory into its own subtree is EINVAL", async () => {
   const { out } = await sh("mkdir -p /tmp/r/s; mv /tmp/r /tmp/r/s/inner 2>/dev/null; echo rc=$?");
   assert(/rc=[1-9]/.test(out), `mv into own subtree fails (out=${JSON.stringify(out)})`);

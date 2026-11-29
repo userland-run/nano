@@ -329,6 +329,19 @@ pub unsafe extern "C" fn vm_io_retry(vm_ptr: u32) -> i32 {
     crate::syscall::io_retry(&mut *(vm_ptr as *mut Vm))
 }
 
+/// Set the process identity after a fork (or across execve): pid, ppid, and the
+/// running thread's tid (a process's main thread has tid == pid).
+#[no_mangle]
+pub unsafe extern "C" fn vm_set_pid(vm_ptr: u32, pid: i32, ppid: i32) {
+    let vm = &mut *(vm_ptr as *mut Vm);
+    vm.pid = pid;
+    vm.ppid = ppid;
+    let slot = vm._tid_extra as usize;
+    if slot < vm.thread_tids.len() {
+        vm.thread_tids[slot] = pid;
+    }
+}
+
 /// Queue signal `sig` (1..=64) for the guest, delivered at its next syscall
 /// boundary — the host raises SIGPIPE this way on a write to a reader-less pipe.
 #[no_mangle]

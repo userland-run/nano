@@ -107,6 +107,8 @@ const SYS_GETDENTS64 = 61;
 const SYS_LSEEK      = 62;
 const SYS_READ       = 63;
 const SYS_NANOSLEEP  = 101;
+const SYS_KILL       = 129;
+const VM_PID_OFF     = 576; // Vm.pid (i32), Vm.ppid at +4
 const SYS_CLOCK_NANOSLEEP = 115;
 const FD_TYPE_TIMERFD = 11;
 const O_NONBLOCK = 0x800;
@@ -1553,6 +1555,8 @@ class NanoVM {
           if (frame.held) this._exports.vm_fork_exit(this._vmPtr);
           this._forkRestore(frame.snap);
           for (const fe of childFds) this._releaseHost(fe.fd_type, fe.host_fd);
+          // Signals the child (or a grandchild) sent this parent while it was suspended.
+          for (const sig of frame.pendingSignals || []) X.vm_raise_signal?.(this._vmPtr, sig);
           const fdv = new DataView(this._memory.buffer);
           this._setA0(fdv, frame.childPid);
           fdv.setInt32(this._vmPtr + 528, STATUS_OK, true);
@@ -2346,8 +2350,12 @@ class NanoVM {
     const fdTable = new Uint8Array(this._memory.buffer, v + FD_TABLE_OFF, 64 * 24).slice();
     const cwd = new Uint8Array(this._memory.buffer, v + 3680, 256).slice();
     const ttyState = new Uint8Array(this._memory.buffer, v + 3632, 48).slice();
+    const pids = new DataView(this._memory.buffer, v + VM_PID_OFF, 8);
+    const pid = pids.getInt32(0, true), ppid = pids.getInt32(4, true);
 
     this._resetVM();
+    // The process (pid, parent) survives its image being replaced.
+    if (pid > 0 && X.vm_set_pid) X.vm_set_pid(v, pid, ppid);
 
     new Uint8Array(this._memory.buffer).set(fdTable, v + FD_TABLE_OFF);
     new Uint8Array(this._memory.buffer).set(cwd, v + 3680);
@@ -2658,11 +2666,33 @@ class NanoVM {
       // closing an inherited socket/eventfd/timerfd/epoll fd (httpd's
       // per-connection child closes the listening socket) doesn't free it.
       const held = this._exports.vm_fork_hold ? this._exports.vm_fork_hold(this._vmPtr) === 0 : false;
-      this._forkStack.push({ snap: this._forkSnapshot(), childPid: this._nextPid++, held });
+      const parentPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+      const childPid = this._nextPid++;
+      this._forkStack.push({ snap: this._forkSnapshot(), childPid, held });
+      // The child (running now) is its own process: getpid() = childPid,
+      // getppid() = the parent. The parent's identity is in the snapshot.
+      if (this._exports.vm_set_pid) this._exports.vm_set_pid(this._vmPtr, childPid, parentPid);
       // A caller-supplied child stack (posix_spawn's CLONE_VM|CLONE_VFORK) is
       // installed only now, after the parent's sp went into the snapshot.
       if (arg3) dv.setBigUint64(this._vmPtr + 16, BigInt(arg3), true);
       return done(0);
+    }
+
+    if (syscallNr === SYS_KILL) {
+      // kill(pid, sig) for a pid other than the caller's own: a zombie child
+      // accepts (and ignores) it; a fork parent suspended on _forkStack gets it
+      // queued, raised when it resumes; anything else doesn't exist.
+      const target = Math.abs(arg1 | 0), sig = arg2 | 0;
+      if (this._zombies.some((z) => z.pid === target)) return done(0);
+      for (const frame of this._forkStack || []) {
+        const t = frame.snap.vmStruct;
+        const pid = new DataView(t.buffer, t.byteOffset).getInt32(VM_PID_OFF, true) || 1;
+        if (pid === target) {
+          if (sig) (frame.pendingSignals ||= []).push(sig);
+          return done(0);
+        }
+      }
+      return done(-3); // ESRCH
     }
 
     if (syscallNr === SYS_WAIT4) {

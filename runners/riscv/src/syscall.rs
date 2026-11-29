@@ -60,6 +60,7 @@ const SYS_SYSLOG: u64 = 116;
 const SYS_SCHED_GETAFFINITY: u64 = 123;
 const SYS_SCHED_YIELD: u64 = 124;
 const SYS_KILL: u64 = 129;
+const SYS_RT_SIGPENDING: u64 = 136;
 const SYS_TKILL: u64 = 130;
 const SYS_TGKILL: u64 = 131;
 const SYS_SIGALTSTACK: u64 = 132;
@@ -126,6 +127,7 @@ const EINVAL: i64 = -22;
 const ENOENT: i64 = -2;
 const EPERM: i64 = -1;
 const EAGAIN: i64 = -11;
+const ESRCH: i64 = -3;
 const ENOTCONN: i64 = -107;
 const ECONNREFUSED: i64 = -111;
 const EINPROGRESS: i64 = -115;
@@ -696,7 +698,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_MUNMAP => sys_munmap(vm, a0, a1),
         SYS_MREMAP => sys_mremap(vm, a0, a1, a2, a3),
         SYS_MPROTECT => 0, // stub: always succeed
-        SYS_MADVISE => 0,  // stub
+        SYS_MADVISE => sys_madvise(vm, a0, a1, a2 as i32),
 
         SYS_WRITE => sys_write(vm, a0 as i32, a1, a2 as u32),
         SYS_WRITEV => sys_writev(vm, a0 as i32, a1, a2 as u32),
@@ -823,7 +825,8 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(vm, a0 as i32, a1, a2, a3),
 
         SYS_UNAME => sys_uname(vm, a0),
-        SYS_GETPID | SYS_GETPPID => 1,
+        SYS_GETPID => if vm.pid > 0 { vm.pid as i64 } else { 1 },
+        SYS_GETPPID => vm.ppid as i64,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
         SYS_GETTID => {
             let slot = vm._tid_extra as usize;
@@ -839,24 +842,51 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(vm, a0 as i32, a1, a2),
         SYS_RT_SIGRETURN => sys_rt_sigreturn(vm),
         SYS_SIGALTSTACK => sys_sigaltstack(vm, a0, a1),
-        SYS_KILL | SYS_TKILL => {
-            // kill(pid, sig) / tkill(tid, sig): deliver to self (single process).
+        // rt_sigpending(set, sigsetsize): signals raised but not yet delivered.
+        SYS_RT_SIGPENDING => {
+            if a1 != 8 {
+                EINVAL
+            } else if !mem::range_ok(a0, 8) {
+                EFAULT
+            } else {
+                mem::write_u64(vm.ram_base, a0, vm.sig_pending);
+                0
+            }
+        }
+        SYS_KILL => {
+            // kill(pid, sig): this process (its pid, its group 0 / -pid, or -1
+            // "everyone we may signal") is handled here; any other pid goes to
+            // the host, which knows the suspended fork parents and the zombies
+            // (queue / accept / ESRCH).
+            let pid = a0 as i32;
+            let me = if vm.pid > 0 { vm.pid } else { 1 };
             if a1 > NSIG as u64 {
                 EINVAL
-            } else {
+            } else if pid == 0 || pid == -1 || pid == me || pid == -me {
                 if a1 != 0 {
                     raise_signal(vm, a1 as u32);
                 }
                 0
+            } else {
+                vm.fs_request.syscall_nr = SYS_KILL as i32;
+                vm.fs_request.fd = -1;
+                vm.fs_request.arg1 = pid as i64;
+                vm.fs_request.arg2 = a1 as i64;
+                vm.status = STATUS_FS_PENDING;
+                return;
             }
         }
-        SYS_TGKILL => {
-            // tgkill(tgid, tid, sig)
-            if a2 > NSIG as u64 {
+        // tkill(tid, sig) / tgkill(tgid, tid, sig): a thread of this process.
+        SYS_TKILL | SYS_TGKILL => {
+            let (tgid, tid, sig) = if nr == SYS_TGKILL { (a0 as i32, a1 as i32, a2) } else { (0, a0 as i32, a1) };
+            let me = if vm.pid > 0 { vm.pid } else { 1 };
+            if sig > NSIG as u64 || tid <= 0 || (nr == SYS_TGKILL && tgid <= 0) {
                 EINVAL
+            } else if (nr == SYS_TGKILL && tgid != me) || !vm.thread_tids.iter().any(|&t| t == tid) {
+                ESRCH
             } else {
-                if a2 != 0 {
-                    raise_signal(vm, a2 as u32);
+                if sig != 0 {
+                    raise_signal(vm, sig as u32);
                 }
                 0
             }
@@ -920,7 +950,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_SHUTDOWN => sys_shutdown(vm, a0 as i32, a1 as i32),
         SYS_SENDTO => sys_sendto(vm, a0 as i32, a1, a2 as u32, a3 as i32),
         SYS_RECVFROM => sys_recvfrom(vm, a0 as i32, a1, a2 as u32, a3 as i32),
-        SYS_SOCKETPAIR => ENOSYS, // not supported
+        SYS_SOCKETPAIR => sys_socketpair(vm, a0 as i32, a1 as i32, a2 as i32, a3),
 
         // Durability syscalls: the memfs lives in RAM, so there is nothing to
         // flush to stable storage — succeed. Without this, fsync/fdatasync fall
@@ -1146,6 +1176,11 @@ unsafe fn sys_mmap(
         }
     }
 
+    if is_anon {
+        file_map_remove(guest_addr, guest_addr + len);
+    } else {
+        file_map_add(guest_addr, guest_addr + len);
+    }
     if !is_anon {
         // Populate the mapping from the file: the host preads up to `length`
         // bytes at `offset` into [guest_addr, …) and returns guest_addr in a0
@@ -1164,10 +1199,85 @@ unsafe fn sys_mmap(
     guest_addr as i64
 }
 
+// File-backed mappings, so MADV_DONTNEED can tell them from anonymous memory:
+// Linux re-reads a private file page from the file, anonymous pages read zero.
+const FILE_MAP_CAP: usize = 256;
+static mut FILE_MAPS: [(u64, u64); FILE_MAP_CAP] = [(0, 0); FILE_MAP_CAP];
+static mut FILE_MAP_COUNT: usize = 0;
+
+unsafe fn file_map_add(start: u64, end: u64) {
+    file_map_remove(start, end);
+    if FILE_MAP_COUNT < FILE_MAP_CAP {
+        FILE_MAPS[FILE_MAP_COUNT] = (start, end);
+        FILE_MAP_COUNT += 1;
+    }
+    // A full table only means DONTNEED may zero a file page (never corrupts state).
+}
+
+/// Forget [start, end) — trimming, or splitting, overlapping entries.
+unsafe fn file_map_remove(start: u64, end: u64) {
+    let mut i = 0;
+    while i < FILE_MAP_COUNT {
+        let (s, e) = FILE_MAPS[i];
+        if e <= start || s >= end {
+            i += 1;
+            continue;
+        }
+        // Overlap: keep the parts outside [start, end).
+        let left = (s, start.max(s));
+        let right = (end.min(e), e);
+        FILE_MAPS[i] = FILE_MAPS[FILE_MAP_COUNT - 1];
+        FILE_MAP_COUNT -= 1;
+        for (ls, le) in [left, right] {
+            if le > ls && FILE_MAP_COUNT < FILE_MAP_CAP {
+                FILE_MAPS[FILE_MAP_COUNT] = (ls, le);
+                FILE_MAP_COUNT += 1;
+            }
+        }
+    }
+}
+
+unsafe fn file_mapped(start: u64, end: u64) -> bool {
+    (0..FILE_MAP_COUNT).any(|i| FILE_MAPS[i].0 < end && start < FILE_MAPS[i].1)
+}
+
+/// madvise: MADV_DONTNEED (and DONTNEED_LOCKED) zero anonymous pages, as on
+/// Linux; other known advice is accepted, unknown advice is EINVAL.
+unsafe fn sys_madvise(vm: &mut Vm, addr: u64, length: u64, advice: i32) -> i64 {
+    if addr & (PAGE_SIZE - 1) != 0 {
+        return EINVAL;
+    }
+    let len = match length.checked_add(PAGE_SIZE - 1) {
+        Some(l) => l & PAGE_MASK,
+        None => return EINVAL,
+    };
+    if !matches!(advice, 0..=4 | 8..=25 | 100 | 101) {
+        return EINVAL;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let end = match addr.checked_add(len) {
+        Some(e) if e <= vm.ram_size as u64 => e,
+        _ => return -12, // ENOMEM: outside the address space
+    };
+    if advice == 4 || advice == 24 {
+        let mut page = addr;
+        while page < end {
+            if !file_mapped(page, page + PAGE_SIZE) {
+                mem::zero_mem(vm.ram_base, page, PAGE_SIZE as usize);
+            }
+            page += PAGE_SIZE;
+        }
+    }
+    0
+}
+
 unsafe fn sys_munmap(vm: &mut Vm, addr: u64, length: u64) -> i64 {
     if addr & (PAGE_SIZE - 1) != 0 || length == 0 {
         return EINVAL;
     }
+    file_map_remove(addr, addr.saturating_add((length + PAGE_SIZE - 1) & PAGE_MASK));
     // Frontier reclaim: the mmap bump allocator normally never shrinks, so a
     // long-running guest (e.g. `opencode serve`, whose V8 GC churns tens of
     // thousands of mmap/munmap pairs) marches mmap_next_addr to the RAM limit
@@ -2144,9 +2254,20 @@ unsafe fn sys_sigaltstack(vm: &mut Vm, ss: u64, old_ss: u64) -> i64 {
         mem::write_u64(vm.ram_base, old_ss + 16, vm.sigaltstack_size);
     }
     if ss != 0 {
-        vm.sigaltstack_sp = mem::read_u64(vm.ram_base, ss);
-        vm.sigaltstack_flags = mem::read_u32(vm.ram_base, ss + 8) as i32;
-        vm.sigaltstack_size = mem::read_u64(vm.ram_base, ss + 16);
+        let sp = mem::read_u64(vm.ram_base, ss);
+        let flags = mem::read_u32(vm.ram_base, ss + 8) as i32;
+        let size = mem::read_u64(vm.ram_base, ss + 16);
+        // SS_DISABLE (2) and SS_AUTODISARM (1 << 31) are the settable flags.
+        if flags & !(2 | (1 << 31)) != 0 {
+            return EINVAL;
+        }
+        // An enabled stack must hold at least MINSIGSTKSZ (2048 on riscv64).
+        if flags & 2 == 0 && size < 2048 {
+            return -12; // ENOMEM
+        }
+        vm.sigaltstack_sp = sp;
+        vm.sigaltstack_flags = flags;
+        vm.sigaltstack_size = size;
     }
     0
 }
@@ -3519,6 +3640,19 @@ unsafe fn has_listening_socket() -> bool {
 
 
 
+// Socket type / domain live in the slot's spare padding (layout unchanged):
+// _pad[1] = SOCK_STREAM(1) / SOCK_DGRAM(2), _pad2 = AF_UNIX(1) / AF_INET(2) / AF_INET6(10).
+unsafe fn set_sock_kind(slot: usize, domain: i32, sock_type: i32) {
+    SOCKETS[slot]._pad[1] = sock_type as u8;
+    SOCKETS[slot]._pad2 = domain as u16;
+}
+unsafe fn sock_type_of(slot: usize) -> i32 {
+    match SOCKETS[slot]._pad[1] { 0 => 1, t => t as i32 }
+}
+unsafe fn sock_domain_of(slot: usize) -> i32 {
+    match SOCKETS[slot]._pad2 { 0 => 2, d => d as i32 }
+}
+
 unsafe fn find_listener(port: u16) -> i32 {
     let mut i = 0;
     while i < MAX_SOCKETS {
@@ -3559,6 +3693,7 @@ unsafe fn sys_socket(vm: &mut Vm, domain: i32, sock_type: i32, _proto: i32) -> i
     SOCKETS[slot].state = SOCK_CREATED;
     SOCKETS[slot].nonblock = if nonblock { 1 } else { 0 };
     SOCKETS[slot].guest_fd = fd;
+    set_sock_kind(slot, domain, base_type);
 
     vm.fd_table[fd as usize].fd_type = FD_TYPE_SOCKET;
     vm.fd_table[fd as usize].host_fd = slot as i32;
@@ -3566,6 +3701,70 @@ unsafe fn sys_socket(vm: &mut Vm, domain: i32, sock_type: i32, _proto: i32) -> i
     vm.fd_table[fd as usize].fd_flags = if sock_type & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
 
     fd as i64
+}
+
+/// socketpair(AF_UNIX, SOCK_STREAM[|NONBLOCK|CLOEXEC], 0, sv): two sockets
+/// already connected to each other (the loopback machinery's connected pair).
+/// Datagram pairs aren't modelled (EOPNOTSUPP); other domains are, as on Linux.
+unsafe fn sys_socketpair(vm: &mut Vm, domain: i32, sock_type: i32, proto: i32, sv: u64) -> i64 {
+    if domain != 1 {
+        return if domain == 2 || domain == 10 { -95 } else { EAFNOSUPPORT }; // EOPNOTSUPP
+    }
+    let base = sock_type & 0xFF;
+    if base != 1 && base != 5 {
+        // SOCK_STREAM / SOCK_SEQPACKET (treated as a stream)
+        return if base == 2 { -95 } else { EINVAL };
+    }
+    if proto != 0 {
+        return -93; // EPROTONOSUPPORT
+    }
+    if !mem::range_ok(sv, 8) {
+        return EFAULT;
+    }
+    let nonblock = sock_type & 0x800 != 0;
+    let cloexec = sock_type & O_CLOEXEC != 0;
+    let a = find_free_socket();
+    if a < 0 {
+        return ENOMEM;
+    }
+    SOCKETS[a as usize] = EMPTY_SOCKET;
+    SOCKETS[a as usize].state = SOCK_CONNECTED; // reserve before looking for the second
+    let b = find_free_socket();
+    if b < 0 {
+        SOCKETS[a as usize] = EMPTY_SOCKET;
+        return ENOMEM;
+    }
+    let fa = lowest_free_fd(vm, 0);
+    if fa < 0 {
+        SOCKETS[a as usize] = EMPTY_SOCKET;
+        return fa;
+    }
+    // Mark fa used while looking for the second fd.
+    vm.fd_table[fa as usize].fd_type = FD_TYPE_SOCKET;
+    let fb = lowest_free_fd(vm, 0);
+    if fb < 0 {
+        vm.fd_table[fa as usize].fd_type = FD_TYPE_NONE;
+        SOCKETS[a as usize] = EMPTY_SOCKET;
+        return fb;
+    }
+    for (slot, peer, fd) in [(a as usize, b, fa), (b as usize, a, fb)] {
+        SOCKETS[slot] = EMPTY_SOCKET;
+        SOCKETS[slot].state = SOCK_CONNECTED;
+        SOCKETS[slot].nonblock = nonblock as u8;
+        SOCKETS[slot].peer_idx = peer;
+        SOCKETS[slot].guest_fd = fd as i32;
+        set_sock_kind(slot, 1, 1);
+        vm.fd_table[fd as usize] = FdEntry {
+            fd_type: FD_TYPE_SOCKET,
+            host_fd: slot as i32,
+            offset: 0,
+            flags: if nonblock { O_NONBLOCK } else { 0 },
+            fd_flags: if cloexec { FD_CLOEXEC } else { 0 },
+        };
+    }
+    mem::write_u32(vm.ram_base, sv, fa as u32);
+    mem::write_u32(vm.ram_base, sv + 4, fb as u32);
+    0
 }
 
 unsafe fn sys_bind(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
@@ -3579,6 +3778,14 @@ unsafe fn sys_bind(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
     let port_be = mem::read_u16(vm.ram_base, addr + 2);
     let port = ((port_be >> 8) & 0xFF) | ((port_be & 0xFF) << 8); // swap bytes
 
+    // A port another socket is listening on is taken (SO_REUSEADDR only
+    // covers sockets that aren't listening, which this model doesn't keep).
+    if port != 0 {
+        let other = find_listener(port);
+        if other >= 0 && other as usize != slot {
+            return -98; // EADDRINUSE
+        }
+    }
     SOCKETS[slot].local_port = port;
     SOCKETS[slot].state = SOCK_BOUND;
     0
@@ -3748,25 +3955,37 @@ unsafe fn sys_getpeername(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64) -> i64 
     0
 }
 
-unsafe fn sys_getsockopt(vm: &mut Vm, fd: i32, _level: i32, optname: i32, optval: u64, optlen: u64) -> i64 {
+unsafe fn sys_getsockopt(vm: &mut Vm, fd: i32, level: i32, optname: i32, optval: u64, optlen: u64) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
         return not_a_socket(vm, fd);
     }
 
-    // SO_ERROR (4) — return 0 (no error, connection succeeded)
-    if optname == 4 {
-        if optval != 0 {
-            mem::write_u32(vm.ram_base, optval, 0);
+    let slot = slot as usize;
+    // SOL_SOCKET (1) options this model knows; others (and IPPROTO_TCP
+    // options such as TCP_NODELAY) report 0, as before.
+    let v: u32 = if level == 1 {
+        match optname {
+            3 => sock_type_of(slot) as u32,                       // SO_TYPE
+            4 => 0,                                               // SO_ERROR: connects succeed or fail synchronously
+            7 | 8 => SOCK_BUF_SIZE as u32,                        // SO_SNDBUF / SO_RCVBUF
+            30 => (SOCKETS[slot].state == SOCK_LISTENING) as u32, // SO_ACCEPTCONN
+            38 => match (sock_domain_of(slot), sock_type_of(slot)) {
+                (1, _) => 0,
+                (_, 2) => 17,                                     // SO_PROTOCOL: UDP
+                _ => 6,                                           //              TCP
+            },
+            39 => sock_domain_of(slot) as u32,                    // SO_DOMAIN
+            _ => 0,
         }
-        if optlen != 0 {
-            mem::write_u32(vm.ram_base, optlen, 4);
-        }
-        return 0;
-    }
-    // Default: return 0 in optval
+    } else {
+        0
+    };
     if optval != 0 {
-        mem::write_u32(vm.ram_base, optval, 0);
+        if !mem::range_ok(optval, 4) {
+            return EFAULT;
+        }
+        mem::write_u32(vm.ram_base, optval, v);
     }
     if optlen != 0 {
         mem::write_u32(vm.ram_base, optlen, 4);

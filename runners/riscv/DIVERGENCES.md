@@ -14,14 +14,6 @@ of `*` matches any differing value (outputs that vary run to run).
 
 | id | program | check | nano | linux | rationale |
 |---|---|---|---|---|---|
-| SD-net-01 | net | `SO_TYPE value` | `0` | `1` | WS-3d: getsockopt is a stub that reports 0 for every option |
-| SD-net-02 | net | `bind in use` | `0` | `-EADDRINUSE` | WS-3d: bind does not detect a port already bound by a listening socket |
-| SD-net-06 | net | `socketpair AF_UNIX` | `-ENOSYS` | `0` | WS-3d: socketpair (AF_UNIX) is not implemented |
-| SD-net-07 | net | `socketpair write` | `<missing>` | `2` | WS-3d: socketpair (AF_UNIX) is not implemented |
-| SD-net-08 | net | `socketpair read` | `<missing>` | `2` | WS-3d: socketpair (AF_UNIX) is not implemented |
-| SD-proc-01 | proc | `child getppid/getpid sane (0 = yes)` | `1` | `0` | WS-3d: getpid/getppid in a forked child are not real pids (serialized fork) |
-| SD-proc-07 | proc | `after DONTNEED page reads zero` | `7` | `0` | WS-3c: MADV_DONTNEED does not zero anonymous pages |
-| SD-signals-01 | signals | `rt_sigpending` | `-ENOSYS` | `0` | WS-3b: rt_sigpending is not implemented |
-| SD-signals-02 | signals | `pending set` | `0x0` | `0x200` | WS-3b: rt_sigpending is not implemented |
-| SD-signals-04 | signals | `kill nonexistent pid` | `0` | `-ESRCH` | WS-3b: kill does not resolve target pids (no ESRCH) |
-| SD-signals-05 | signals | `sigaltstack too small` | `0` | `-ENOMEM` | WS-3b: sigaltstack does not enforce MINSIGSTKSZ |
+
+_No open divergences: every check in the corpus matches Linux (2026-11-29).
+New programs or checks that expose a gap add a row here._
