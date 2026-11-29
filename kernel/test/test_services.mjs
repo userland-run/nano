@@ -156,7 +156,11 @@ await test("session cleanup on process release", async () => {
   client.close();
 });
 
+// Needs a real SQL engine: the host's node:sqlite (Node ≥ 22.5). On older
+// hosts the service falls back to the mini smoke evaluator (no constraints).
+const hasNodeSqlite = await import("node:sqlite").then(() => true, () => false);
 await test("duckdb: a failing statement's error surfaces (it used to read as an empty result)", async () => {
+  if (!hasNodeSqlite) { console.log("    (skipped: no node:sqlite on this Node)"); return; }
   const svc = createDuckDbService();
   const h = svc.openSession({ path: "/errors.db" });
   await svc.call(h, "exec", { sql: "CREATE TABLE t (v TEXT UNIQUE)" });
