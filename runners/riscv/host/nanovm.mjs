@@ -64,6 +64,13 @@ const SC_LEDGER = (() => {
   return (nr) => { if (!seen.has(nr)) { seen.add(nr); fs.appendFileSync(path, nr + "\n"); } };
 })();
 
+/** Linux signal numbers by name (without the SIG prefix). */
+const SIGNAL_NUMBERS = {
+  HUP: 1, INT: 2, QUIT: 3, ILL: 4, TRAP: 5, ABRT: 6, BUS: 7, FPE: 8, KILL: 9, USR1: 10, SEGV: 11,
+  USR2: 12, PIPE: 13, ALRM: 14, TERM: 15, STKFLT: 16, CHLD: 17, CONT: 18, STOP: 19, TSTP: 20,
+  TTIN: 21, TTOU: 22, URG: 23, XCPU: 24, XFSZ: 25, VTALRM: 26, PROF: 27, WINCH: 28, IO: 29, PWR: 30, SYS: 31,
+};
+
 /** A wasm trap from a guest access to an unmapped address (see mem::ea_guest). */
 function isGuestFault(e) {
   return e instanceof WebAssembly.RuntimeError && /out of bounds/i.test(String(e.message));
@@ -277,6 +284,19 @@ class NanoVM {
       kind: "vm-init",
       argv: ["nanovm"],
       cwd: "/root",
+    });
+    // kill() through the kernel (another tier, the SDK) reaches the guest
+    // that is running here as a real signal (its handler, or the default
+    // action). Pids of other VMs sharing the kernel go to their delegates.
+    const prevDelegate = this._kernel.signals._vmDelegate;
+    this._kernel.signals.setVmDelegate((pid, signal) => {
+      if (pid !== this._process.pid) {
+        if (prevDelegate) return prevDelegate(pid, signal);
+        throw new Error(`no VM owns pid ${pid}`);
+      }
+      const sig = typeof signal === "number" ? signal : SIGNAL_NUMBERS[String(signal).replace(/^SIG/, "")];
+      if (!sig) throw new Error(`unknown signal ${signal}`);
+      this._exports.vm_raise_signal?.(this._vmPtr, sig);
     });
     this._seedFS();
 

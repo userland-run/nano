@@ -198,6 +198,7 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "nodert upstream-verbatim" node "$NODERT_DIR/test/upstream.mjs"
     # M1 net loopback + http server/client (§11)
     run_suite "nodert net+http" node "$NODERT_DIR/test/net-http.mjs"
+    run_suite "nodert SIGKILL across tiers" node "$PROJECT_ROOT/runners/node/test/signals.mjs"
     # /dev/__net__ outbound device → Kernel fetch bridge → LLM bridge (nanoinfer)
     run_suite "nodert LLM bridge" node "$NODERT_DIR/test/llm-bridge.mjs"
     # WASM tier W-1: wasip1 apps as Kernel processes (runners/wasm, UL-SPEC/wasm-tier)

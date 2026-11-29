@@ -96,23 +96,29 @@ async function runWasm(kernel, opts) {
   };
   const worker = spawnWorker(workerEntry, init, [chan.port],
     () => new Worker(new URL("./worker-entry.mjs", import.meta.url), { type: "module" }));
-  kernel.signals.registerTerminator(proc.pid, () => worker.terminate());
-
   const exit = await new Promise((resolve) => {
     let done = false; const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    // SIGKILL: terminate the worker and settle the run (it never posts "exit").
+    kernel.signals.registerTerminator(proc.pid, () => { worker.terminate(); finish({ exitCode: 137, signal: "SIGKILL" }); });
+    { const p = kernel.proc.get(proc.pid); if (p && p.state !== "running" && p.signal === "SIGKILL") { worker.terminate(); finish({ exitCode: 137, signal: "SIGKILL" }); } }
+    worker.onExit?.(() => {
+      const p = kernel.proc.get(proc.pid);
+      if (p && p.state !== "running") finish({ exitCode: p.signal === "SIGKILL" ? 137 : (p.exitCode ?? 1), signal: p.signal ?? null });
+      else finish({ exitCode: 1, error: "worker exited without reporting" });
+    });
     worker.onMessage((m) => { if (m?.type === "exit") finish({ exitCode: m.code ?? 0, stats: m.stats }); else if (m?.type === "fatal") finish({ exitCode: 1, error: m.error }); });
     worker.onError((e) => finish({ exitCode: 1, error: String(e?.message ?? e) }));
     if (opts.timeoutMs) { const t = setTimeout(() => finish({ exitCode: 124, error: "timeout" }), opts.timeoutMs); if (t.unref) t.unref(); }
   });
   worker.terminate();
   if (hostDrains) { stdout.closeWrite(); stderr.closeWrite(); await Promise.all(drains); }
-  if (!opts._reuseProc) kernel.proc.exit(proc.pid, exit.exitCode);
+  if (!opts._reuseProc) kernel.proc.exit(proc.pid, exit.exitCode, exit.signal ?? null);
   kernel.releaseChannel(proc.pid);
 
   const stdoutBytes = joinChunks(outChunks), stderrBytes = joinChunks(errChunks);
   const dec = new TextDecoder();
   return {
-    exitCode: exit.exitCode, stdout: dec.decode(stdoutBytes), stderr: dec.decode(stderrBytes),
+    exitCode: exit.exitCode, signal: exit.signal ?? null, stdout: dec.decode(stdoutBytes), stderr: dec.decode(stderrBytes),
     stdoutBytes, stderrBytes, error: exit.error, pid: proc.pid, cached, stats: exit.stats,
   };
 }

@@ -36,6 +36,8 @@ function spawnWorker(entryUrl, workerData, transfer = [], browserWorker = null) 
       postMessage: (msg, t) => w.postMessage(msg, t),
       onMessage: (fn) => w.on("message", fn),
       onError: (fn) => w.on("error", fn),
+      // The worker thread ended (Node only; a browser Worker has no such event).
+      onExit: (fn) => w.on("exit", fn),
       terminate: () => w.terminate(),
     };
   }
@@ -48,6 +50,7 @@ function spawnWorker(entryUrl, workerData, transfer = [], browserWorker = null) 
     postMessage: (msg, t) => w.postMessage(msg, t ? { transfer: t } : undefined),
     onMessage: (fn) => w.addEventListener("message", (e) => fn(e.data)),
     onError: (fn) => w.addEventListener("error", fn),
+    onExit: () => {},
     terminate: () => w.terminate(),
   };
 }

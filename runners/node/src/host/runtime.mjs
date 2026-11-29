@@ -107,19 +107,38 @@ async function runNode(kernel, opts) {
     stdio: { isTTY: [false, false, false] },
   };
 
+  // Killed before its worker existed (a SIGKILL during startup): nothing to run.
+  const killed = () => { const p = kernel.proc.get(proc.pid); return p && p.state !== "running" && p.signal === "SIGKILL"; };
+  if (killed()) {
+    kernel.releaseChannel(proc.pid);
+    return { exitCode: 137, signal: "SIGKILL", stdout: "", stderr: "", pid: proc.pid };
+  }
   const worker = spawnWorker(workerEntry, init, [chan.port],
     () => new Worker(new URL("../boot/worker-entry.mjs", import.meta.url), { type: "module" }));
 
-  // The worker's hard-kill hook: Worker.terminate() (spec §7.4 SIGKILL).
-  kernel.signals.registerTerminator(proc.pid, () => worker.terminate());
-
+  let finish;
   const exit = await new Promise((resolve) => {
     let settled = false;
-    const finish = (v) => {
+    finish = (v) => {
       if (settled) return;
       settled = true;
       resolve(v);
     };
+    // The worker's hard-kill hook (spec §7.4 SIGKILL): terminate it AND settle
+    // the run — a terminated worker never posts "exit", so a SIGKILLed
+    // process used to leave runNode pending forever.
+    kernel.signals.registerTerminator(proc.pid, () => {
+      worker.terminate();
+      finish({ exitCode: 137, signal: "SIGKILL" });
+    });
+    if (killed()) { worker.terminate(); finish({ exitCode: 137, signal: "SIGKILL" }); }
+    // A worker that ends without saying how (its channel was torn down under
+    // it): report what the kernel recorded, else a generic failure.
+    worker.onExit?.(() => {
+      const p = kernel.proc.get(proc.pid);
+      if (p && p.state !== "running") finish({ exitCode: p.signal === "SIGKILL" ? 137 : (p.exitCode ?? 1), signal: p.signal ?? null });
+      else finish({ exitCode: 1, signal: null, error: "worker exited without reporting" });
+    });
     worker.onMessage((msg) => {
       if (msg?.type === "exit") finish({ exitCode: msg.code ?? 0, signal: null });
       else if (msg?.type === "fatal") finish({ exitCode: 1, signal: null, error: msg.error });

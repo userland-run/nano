@@ -332,6 +332,9 @@
       "emulator.elf.load",
       "emulator.process.execve",
       "emulator.syscall.mmap"
+    ],
+    "nodert SIGKILL across tiers": [
+      "kernel.proc.signals"
     ]
   },
   "unmapped": {

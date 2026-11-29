@@ -459,6 +459,20 @@ await test("execve runs #! scripts: interpreter + one argument, nested interpret
   assert(out.includes("missing-rc-127\n"), `a missing interpreter is ENOENT (127)`);
 });
 
+await test("a signal sent through the kernel reaches the running guest (VM signal delegate)", async () => {
+  // kernel.signals.kill(vmPid, "SIGTERM") used to fail with ENOSYS (no VM
+  // delegate was ever registered). The guest spins without syscalls, so the
+  // signal must arrive at an instruction-budget boundary.
+  vm.addFile("/tmp/sigterm.sh", "trap 'echo got-term; exit 7' TERM\nwhile true; do :; done\n");
+  const run = vm.run("sh /tmp/sigterm.sh", { maxSteps: 40_000_000_000 });
+  await new Promise((r) => setTimeout(r, 800));
+  vm._kernel.signals.kill(vm._process.pid, "SIGTERM");
+  const r = await Promise.race([run, new Promise((res) => setTimeout(() => res(null), 15000))]);
+  assert(r, "the run finished");
+  assertEqual(r?.exitCode, 7, "the TERM trap ran and set the exit code");
+  assert(r?.stdout.includes("got-term"), `trap output (${JSON.stringify(r?.stdout)})`);
+});
+
 await test("rename of a directory into its own subtree is EINVAL", async () => {
   const { out } = await sh("mkdir -p /tmp/r/s; mv /tmp/r /tmp/r/s/inner 2>/dev/null; echo rc=$?");
   assert(/rc=[1-9]/.test(out), `mv into own subtree fails (out=${JSON.stringify(out)})`);

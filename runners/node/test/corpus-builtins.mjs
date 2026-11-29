@@ -140,7 +140,9 @@ export const BUILTINS = [
   // Node itself; the ordering harness covers the deterministic cases.)
   pure("timers/promises + microtask order", `const t=require("timers/promises"); const log=[];
     setImmediate(()=>log.push("i")); process.nextTick(()=>log.push("n")); Promise.resolve().then(()=>log.push("p"));
-    t.setTimeout(5,"v").then((v)=>{ log.push(v); console.log(log.join(",")); });`),
+    // 100 ms, not 5: a short timer can already be due when the loop first
+    // runs timers (before the check phase) on a slow / instrumented host.
+    t.setTimeout(100,"v").then((v)=>{ log.push(v); console.log(log.join(",")); });`),
   pure("process: nextTick args, hrtime, exitCode", `process.nextTick((a,b)=>console.log(a+b),2,3);
     console.log(typeof process.hrtime.bigint(), process.hrtime().length, typeof process.uptime(), typeof process.memoryUsage().heapUsed);
     process.exitCode = 3;`, { exit: 3 }),
