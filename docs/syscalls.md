@@ -102,7 +102,8 @@ Syscalls are handled in two ways:
 |----|------|-------|
 | 113 | clock_gettime | Returns real wall-clock time via `Date.now()` |
 | 114 | clock_getres | Reports 1ms resolution |
-| 101 | nanosleep | Returns immediately (no-op) |
+| 101 | nanosleep | Sleeps on the host clock (the VM parks; EINTR + `rem` on a signal). With other runnable guest threads it returns at once instead of stalling them |
+| 115 | clock_nanosleep | As nanosleep; CLOCK_REALTIME/MONOTONIC/BOOTTIME, TIMER_ABSTIME |
 
 ### Timerfd (internal)
 
@@ -111,7 +112,7 @@ Syscalls are handled in two ways:
 | 85 | timerfd_create | Allocates a timer fd |
 | 86 | timerfd_settime | Arms timer with absolute/relative expiry; supports intervals |
 
-Timerfds integrate with epoll — `epoll_pwait` checks `Date.now()` against the expiry and reports `EPOLLIN` when fired. Reading a timerfd returns the expiration count.
+Timerfds integrate with ppoll/epoll — readiness compares `Date.now()` with the expiry (level-triggered: reporting doesn't consume it). A blocking read waits until the timer fires; with `TFD_NONBLOCK` it is `EAGAIN`.
 
 ### Epoll / Event (internal)
 
@@ -119,10 +120,10 @@ Timerfds integrate with epoll — `epoll_pwait` checks `Date.now()` against the 
 |----|------|-------|
 | 20 | epoll_create1 | Creates epoll instance |
 | 21 | epoll_ctl | ADD, DEL, MOD operations |
-| 22 | epoll_pwait | Polls sockets, eventfds, timerfds; context-switches on block |
+| 22 | epoll_pwait | Readiness of pipes, sockets, eventfds, timerfds, files, stdio (EPOLLERR/EPOLLHUP always reported); context-switches on block |
 | 19 | eventfd2 | Per-fd counter with epoll integration |
-| 59 | pipe2 | Creates pipe pair |
-| 73 | ppoll | Stub (returns 0) |
+| 59 | pipe2 | Creates pipe pair. An empty pipe reads EOF once no writer is left, `EAGAIN` with O_NONBLOCK while one is; a write with no reader is `EPIPE` + SIGPIPE |
+| 73 | ppoll | Same readiness model as epoll (POLLNVAL for closed fds); parks only on interactive stdin |
 
 ### Sockets (internal)
 

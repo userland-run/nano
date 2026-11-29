@@ -106,6 +106,10 @@ const SYS_CLOSE      = 57;
 const SYS_GETDENTS64 = 61;
 const SYS_LSEEK      = 62;
 const SYS_READ       = 63;
+const SYS_NANOSLEEP  = 101;
+const SYS_CLOCK_NANOSLEEP = 115;
+const FD_TYPE_TIMERFD = 11;
+const O_NONBLOCK = 0x800;
 const SYS_WRITE      = 64;
 const SYS_PPOLL      = 73;
 const SYS_PREAD64    = 67;
@@ -223,6 +227,7 @@ class NanoVM {
         debug_log(v) { if (SC_LEDGER && ((v >>> 24) & 0xff) === 0x0A) SC_LEDGER(v & 0xffff); },
         emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
         host_random_fill(ptr, len) { randomFill(self._memory.buffer, ptr >>> 0, len >>> 0); },
+        host_pipe_state(id) { return self._pipeState(id); },
         emscripten_date_now() { return Date.now(); },
         console_write(fd, ptr, len) {
           // Feed the in-wasm terminal grid first, zero-copy: ptr/len already
@@ -948,6 +953,44 @@ class NanoVM {
     return p;
   }
 
+  /**
+   * ppoll/epoll readiness input for pipe `id`: bits 0-23 bytes queued
+   * (saturated), bit 24 a write end is open, bit 25 a read end is open — in
+   * any live process (fork parents suspended on _forkStack included).
+   */
+  _pipeState(id) {
+    const p = this._pipes && this._pipes.get(id);
+    const avail = Math.min(p ? p.avail : 0, 0xffffff);
+    return (avail | (this._pipeEnds(id, true) ? 1 << 24 : 0) | (this._pipeEnds(id, false) ? 1 << 25 : 0)) >>> 0;
+  }
+
+  /** Number of open fds on pipe `id`'s write end (writer) or read end, all processes. */
+  _pipeEnds(id, writer) {
+    const count = (buf, off) => {
+      const dv = new DataView(buf, off, MAX_FDS * FD_ENTRY_SIZE);
+      let n = 0;
+      for (let i = 0; i < MAX_FDS; i++) {
+        const o = i * FD_ENTRY_SIZE;
+        if (dv.getInt32(o, true) === FD_TYPE_PIPE && dv.getInt32(o + 4, true) === id &&
+            ((dv.getInt32(o + 16, true) & 1) === 1) === writer) n++;
+      }
+      return n;
+    };
+    let n = count(this._memory.buffer, this._vmPtr + FD_TABLE_OFF);
+    for (const frame of this._forkStack || []) {
+      const t = frame.snap.vmStruct;
+      n += count(t.buffer, t.byteOffset + FD_TABLE_OFF);
+    }
+    return n;
+  }
+
+  /** A pipe write with no read end left: EPIPE, and SIGPIPE for the writer. */
+  _pipeBroken(id) {
+    if (this._pipeEnds(id, false) > 0) return false;
+    if (this._exports.vm_raise_signal) this._exports.vm_raise_signal(this._vmPtr, 13);
+    return true;
+  }
+
   /** Append guest bytes to a pipe buffer. */
   _pipeWrite(id, srcPhys, count) {
     if (count <= 0) return 0;
@@ -1555,6 +1598,10 @@ class NanoVM {
           // Idle interactive prompt: sleep until keystrokes arrive (or a short
           // fallback) instead of busy-polling the tty ~50k times/sec.
           await this._parkStdin();
+        } else if (this._blockedOnTimer) {
+          // A guest sleep / timerfd wait: yield to the host for a tick.
+          this._blockedOnTimer = false;
+          await new Promise((r) => setTimeout(r, 1));
         } else if (this._blockedOnSocket) {
           // A blocking socket read with nothing buffered yet: wait for an
           // injected connection's next request bytes (or a short fallback).
@@ -2556,6 +2603,14 @@ class NanoVM {
       this._blockedOnSocket = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
       return;
     }
+    // A parked sleep (nanosleep/clock_nanosleep) or blocking timerfd read:
+    // retry; while still pending, the run loop sleeps a moment.
+    if (X.vm_io_retry && (syscallNr === SYS_NANOSLEEP || syscallNr === SYS_CLOCK_NANOSLEEP ||
+        (syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_TIMERFD))) {
+      X.vm_io_retry(this._vmPtr);
+      this._blockedOnTimer = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
+      return;
+    }
     if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
       const isStdin = syscallNr === SYS_PPOLL ||
         (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
@@ -2838,7 +2893,12 @@ class NanoVM {
         }
         if (fe.fd_type === FD_TYPE_PIPE) {
           result = this._pipeRead(fe.host_fd, ramPtr + bufPtr, count);
-          this._noteWrite(bufPtr, result);
+          // Empty: EOF once no writer is left. With a writer still open a
+          // blocking read would wait — under serialized fork that writer can
+          // only be this process or a suspended parent, so EOF stands in
+          // (WS-4 makes pipes block); O_NONBLOCK gets the honest EAGAIN.
+          if (result === 0 && count > 0 && (fe.flags & O_NONBLOCK) && this._pipeEnds(fe.host_fd, true) > 0) result = -11;
+          if (result > 0) this._noteWrite(bufPtr, result);
           break;
         }
         if (fe.fd_type !== FD_TYPE_FILE && fe.fd_type !== FD_TYPE_DIR) { result = -9; break; }
@@ -2869,7 +2929,8 @@ class NanoVM {
         const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
         const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
         if (fe.fd_type === FD_TYPE_PIPE && write && !positional) {
-          result = vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
+          result = this._pipeBroken(fe.host_fd) ? -32
+            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
           break;
         }
         if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
@@ -2926,7 +2987,10 @@ class NanoVM {
         const fe = this._fdRead(dv, gfd);
         const count = bufLen || arg1;
         if (!this._guestOk(bufPtr, count)) { result = -14; break; }
-        if (fe.fd_type === FD_TYPE_PIPE) { result = this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count); break; }
+        if (fe.fd_type === FD_TYPE_PIPE) {
+          result = this._pipeBroken(fe.host_fd) ? -32 : this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count);
+          break;
+        }
         if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
         const desc = this._desc(fe);
         if (!desc) { result = -9; break; }

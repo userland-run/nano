@@ -111,6 +111,8 @@ const imports = {
     },
     emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
     host_random_fill(ptr, len) { randomFill(memory.buffer, ptr >>> 0, len >>> 0); },
+    // No pipe buffer in this harness: report "empty, both ends open".
+    host_pipe_state() { return (1 << 24) | (1 << 25); },
     emscripten_date_now() { return Date.now(); },
     console_write(fd, ptr, len) {
       const bytes = new Uint8Array(memory.buffer, ptr, len);

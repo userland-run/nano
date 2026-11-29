@@ -329,6 +329,15 @@ pub unsafe extern "C" fn vm_io_retry(vm_ptr: u32) -> i32 {
     crate::syscall::io_retry(&mut *(vm_ptr as *mut Vm))
 }
 
+/// Queue signal `sig` (1..=64) for the guest, delivered at its next syscall
+/// boundary — the host raises SIGPIPE this way on a write to a reader-less pipe.
+#[no_mangle]
+pub unsafe extern "C" fn vm_raise_signal(vm_ptr: u32, sig: u32) {
+    if (1..=64).contains(&sig) {
+        crate::syscall::raise_signal(&mut *(vm_ptr as *mut Vm), sig);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vm_struct_ptr(vm_ptr: u32) -> u32 {
     vm_ptr

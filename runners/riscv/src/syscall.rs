@@ -54,6 +54,7 @@ const SYS_SET_TID_ADDRESS: u64 = 96;
 const SYS_FUTEX: u64 = 98;
 const SYS_SET_ROBUST_LIST: u64 = 99;
 const SYS_NANOSLEEP: u64 = 101;
+const SYS_CLOCK_NANOSLEEP: u64 = 115;
 const SYS_CLOCK_GETTIME: u64 = 113;
 const SYS_SYSLOG: u64 = 116;
 const SYS_SCHED_GETAFFINITY: u64 = 123;
@@ -818,7 +819,8 @@ pub unsafe fn handle(vm: &mut Vm) {
             0..=9 | 11 => sys_clock_gettime(vm, a0 as i32, a1),
             _ => EINVAL,
         },
-        SYS_NANOSLEEP => sys_nanosleep(vm, a0),
+        SYS_NANOSLEEP => sys_nanosleep(vm, a0, a1),
+        SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(vm, a0 as i32, a1, a2, a3),
 
         SYS_UNAME => sys_uname(vm, a0),
         SYS_GETPID | SYS_GETPPID => 1,
@@ -1731,28 +1733,18 @@ unsafe fn sys_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
             if count < 8 {
                 return EINVAL;
             }
-            let tfd_slot = vm.fd_table[fd as usize].host_fd as usize;
-            if tfd_slot < MAX_TIMERFDS {
-                let expiry = TIMERFD_EXPIRY_MS[tfd_slot];
-                if expiry > 0.0 {
-                    let now = host::emscripten_date_now();
-                    if now >= expiry {
-                        // Timer has fired — return 1 expiration
-                        mem::write_u64(vm.ram_base, buf, 1);
-                        // Re-arm or disarm
-                        let interval = TIMERFD_INTERVAL_MS[tfd_slot];
-                        if interval > 0.0 {
-                            TIMERFD_EXPIRY_MS[tfd_slot] = now + interval;
-                        } else {
-                            TIMERFD_EXPIRY_MS[tfd_slot] = 0.0;
-                        }
-                        return 8;
-                    }
-                }
-                // Not yet expired — would block
-                return -11; // EAGAIN
+            let r = timerfd_try_read(vm, fd, buf);
+            // Armed, not yet expired, blocking fd: park until it fires
+            // (host retries via vm_io_retry; a signal interrupts with EINTR).
+            if r == EAGAIN && vm.fd_table[fd as usize].flags & O_NONBLOCK == 0 && timerfd_armed(vm, fd) {
+                vm.fs_request.syscall_nr = SYS_READ as i32;
+                vm.fs_request.fd = fd;
+                vm.fs_request.buf_ptr = buf as u32;
+                vm.fs_request.buf_len = count;
+                vm.status = STATUS_FS_PENDING;
+                return 0;
             }
-            EINVAL
+            r
         }
         FD_TYPE_SOCKET => sock_read(vm, fd, buf, count),
         _ => EBADF,
@@ -2053,13 +2045,62 @@ unsafe fn sys_clock_getres(vm: &mut Vm, _clk_id: i32, res: u64) -> i64 {
     0
 }
 
-unsafe fn sys_nanosleep(vm: &mut Vm, req: u64) -> i64 {
-    // Validated, then returns at once (a real host-timer park is WS-3d).
+/// Deadline (host ms) and `rem` pointer of the parked nanosleep/clock_nanosleep.
+static mut SLEEP_UNTIL_MS: f64 = 0.0;
+static mut SLEEP_REM: u64 = 0;
+
+unsafe fn sys_nanosleep(vm: &mut Vm, req: u64, rem: u64) -> i64 {
+    if !mem::range_ok(req, 16) {
+        return EFAULT;
+    }
     let secs = mem::read_u64(vm.ram_base, req) as i64;
     let nsecs = mem::read_u64(vm.ram_base, req + 8) as i64;
     if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
         return EINVAL;
     }
+    let ms = secs as f64 * 1000.0 + nsecs as f64 / 1e6;
+    sleep_park(vm, host::emscripten_date_now() + ms, rem, SYS_NANOSLEEP)
+}
+
+/// clock_nanosleep(clockid, flags, req, rem): REALTIME / MONOTONIC / BOOTTIME
+/// (all on the host clock); TIMER_ABSTIME (1) takes an absolute deadline.
+unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: u64) -> i64 {
+    if !matches!(clk, 0 | 1 | 7) {
+        return EINVAL;
+    }
+    if !mem::range_ok(req, 16) {
+        return EFAULT;
+    }
+    let secs = mem::read_u64(vm.ram_base, req) as i64;
+    let nsecs = mem::read_u64(vm.ram_base, req + 8) as i64;
+    if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
+        return EINVAL;
+    }
+    let ms = secs as f64 * 1000.0 + nsecs as f64 / 1e6;
+    let abs = flags & 1 != 0;
+    let deadline = if abs { ms } else { host::emscripten_date_now() + ms };
+    // rem is only written for relative sleeps.
+    sleep_park(vm, deadline, if abs { 0 } else { rem }, SYS_CLOCK_NANOSLEEP)
+}
+
+/// Sleep until `deadline` (host ms). With other runnable guest threads the call
+/// returns at once (parking the VM would stall them — the cooperative threads
+/// of a node process); otherwise the VM parks and the host retries via
+/// vm_io_retry until the deadline. A signal interrupts with EINTR (+ rem).
+unsafe fn sleep_park(vm: &mut Vm, deadline: f64, rem: u64, nr: u64) -> i64 {
+    if deadline <= host::emscripten_date_now() {
+        return 0;
+    }
+    if find_runnable(vm, vm._tid_extra as usize, false) >= 0 {
+        return 0;
+    }
+    if rem != 0 && !mem::range_ok(rem, 16) {
+        return EFAULT;
+    }
+    SLEEP_UNTIL_MS = deadline;
+    SLEEP_REM = rem;
+    vm.fs_request.syscall_nr = nr as i32;
+    vm.status = STATUS_FS_PENDING;
     0
 }
 
@@ -2655,9 +2696,15 @@ unsafe fn sys_fcntl(vm: &mut Vm, fd: i32, cmd: i32, arg: u64) -> i64 {
             // (SYS_FCNTL request; arg2 = new flags).
             let e = vm.fd_table[fd as usize];
             let nf = (e.flags & !SETFL_MASK) | (arg as i32 & SETFL_MASK);
+            // A pipe's two ends share a host buffer id but are separate
+            // descriptions: match the end too (flags bit 0 = write end), or
+            // F_SETFL on the read end would rewrite the write end's flags
+            // (and its end bit with them).
+            let pipe_end = if e.fd_type == FD_TYPE_PIPE { Some(e.flags & 1) } else { None };
             let mut i = 0;
             while i < MAX_FDS {
-                if vm.fd_table[i].fd_type == e.fd_type && vm.fd_table[i].host_fd == e.host_fd {
+                let t = vm.fd_table[i];
+                if t.fd_type == e.fd_type && t.host_fd == e.host_fd && pipe_end.map_or(true, |b| t.flags & 1 == b) {
                     vm.fd_table[i].flags = nf;
                 }
                 i += 1;
@@ -2817,20 +2864,137 @@ unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
 }
 
 const POLLIN: u16 = 0x0001;
+const POLLERR: u16 = 0x0008;
+const POLLHUP: u16 = 0x0010;
+const POLLNVAL: u16 = 0x0020;
+
+unsafe fn timerfd_armed(vm: &Vm, fd: i32) -> bool {
+    let slot = vm.fd_table[fd as usize].host_fd as usize;
+    slot < MAX_TIMERFDS && TIMERFD_EXPIRY_MS[slot] > 0.0
+}
+
+/// Consume a timerfd expiration: 8 (one expiration written to buf), or EAGAIN.
+unsafe fn timerfd_try_read(vm: &mut Vm, fd: i32, buf: u64) -> i64 {
+    let slot = vm.fd_table[fd as usize].host_fd as usize;
+    if slot >= MAX_TIMERFDS {
+        return EINVAL;
+    }
+    let expiry = TIMERFD_EXPIRY_MS[slot];
+    if expiry > 0.0 {
+        let now = host::emscripten_date_now();
+        if now >= expiry {
+            mem::write_u64(vm.ram_base, buf, 1);
+            let interval = TIMERFD_INTERVAL_MS[slot];
+            TIMERFD_EXPIRY_MS[slot] = if interval > 0.0 { now + interval } else { 0.0 };
+            return 8;
+        }
+    }
+    EAGAIN
+}
+
+/// Readiness of guest fd `fd` as poll/epoll bits (POLLIN/OUT/ERR/HUP share
+/// values with EPOLLIN/OUT/ERR/HUP). Side-effect free: reporting a timerfd or
+/// eventfd ready doesn't consume it — read does (level-triggered, as on Linux).
+unsafe fn fd_readiness(vm: &Vm, fd: i32) -> u32 {
+    if fd < 0 || fd as usize >= MAX_FDS {
+        return 0;
+    }
+    let e = &vm.fd_table[fd as usize];
+    match e.fd_type {
+        FD_TYPE_STDIN => if crate::tty::pollin() { EPOLLIN } else { 0 },
+        FD_TYPE_STDOUT | FD_TYPE_STDERR => EPOLLOUT,
+        // Regular files and directories are always ready.
+        FD_TYPE_FILE | FD_TYPE_DIR => EPOLLIN | EPOLLOUT,
+        FD_TYPE_PIPE => {
+            // Host-owned buffer: bytes queued + whether any writer / reader fd
+            // is still open in any live process.
+            let st = host::host_pipe_state(e.host_fd);
+            let avail = st & 0x00ff_ffff;
+            let writers = st & (1 << 24) != 0;
+            let readers = st & (1 << 25) != 0;
+            if e.flags & 1 != 0 {
+                // Write end: the buffer is unbounded; no reader = POLLERR.
+                EPOLLOUT | if readers { 0 } else { EPOLLERR }
+            } else {
+                (if avail > 0 { EPOLLIN } else { 0 }) | if writers { 0 } else { EPOLLHUP }
+            }
+        }
+        FD_TYPE_EVENTFD => {
+            let slot = e.host_fd as usize;
+            EPOLLOUT | if slot < MAX_EVENTFDS && EVENTFD_COUNTERS[slot] > 0 { EPOLLIN } else { 0 }
+        }
+        FD_TYPE_TIMERFD => {
+            let slot = e.host_fd as usize;
+            if slot < MAX_TIMERFDS && TIMERFD_EXPIRY_MS[slot] > 0.0
+                && host::emscripten_date_now() >= TIMERFD_EXPIRY_MS[slot]
+            {
+                EPOLLIN
+            } else {
+                0
+            }
+        }
+        FD_TYPE_SOCKET => {
+            let slot = e.host_fd as usize;
+            if slot >= MAX_SOCKETS {
+                return 0;
+            }
+            let s = &SOCKETS[slot];
+            let mut ready = 0u32;
+            if s.state == SOCK_LISTENING {
+                if s.accept_tail > s.accept_head {
+                    ready |= EPOLLIN;
+                }
+            } else if s.state == SOCK_CONNECTED || s.state == SOCK_SHUTDOWN {
+                if s.recv_tail > s.recv_head {
+                    ready |= EPOLLIN;
+                }
+                // Peer closed → readable (returns 0 = EOF)
+                if s.peer_idx >= 0 && (s.peer_idx as usize) < MAX_SOCKETS
+                    && SOCKETS[s.peer_idx as usize].state == SOCK_FREE
+                {
+                    ready |= EPOLLIN | EPOLLHUP;
+                }
+            }
+            if s.state == SOCK_CONNECTED && s.peer_idx >= 0 && (s.peer_idx as usize) < MAX_SOCKETS {
+                let peer = &SOCKETS[s.peer_idx as usize];
+                if ((peer.recv_tail - peer.recv_head) as usize) < SOCK_BUF_SIZE {
+                    ready |= EPOLLOUT;
+                }
+            }
+            ready
+        }
+        _ => 0,
+    }
+}
 
 unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
     // nfds beyond RLIMIT_NOFILE is EINVAL — and bounds this guest-driven loop.
     if nfds > 1024 {
         return EINVAL;
     }
-    // Clear revents and find a stdin fd polled for POLLIN.
+    if nfds > 0 && !mem::range_ok(fds, nfds as u64 * 8) {
+        return EFAULT;
+    }
+    // revents for every entry; remember a stdin fd polled for POLLIN (the
+    // only source an interactive run can wait on).
     let mut stdin_idx: i64 = -1;
+    let mut ready = 0i64;
     let mut i = 0u32;
     while i < nfds {
         let pfd = fds + (i as u64) * 8; // struct pollfd { int fd; short events; short revents; }
         let gfd = mem::read_i32(vm.ram_base, pfd);
         let events = mem::read_u16(vm.ram_base, pfd + 4);
-        mem::write_u16(vm.ram_base, pfd + 6, 0);
+        let revents = if gfd < 0 {
+            0 // ignored entry
+        } else if gfd as usize >= MAX_FDS || vm.fd_table[gfd as usize].fd_type == FD_TYPE_NONE {
+            POLLNVAL
+        } else {
+            (fd_readiness(vm, gfd) as u16) & (events | POLLERR | POLLHUP)
+        };
+        mem::write_u16(vm.ram_base, pfd + 6, revents);
+        if revents != 0 {
+            ready += 1;
+        }
         if gfd >= 0
             && (gfd as usize) < MAX_FDS
             && vm.fd_table[gfd as usize].fd_type == FD_TYPE_STDIN
@@ -2839,6 +3003,9 @@ unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
             stdin_idx = i as i64;
         }
         i += 1;
+    }
+    if ready > 0 {
+        return ready;
     }
 
     if stdin_idx < 0 {
@@ -2877,6 +3044,12 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
     // signal is delivered (its handler runs, or a default-fatal signal
     // terminates the VM).
     if (vm.sig_pending & !vm.sig_mask) != 0 {
+        let nr = vm.fs_request.syscall_nr as u64;
+        if (nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP) && SLEEP_REM != 0 {
+            let left = (SLEEP_UNTIL_MS - host::emscripten_date_now()).max(0.0);
+            mem::write_u64(vm.ram_base, SLEEP_REM, (left / 1000.0) as u64);
+            mem::write_u64(vm.ram_base, SLEEP_REM + 8, ((left % 1000.0) * 1e6) as u64);
+        }
         vm.x[10] = (-4i64) as u64; // a0 = -EINTR
         vm.status = STATUS_OK;
         deliver_signals(vm);
@@ -2892,6 +3065,23 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
                 return 0; // still nothing — sock_read re-parked
             }
             vm.x[10] = r as u64;
+            1
+        }
+        SYS_READ if fd_type_of(vm, vm.fs_request.fd) == FD_TYPE_TIMERFD => {
+            let r = timerfd_try_read(vm, vm.fs_request.fd, vm.fs_request.buf_ptr as u64);
+            if r == EAGAIN {
+                return 0;
+            }
+            vm.x[10] = r as u64;
+            vm.status = STATUS_OK;
+            1
+        }
+        SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
+            if host::emscripten_date_now() < SLEEP_UNTIL_MS {
+                return 0;
+            }
+            vm.x[10] = 0;
+            vm.status = STATUS_OK;
             1
         }
         SYS_READ => {
@@ -3042,90 +3232,15 @@ unsafe fn sys_epoll_pwait(
         let data = EPOLL_ENTRIES[i].data;
 
         if fd >= 0 && fd < MAX_FDS as i32 {
-            let fd_type = vm.fd_table[fd as usize].fd_type;
-
-            if fd_type == FD_TYPE_SOCKET {
-                let slot = vm.fd_table[fd as usize].host_fd as usize;
-                if slot < MAX_SOCKETS {
-                    let mut ready = 0u32;
-                    let s = &SOCKETS[slot];
-
-                    // EPOLLIN: data available or accept pending
-                    if wanted & EPOLLIN != 0 {
-                        if s.state == SOCK_LISTENING {
-                            if s.accept_tail > s.accept_head {
-                                ready |= EPOLLIN;
-                            }
-                        } else if s.state == SOCK_CONNECTED || s.state == SOCK_SHUTDOWN {
-                            if s.recv_tail > s.recv_head {
-                                ready |= EPOLLIN;
-                            }
-                            // Peer closed → readable (returns 0 = EOF)
-                            if s.peer_idx >= 0 && (s.peer_idx as usize) < MAX_SOCKETS
-                                && SOCKETS[s.peer_idx as usize].state == SOCK_FREE
-                            {
-                                ready |= EPOLLIN | EPOLLHUP;
-                            }
-                        }
-                    }
-
-                    // EPOLLOUT: can write (peer has buffer space)
-                    if wanted & EPOLLOUT != 0 {
-                        if s.state == SOCK_CONNECTED {
-                            if s.peer_idx >= 0 && (s.peer_idx as usize) < MAX_SOCKETS {
-                                let peer = &SOCKETS[s.peer_idx as usize];
-                                let used = peer.recv_tail - peer.recv_head;
-                                if (used as usize) < SOCK_BUF_SIZE {
-                                    ready |= EPOLLOUT;
-                                }
-                            }
-                        }
-                    }
-
-                    if ready != 0 {
-                        // RISC-V epoll_event: 16 bytes { u32 events; u32 _pad; u64 data; }
-                        let off = events_buf + (count as u64) * 16;
-                        mem::write_u32(vm.ram_base, off, ready);
-                        mem::write_u32(vm.ram_base, off + 4, 0); // padding
-                        mem::write_u64(vm.ram_base, off + 8, data);
-                        count += 1;
-                    }
-                }
-            } else if fd_type == FD_TYPE_EVENTFD {
-                // eventfd: readable when per-fd counter > 0
-                let efd_slot = vm.fd_table[fd as usize].host_fd as usize;
-                if wanted & EPOLLIN != 0 && efd_slot < MAX_EVENTFDS && EVENTFD_COUNTERS[efd_slot] > 0 {
-                    let off = events_buf + (count as u64) * 16;
-                    mem::write_u32(vm.ram_base, off, EPOLLIN);
-                    mem::write_u32(vm.ram_base, off + 4, 0);
-                    mem::write_u64(vm.ram_base, off + 8, data);
-                    count += 1;
-                }
-            } else if fd_type == FD_TYPE_TIMERFD {
-                // timerfd: readable when expiry time has passed
-                let tfd_slot = vm.fd_table[fd as usize].host_fd as usize;
-                if wanted & EPOLLIN != 0 && tfd_slot < MAX_TIMERFDS {
-                    let expiry = TIMERFD_EXPIRY_MS[tfd_slot];
-                    if expiry > 0.0 {
-                        let now = host::emscripten_date_now();
-                        if now >= expiry {
-                            // Timer fired — report readable
-                            let off = events_buf + (count as u64) * 16;
-                            mem::write_u32(vm.ram_base, off, EPOLLIN);
-                            mem::write_u32(vm.ram_base, off + 4, 0);
-                            mem::write_u64(vm.ram_base, off + 8, data);
-                            count += 1;
-
-                            // Re-arm if interval, otherwise disarm
-                            let interval = TIMERFD_INTERVAL_MS[tfd_slot];
-                            if interval > 0.0 {
-                                TIMERFD_EXPIRY_MS[tfd_slot] = now + interval;
-                            } else {
-                                TIMERFD_EXPIRY_MS[tfd_slot] = 0.0;
-                            }
-                        }
-                    }
-                }
+            // EPOLLERR/EPOLLHUP are always reported, whatever was asked for.
+            let ready = fd_readiness(vm, fd) & (wanted | EPOLLERR | EPOLLHUP);
+            if ready != 0 {
+                // RISC-V epoll_event: 16 bytes { u32 events; u32 _pad; u64 data; }
+                let off = events_buf + (count as u64) * 16;
+                mem::write_u32(vm.ram_base, off, ready);
+                mem::write_u32(vm.ram_base, off + 4, 0); // padding
+                mem::write_u64(vm.ram_base, off + 8, data);
+                count += 1;
             }
         }
         i += 1;

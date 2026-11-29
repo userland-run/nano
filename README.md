@@ -12,7 +12,7 @@ A RISC-V Linux userland emulator compiled to WebAssembly. Runs BusyBox, Node.js,
 ## What it does
 
 NanoVM emulates an RV64GC RISC-V CPU (plus the Zba/Zbb/Zbs/Zicond bit-manipulation extensions) with
-104 Linux syscalls — the authoritative list is generated from the code into
+105 Linux syscalls — the authoritative list is generated from the code into
 [`wasm/nano-syscalls.json`](wasm/nano-syscalls.json) and checked against [docs/syscalls.md](docs/syscalls.md) in CI — enough to run:
 
 - **BusyBox** — echo, cat, ls, sort, grep, head, tail, and more

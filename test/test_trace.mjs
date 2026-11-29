@@ -51,6 +51,7 @@ async function runOnce(wasmPath) {
       },
       emscripten_random() { return 0.5; },          // seeded-ish; deterministic
       host_random_fill() {},                       // leave zeros: deterministic
+      host_pipe_state() { return (1 << 24) | (1 << 25); },
       emscripten_date_now() { return 0; },          // frozen clock
       console_write() { /* swallow guest stdout/stderr */ },
     },
