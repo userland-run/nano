@@ -126,6 +126,21 @@ await test("spawn: tiers without a capability of their own use their engine's", 
   assert(denied && denied.name === "ERR_CAP_DENIED" && denied.capability === "spawn.vm", `without spawn.vm it's denied (${denied?.name} ${denied?.capability})`);
 });
 
+await test("kernel-tier applets read through the caller's fs scopes", async () => {
+  const k = new Kernel();
+  registerKernelApplets(k, { enable: ["cat"] });
+  for (const d of ["/proj", "/secret"]) k.vfs.mkdir(d, 0o755);
+  k.vfs.rootMem.createFile("/proj/ok.txt", new TextEncoder().encode("visible\n"));
+  k.vfs.rootMem.createFile("/secret/key", new TextEncoder().encode("TOPSECRET\n"));
+  const p = k.registerProcess({ kind: "node", argv: ["node"],
+    caps: { ...trustedDev(), fs: { mode: "readonly", scopes: ["/proj"] } } });
+  const ok = await k.hub.dispatch(p, OP["proc.spawn"], { argv: ["cat", "/proj/ok.txt"], wait: true });
+  assertEqual(ok.stdout, "visible\n", "inside the scope");
+  const out = await k.hub.dispatch(p, OP["proc.spawn"], { argv: ["cat", "/secret/key"], wait: true });
+  assert(!out.stdout.includes("TOPSECRET"), `outside the scope stays unread (${JSON.stringify(out.stdout)})`);
+  assert(out.exitCode !== 0, "and fails");
+});
+
 await test("checkCap: fs mode + scopes at dispatch", () => {
   const ro = normalizeCaps({ fs: { mode: "readonly", scopes: ["/proj"] } });
   checkCap(OP["fs.open"], { path: "/proj/a.txt" }, ro); // no throw

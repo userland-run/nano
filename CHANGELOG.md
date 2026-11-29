@@ -45,6 +45,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   consumes it; an ecall clears it. SC used to always succeed. riscv-tests ISA conformance is
   now 152/152.
 
+### Security
+- Kernel-native applets (`cat`, `head`, `tail`, `wc`, `ls`, …) read files with no
+  capability check, straight from the root MemFS. A process confined to fs scopes could run
+  `cat` on any file. They now read through the kernel VFS, honoring mounts, with the
+  spawner's capabilities (narrowed by any it requests).
+
 ### Changed
 - The devenv and node-riscv images pin every input:
   - base images by digest

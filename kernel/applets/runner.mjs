@@ -10,6 +10,8 @@
 // the stdio pipe; they run in bounded cooperative slices so a large scan never
 // blocks the Kernel and a kill/backpressure can interrupt (S6).
 
+import { checkCap, capsIntersect } from "../caps/caps.mjs";
+import { OP } from "../bus/opcodes.mjs";
 import { NATIVE_APPLETS, flagsSupported } from "./native.mjs";
 import { KernelError, ERRNO } from "../errno.mjs";
 
@@ -41,11 +43,16 @@ function registerKernelApplets(kernel, opts = {}) {
     // Collect stdin (if a pipe is wired) and run the applet with a VFS-direct io.
     let out = "", errOut = "", stdin = "";
     if (req.stdinPipe != null) stdin = drainAll(kernel, req.stdinPipe);
+    // Files go through the kernel VFS (mounts) and the spawner's capabilities
+    // (fs mode + scopes), like any bus request; a host call without caps is trusted.
+    // The applet runs with the spawner's caps, narrowed by any it asked for.
+    const eff = parent?.caps ? (caps ? capsIntersect(parent.caps, caps) : parent.caps) : caps;
+    const allow = (op, path) => { if (eff) checkCap(OP[op], { path, flags: 0 }, eff, kernel.vfs); };
     const io = {
       cwd: cwd ?? "/", env: env ?? {},
-      read: (p) => { const n = kernel.vfs.rootMem.resolve(p); if (!n || !n.isFile) throw new KernelError(ERRNO.ENOENT, undefined, p); return dec.decode(n.data ?? new Uint8Array(0)); },
-      list: (p) => { const r = kernel.vfs.readdir(p); return r; },
-      stat: (p) => kernel.vfs.stat(p),
+      read: (p) => { allow("fs.open", p); return dec.decode(readAll(kernel.vfs, p)); },
+      list: (p) => { allow("fs.readdir", p); return kernel.vfs.readdir(p); },
+      stat: (p) => { allow("fs.stat", p); return kernel.vfs.stat(p); },
       write: (s) => { out += s; },
       err: (s) => { errOut += s; },
       stdin: () => stdin,
@@ -59,6 +66,25 @@ function registerKernelApplets(kernel, opts = {}) {
   });
 
   return () => { for (const name of enabled) kernel.router.pin(name, null); unregister(); };
+}
+
+/** A regular file's bytes through the kernel VFS (any mount). */
+function readAll(vfs, path) {
+  const st = vfs.stat(path, true);
+  if (!st.isFile) throw new KernelError(st.isDir ? ERRNO.EISDIR : ERRNO.ENOENT, undefined, path);
+  const fd = vfs.open(path, 0, 0);
+  try {
+    const data = new Uint8Array(st.size);
+    let off = 0;
+    while (off < data.length) {
+      const n = vfs.read(fd, data, off, data.length - off, off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return data.subarray(0, off);
+  } finally {
+    vfs.close(fd);
+  }
 }
 
 function drainAll(kernel, pipeId) {
