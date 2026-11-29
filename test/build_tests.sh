@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 # Build RISC-V test ELF binaries from assembly sources.
 # Requires: riscv64-linux-gnu-as and riscv64-linux-gnu-ld (or riscv64-unknown-elf-*)
 #

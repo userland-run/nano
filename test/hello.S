@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+ * Copyright (C) 2026 And The Next GmbH - https://userland.run
+ * Part of NanoVM; dual-licensed - see LICENSE.md. */
 # Minimal RISC-V 64-bit Linux userland "Hello World"
 # Uses raw Linux syscalls (RISC-V ABI: syscall nr in a7, args in a0-a5)
 

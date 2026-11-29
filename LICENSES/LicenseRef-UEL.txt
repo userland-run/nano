@@ -1,0 +1,10 @@
+Userland Enterprise License (UEL)
+
+NanoVM is dual-licensed: under the GNU Affero General Public License, version 3
+(AGPL-3.0-only, the text in AGPL-3.0-only.txt), or under the Userland Enterprise
+License, a commercial license available from And The Next GmbH
+(https://userland.run).
+
+The UEL's terms are those of the commercial agreement you concluded with
+And The Next GmbH. Without such an agreement, the AGPL-3.0-only applies.
+See LICENSE.md in the repository root for details.

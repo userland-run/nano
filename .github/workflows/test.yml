@@ -184,6 +184,16 @@ jobs:
       - name: Package check
         run: node tools/check-package.mjs
 
+  # Every file declares its license (REUSE 3.3): an SPDX header, or an entry in
+  # REUSE.toml; the license texts are in LICENSES/.
+  reuse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: reuse lint (pinned reuse 5.0.2)
+        run: pipx run --spec reuse==5.0.2 reuse lint
+
   # Nightly: the JS fuzz smoke at 50x with a fresh seed per run. A failure
   # prints the exact `--seed/--case` repro; add it as a regression test.
   fuzz-nightly:

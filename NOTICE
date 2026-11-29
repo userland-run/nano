@@ -1,31 +1,60 @@
-# Third-Party Notices — NanoVM
+# Third-Party Notices: NanoVM
 
 NanoVM itself is licensed as described in LICENSE.md (AGPL-3.0-only OR
-LicenseRef-UEL). This file lists third-party software that the project
-*redistributes*; each such component remains under its own license.
+LicenseRef-UEL). This file lists the third-party software NanoVM redistributes,
+by artifact. Each component remains under its own license. The texts are in
+LICENSES/, and per-file licensing is declared in REUSE.toml (`reuse lint`).
+Each release also attaches CycloneDX SBOMs (nano.cdx.json, boa.cdx.json,
+npm.cdx.json) listing every Rust crate and npm package with its license.
 
-## Bundled guest binaries (RISC-V / Linux)
+## nano.min.wasm, nano.trace.wasm (the emulator)
 
-The default ("demo"/bundled) build embeds the following unmodified upstream
-binaries into the WASM data section (sources tracked under `images/` via Git
-LFS). They run as *guest* userland programs under emulation — aggregated and
-redistributed, not linked into NanoVM's Rust code — and each remains governed by
-its own license:
+Compiled from NanoVM's Rust sources with:
 
-| Component  | Upstream license            | Source                         |
-| ---------- | --------------------------- | ------------------------------ |
-| BusyBox    | GPL-2.0-only                | https://busybox.net            |
-| Node.js    | MIT-style "Node.js" license | https://nodejs.org             |
-| TypeScript | Apache-2.0                  | https://www.typescriptlang.org |
-| npm        | Artistic-2.0                | https://www.npmjs.com          |
-| ESLint     | MIT                         | https://eslint.org             |
-| Prettier   | MIT                         | https://prettier.io            |
+| Crate | Version | License |
+| --- | --- | --- |
+| vte | 0.15.0 | Apache-2.0 OR MIT |
+| arrayvec | 0.7.7 | MIT OR Apache-2.0 |
+| memchr | 2.8.2 | Unlicense OR MIT |
+| Rust core/alloc (build-std) | pinned nightly | MIT OR Apache-2.0 |
 
-Node.js further bundles its own third-party dependencies (V8, OpenSSL, ICU,
-zlib, and others) under their respective licenses; see the Node.js distribution
-for the complete list.
+## nano.busybox.wasm
 
-Because these binaries are mere-aggregation guests rather than parts of the
-NanoVM work, their licenses neither extend NanoVM's AGPL-3.0 obligations to them
-nor vice versa. Verify the exact versions and license texts of the binaries
-currently committed under `images/` before redistribution.
+The emulator above plus an embedded, unmodified **BusyBox 1.36.1** guest binary
+(runners/riscv/images/busybox): **GPL-2.0-only**, https://busybox.net. BusyBox
+runs as a separate guest program under emulation (mere aggregation); its
+license does not extend to NanoVM, nor NanoVM's to it. The corresponding source
+is BusyBox 1.36.1 from https://busybox.net/downloads/busybox-1.36.1.tar.bz2.
+
+## boa.wasm (the scripting engine)
+
+The nano-boa wrapper (NanoVM's) and the **Boa** JavaScript engine 0.21.1
+(MIT OR Unlicense, https://boajs.dev), with 142 crates. Their licenses are
+MIT OR Apache-2.0 (most), MIT, Unicode-3.0 (ICU4X data), Unlicense OR MIT, Zlib,
+and BSL-1.0 / BSD alternatives. boa.cdx.json has the per-crate list.
+
+## The npm package (@userland-run/nano)
+
+The wasms above, plus, vendored for the nodert runner:
+
+| Component | Path | License |
+| --- | --- | --- |
+| Node.js `lib/` and the JS dependencies it bundles (v25.4.0) | runners/node/vendor/node-lib/ | the Node.js license (LICENSES/LicenseRef-Nodejs.txt, Node's LICENSE) |
+| cjs-module-lexer | runners/node/vendor/cjs-module-lexer/ | MIT, Copyright (C) 2018-2020 Guy Bedford |
+| es-module-lexer | runners/node/vendor/es-module-lexer/ | MIT, Copyright (C) 2018-2022 Guy Bedford |
+
+## In the repository only (Git LFS; not in the npm package)
+
+| Component | Path | License |
+| --- | --- | --- |
+| BusyBox 1.36.1, static RV64 | runners/riscv/images/busybox | GPL-2.0-only |
+| Node.js, RV64 build | runners/riscv/images/node | the Node.js license, covering its bundled V8, OpenSSL, ICU, libuv, zlib and others (LICENSES/LicenseRef-Nodejs.txt) |
+| riscv-tests, built for a Linux user hart | test/isa/bin/ | BSD-3-Clause (test/isa/LICENSE.riscv-tests) |
+| Core apps: rg, photon, exifstrip | apps/core/*.wasm | NanoVM's wrappers with regex/ignore/globset (MIT OR Unlicense, MIT OR Apache-2.0) and image (MIT OR Apache-2.0) |
+
+## Opt-in bundled builds
+
+`make build-full` (Cargo features `node`, `devenv`, `demo`) embeds the Node.js
+guest and a devenv tarball. It is not a release artifact. The devenv contains
+TypeScript (Apache-2.0), npm (Artistic-2.0), ESLint (MIT), Prettier (MIT) and
+their dependencies. Anyone redistributing such a build must ship their notices.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 """Find lw/ld instructions that use TP (x4) as base register,
 followed by a conditional branch - potential AllowHeapAllocation CHECK sites."""
 import struct, sys

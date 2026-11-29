@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 # Build Node.js v25.4.0 as a static RISC-V 64-bit ELF
 # Output: ../../runners/riscv/images/node (statically-linked riscv64 ELF)
 set -euo pipefail

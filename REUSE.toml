@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# SPDX-FileCopyrightText: 2026 And The Next GmbH
+#
+# Licensing of the files that carry no SPDX header (REUSE 3.3; checked by
+# `reuse lint` in CI). A file's own header always wins (precedence
+# "closest"). When several annotations match a file, the last one applies:
+# the catch-all for NanoVM's own files comes first, the third-party paths
+# after it. Third-party components are listed in NOTICE.
+
+version = 1
+
+# NanoVM's own files: docs, configs, test inputs and goldens, generated
+# fixtures and manifests, project-built test binaries.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 And The Next GmbH"
+SPDX-License-Identifier = "AGPL-3.0-only OR LicenseRef-UEL"
+
+# The official riscv-tests, built for a Linux user hart with NanoVM's env header.
+[[annotations]]
+path = "test/isa/bin/**"
+precedence = "closest"
+SPDX-FileCopyrightText = ["2012-2015 The Regents of the University of California", "2026 And The Next GmbH"]
+SPDX-License-Identifier = "BSD-3-Clause AND (AGPL-3.0-only OR LicenseRef-UEL)"
+
+[[annotations]]
+path = "test/isa/LICENSE.riscv-tests"
+precedence = "override"
+SPDX-FileCopyrightText = "2012-2015 The Regents of the University of California"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# Node.js's lib/ and its bundled dependencies (vendored for nodert), and the
+# Node.js RISC-V guest image: the Node.js license (LICENSES/LicenseRef-Nodejs.txt
+# is Node's LICENSE, covering its bundled components).
+[[annotations]]
+path = ["runners/node/vendor/node-lib/**", "runners/riscv/images/node"]
+precedence = "override"
+SPDX-FileCopyrightText = "Node.js contributors"
+SPDX-License-Identifier = "LicenseRef-Nodejs"
+
+[[annotations]]
+path = "runners/node/vendor/cjs-module-lexer/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2018-2020 Guy Bedford"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "runners/node/vendor/es-module-lexer/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2018-2022 Guy Bedford"
+SPDX-License-Identifier = "MIT"
+
+# BusyBox 1.36.1, the static RV64 guest image (unmodified upstream).
+[[annotations]]
+path = "runners/riscv/images/busybox"
+precedence = "override"
+SPDX-FileCopyrightText = "BusyBox authors (https://busybox.net)"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# Core apps: NanoVM's wrappers compiled with permissively licensed crates
+# (regex, ignore, globset, image) and the Rust standard library.
+[[annotations]]
+path = "apps/core/rg.wasm"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 And The Next GmbH", "Andrew Gallant and the regex/ignore/globset contributors", "The Rust Project Developers"]
+SPDX-License-Identifier = "(AGPL-3.0-only OR LicenseRef-UEL) AND (MIT OR Unlicense) AND (MIT OR Apache-2.0)"
+
+[[annotations]]
+path = "apps/core/photon.wasm"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 And The Next GmbH", "The image-rs developers", "The Rust Project Developers"]
+SPDX-License-Identifier = "(AGPL-3.0-only OR LicenseRef-UEL) AND (MIT OR Apache-2.0)"
+
+[[annotations]]
+path = "apps/core/exifstrip.wasm"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 And The Next GmbH", "The Rust Project Developers"]
+SPDX-License-Identifier = "(AGPL-3.0-only OR LicenseRef-UEL) AND (MIT OR Apache-2.0)"

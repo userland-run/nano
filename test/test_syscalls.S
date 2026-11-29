@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+ * Copyright (C) 2026 And The Next GmbH - https://userland.run
+ * Part of NanoVM; dual-licensed - see LICENSE.md. */
 # RISC-V 64-bit extended syscall test suite for NanoVM
 # Tests syscalls beyond the basic suite (brk/uname/clock_gettime)
 # Exercises syscall.rs dispatch and argument handling

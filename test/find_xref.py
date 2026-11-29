@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 import struct, sys
 
 data = open(sys.argv[1], 'rb').read()

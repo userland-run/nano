@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+ * Copyright (C) 2026 And The Next GmbH - https://userland.run
+ * Part of NanoVM; dual-licensed - see LICENSE.md. */
 # RISC-V 64-bit test suite for NanoVM
 # Tests: arithmetic, memory, branches, compressed insns, syscalls
 

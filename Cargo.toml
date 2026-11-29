@@ -1,7 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 [package]
 name = "nanovm"
 version = "0.3.0"
 edition = "2021"
+license = "AGPL-3.0-only OR LicenseRef-UEL"
+publish = false
 
 [lib]
 path = "runners/riscv/src/lib.rs"

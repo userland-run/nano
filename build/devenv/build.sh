@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+# Copyright (C) 2026 And The Next GmbH - https://userland.run
+# Part of NanoVM; dual-licensed - see LICENSE.md.
 # Build the complete JS dev environment tarball for NanoVM.
 # Output: build/devenv.tar.gz (compressed tarball of /usr/local/{bin,lib})
 #

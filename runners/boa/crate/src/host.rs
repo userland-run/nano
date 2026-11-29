@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+
 //! The host boundary: the imports `boa.wasm` calls back into, plus the small
 //! adapters (entropy backend, clock, timezone hook, console logger) that route
 //! engine needs through those imports.

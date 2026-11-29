@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+
 //! nano-boa — the Boa JavaScript engine packaged as nano's `boa.wasm` scripting
 //! component. See `specs/nano/scripting-layer.md`.
 //!
