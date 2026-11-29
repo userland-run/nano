@@ -46,6 +46,8 @@ int main(void) {
   T("pwritev", sc5(NR_pwritev, fd, wv, 2, 11, 0));
   T("size after pwritev", (sc2(NR_fstat, fd, st), st_size()));
   T("readv at offset", (sc3(NR_lseek, fd, 0, SEEK_SET), sc3(NR_readv, fd, iov, 2)));
+  T("readv iovcnt > IOV_MAX", sc3(NR_readv, fd, iov, 1025));
+  T("pwritev negative offset", sc5(NR_pwritev, fd, wv, 2, -1, 0));
 
   // durability calls succeed on regular files
   T("fsync", sc1(NR_fsync, fd));

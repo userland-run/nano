@@ -17,6 +17,8 @@ preadv data: yes
 pwritev: 4
 size after pwritev: 15
 readv at offset: 7
+readv iovcnt > IOV_MAX: -EINVAL
+pwritev negative offset: -EINVAL
 fsync: 0
 fdatasync: 0
 syncfs: 0

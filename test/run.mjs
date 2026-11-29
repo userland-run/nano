@@ -14,6 +14,7 @@ import { appendFileSync, readFileSync } from "fs";
 import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { MemFS } from "./memfs.mjs";
+import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -441,7 +442,7 @@ function setA0(dv, value) {
 const SYS_GETCWD = 17, SYS_MKDIRAT = 34, SYS_UNLINKAT = 35,
       SYS_FACCESSAT = 48, SYS_FCHMODAT = 53, SYS_OPENAT = 56, SYS_CLOSE = 57,
       SYS_GETDENTS64 = 61, SYS_LSEEK = 62, SYS_READ = 63,
-      SYS_WRITE = 64, SYS_PREAD64 = 67, SYS_PREADV = 69,
+      SYS_WRITE = 64, SYS_READV = 65, SYS_WRITEV = 66, SYS_PREAD64 = 67, SYS_PREADV = 69, SYS_PWRITEV = 70,
       SYS_READLINKAT = 78, SYS_NEWFSTATAT = 79, SYS_FSTAT = 80,
       SYS_UTIMENSAT = 88, SYS_RENAMEAT2 = 276, SYS_STATX = 291,
       SYS_DUP3 = 24, SYS_FCNTL = 25, SYS_CHDIR = 49, SYS_MMAP = 222;
@@ -630,17 +631,26 @@ function processFsRequest() {
       break;
     }
 
-    case SYS_PREADV: {
-      // preadv: read at explicit offset (arg2) without updating FD cursor
+    // Vectored I/O: the whole iovec array (bufPtr, arg1 = iovcnt, arg2 = offset).
+    case SYS_READV:
+    case SYS_PREADV:
+    case SYS_WRITEV:
+    case SYS_PWRITEV: {
       if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
       const fe = fdRead(dv, gfd);
+      const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
+      const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
+      // pipe write: accept and discard (this harness has no pipe buffer)
+      if (fe.fd_type === FD_TYPE_PIPE && write) { result = iovTotal(dv, ramPtr, bufPtr, arg1); break; }
       if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
-      const count = bufLen || arg1;
-      const preadOffset = arg2;  // explicit offset from preadv
-      const bufPhys = ramPtr + bufPtr;
-      const n = memfs.pread(fe.host_fd, memory, bufPhys, count, preadOffset);
-      // Do NOT update FD cursor — preadv semantics
-      result = n;
+      const desc = fdDesc(fe);
+      if (!desc) { result = -9; break; }
+      let off = positional ? arg2 : desc.offset;
+      if (write && !positional && (desc.flags & 0x400)) { const sz = memfs.lseekSize(fe.host_fd); if (sz >= 0) off = sz; }
+      result = vectoredIo(dv, ramPtr, bufPtr, arg1, off, write
+        ? (p, len, o) => memfs.pwrite(fe.host_fd, memory, p, len, o)
+        : (p, len, o) => memfs.pread(fe.host_fd, memory, p, len, o));
+      if (result > 0 && !positional) desc.offset = off + result;
       break;
     }
 

@@ -13,6 +13,7 @@
  */
 
 import { MemFS } from "./memfs.mjs";
+import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
 // ============================================================
@@ -96,6 +97,8 @@ const SYS_WRITE      = 64;
 const SYS_PPOLL      = 73;
 const SYS_PREAD64    = 67;
 const SYS_PWRITE64   = 68;
+const SYS_READV      = 65;
+const SYS_WRITEV     = 66;
 const SYS_PREADV     = 69;
 const SYS_PWRITEV    = 70;
 const SYS_READLINKAT = 78;
@@ -2764,8 +2767,38 @@ class NanoVM {
         break;
       }
 
-      case SYS_PREAD64:
-      case SYS_PREADV: {
+      // Vectored I/O: the emulator hands over the whole iovec array (bufPtr,
+      // arg1 = iovcnt, arg2 = offset; the cursor for readv/writev), so every
+      // buffer is transferred — not just the first, as before.
+      case SYS_READV:
+      case SYS_PREADV:
+      case SYS_WRITEV:
+      case SYS_PWRITEV: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        const fe = this._fdRead(dv, gfd);
+        const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
+        const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
+        if (fe.fd_type === FD_TYPE_PIPE && write && !positional) {
+          result = vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
+          break;
+        }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -9; break; }
+        if (this._isDevNull(desc.node)) { result = write ? iovTotal(dv, ramPtr, bufPtr, arg1) : 0; break; }
+        let off = positional ? arg2 : desc.offset;
+        if (write && !positional && (desc.flags & O_APPEND)) {
+          const sz = memfs.lseekSize(fe.host_fd);
+          if (sz >= 0) off = sz;
+        }
+        result = vectoredIo(dv, ramPtr, bufPtr, arg1, off, write
+          ? (p, len, o) => memfs.pwrite(fe.host_fd, this._memory, p, len, o)
+          : (p, len, o, guest) => { const n = memfs.pread(fe.host_fd, this._memory, p, len, o); if (n > 0) this._noteWrite(guest, n); return n; });
+        if (result > 0 && !positional) desc.offset = off + result;
+        break;
+      }
+
+      case SYS_PREAD64: {
         // Read at an explicit offset (arg2) without moving the fd cursor.
         if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
         const fe = this._fdRead(dv, gfd);
@@ -2783,8 +2816,7 @@ class NanoVM {
       // DB-file writes, so without these opencode's migrations fail with
       // "SQL logic error" / "Failed to execute statement". (pwritev delegates the
       // first non-empty iovec from Rust, exactly like preadv.)
-      case SYS_PWRITE64:
-      case SYS_PWRITEV: {
+      case SYS_PWRITE64: {
         if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
         const fe = this._fdRead(dv, gfd);
         if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }

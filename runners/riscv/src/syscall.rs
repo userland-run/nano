@@ -113,6 +113,8 @@ const SYS_ACCEPT4: u64 = 242;
 const ENOSYS: i64 = -38;
 const ENOMEM: i64 = -12;
 const EINTR: i64 = -4;
+const ENOTSOCK: i64 = -88;
+const ESPIPE: i64 = -29;
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
 const ENOENT: i64 = -2;
@@ -751,7 +753,11 @@ pub unsafe fn handle(vm: &mut Vm) {
             return;
         }
 
-        SYS_CLOCK_GETTIME => sys_clock_gettime(vm, a0 as i32, a1),
+        // Known clock ids: 0-9 and CLOCK_TAI (11); 10 and negatives are invalid here.
+        SYS_CLOCK_GETTIME => match a0 as i32 {
+            0..=9 | 11 => sys_clock_gettime(vm, a0 as i32, a1),
+            _ => EINVAL,
+        },
         SYS_NANOSLEEP => sys_nanosleep(vm, a0),
 
         SYS_UNAME => sys_uname(vm, a0),
@@ -764,7 +770,8 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(vm, a1 as u32, a2),
         SYS_SCHED_YIELD => 0,
 
-        SYS_GETRANDOM => sys_getrandom(vm, a0, a1 as u32),
+        // GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE; anything else is EINVAL.
+        SYS_GETRANDOM => if a2 & !7 != 0 { EINVAL } else { sys_getrandom(vm, a0, a1 as u32) },
 
         SYS_RT_SIGACTION => sys_rt_sigaction(vm, a0 as u32, a1, a2),
         SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(vm, a0 as i32, a1, a2),
@@ -772,17 +779,25 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_SIGALTSTACK => sys_sigaltstack(vm, a0, a1),
         SYS_KILL | SYS_TKILL => {
             // kill(pid, sig) / tkill(tid, sig): deliver to self (single process).
-            if a1 != 0 {
-                raise_signal(vm, a1 as u32);
+            if a1 > NSIG as u64 {
+                EINVAL
+            } else {
+                if a1 != 0 {
+                    raise_signal(vm, a1 as u32);
+                }
+                0
             }
-            0
         }
         SYS_TGKILL => {
             // tgkill(tgid, tid, sig)
-            if a2 != 0 {
-                raise_signal(vm, a2 as u32);
+            if a2 > NSIG as u64 {
+                EINVAL
+            } else {
+                if a2 != 0 {
+                    raise_signal(vm, a2 as u32);
+                }
+                0
             }
-            0
         }
 
         SYS_SET_TID_ADDRESS => {
@@ -822,7 +837,11 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_TIMES => 0,        // stub
         SYS_CLOCK_GETRES => sys_clock_getres(vm, a0 as i32, a1),
         SYS_PRCTL => 0,        // stub: always succeed
-        SYS_TIMERFD_CREATE => sys_timerfd_create(vm, a1 as i32),
+        // timerfd clocks: REALTIME, MONOTONIC, BOOTTIME (+ the _ALARM variants).
+        SYS_TIMERFD_CREATE => match a0 {
+            0 | 1 | 7 | 8 | 9 => sys_timerfd_create(vm, a1 as i32),
+            _ => EINVAL,
+        },
         SYS_TIMERFD_SETTIME => sys_timerfd_settime(vm, a0 as i32, a1 as i32, a2, a3),
         SYS_RSEQ => ENOSYS,       // not supported
 
@@ -845,7 +864,11 @@ pub unsafe fn handle(vm: &mut Vm) {
         // flush to stable storage — succeed. Without this, fsync/fdatasync fall
         // through to ENOSYS and SQLite's unix VFS reports SQLITE_IOERR_FSYNC
         // ("disk I/O error") on every commit, blocking all file-backed node:sqlite.
-        SYS_SYNC | SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => 0,
+        // MemFS is always consistent: the flushes only validate their fd.
+        SYS_SYNC => 0,
+        SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => {
+            if fd_type_of(vm, a0 as i32) == FD_TYPE_NONE { EBADF } else { 0 }
+        }
 
         // RISC-V icache flush after JIT codegen — the interpreter re-reads guest
         // memory every step, so there is no separate icache to flush. Succeed.
@@ -1261,7 +1284,51 @@ unsafe fn sys_mremap(vm: &mut Vm, old_addr: u64, old_size: u64, new_size: u64, f
 
 /// writev(fd, iov, iovcnt) - write from gather buffers
 /// struct iovec { void *iov_base; size_t iov_len; }  (16 bytes each on RV64)
+/// Linux UIO_MAXIOV: the most iovecs one vectored call may pass (EINVAL beyond).
+const IOV_MAX: u32 = 1024;
+
+#[inline(always)]
+unsafe fn fd_type_of(vm: &Vm, fd: i32) -> i32 {
+    if fd < 0 || fd >= MAX_FDS as i32 { FD_TYPE_NONE } else { vm.fd_table[fd as usize].fd_type }
+}
+
+/// Hand a whole iovec array to the host in ONE FS request (buf_ptr = the array,
+/// arg1 = iovcnt, arg2 = offset, -1 = the description's cursor), so a vectored
+/// transfer moves every buffer — not just the first, as it used to.
+unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offset: i64) -> i64 {
+    if !mem::range_ok(iov, iovcnt as u64 * 16) {
+        return EFAULT;
+    }
+    let mut i = 0u32;
+    while i < iovcnt {
+        let base = mem::read_u64(vm.ram_base, iov + (i as u64) * 16);
+        let len = mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8);
+        if len > i64::MAX as u64 {
+            return EINVAL;
+        }
+        if len > 0 && !mem::range_ok(base, len) {
+            return EFAULT;
+        }
+        i += 1;
+    }
+    vm.fs_request.syscall_nr = nr as i32;
+    vm.fs_request.fd = fd;
+    vm.fs_request.buf_ptr = iov as u32;
+    vm.fs_request.buf_len = iovcnt * 16;
+    vm.fs_request.arg1 = iovcnt as i64;
+    vm.fs_request.arg2 = offset;
+    vm.status = STATUS_FS_PENDING;
+    0 // the host fills the result
+}
+
 unsafe fn sys_writev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
+    if iovcnt > IOV_MAX {
+        return EINVAL;
+    }
+    let t = fd_type_of(vm, fd);
+    if t == FD_TYPE_FILE || t == FD_TYPE_PIPE {
+        return fs_vectored(vm, SYS_WRITEV, fd, iov, iovcnt, -1);
+    }
     let mut total: i64 = 0;
     let mut i: u32 = 0;
     while i < iovcnt {
@@ -1286,6 +1353,12 @@ unsafe fn sys_writev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
 /// readv(fd, iov, iovcnt) - read into scatter buffers
 /// struct iovec { void *iov_base; size_t iov_len; }  (16 bytes each on RV64)
 unsafe fn sys_readv(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
+    if iovcnt > IOV_MAX {
+        return EINVAL;
+    }
+    if fd_type_of(vm, fd) == FD_TYPE_FILE {
+        return fs_vectored(vm, SYS_READV, fd, iov, iovcnt, -1);
+    }
     let mut total: i64 = 0;
     let mut i: u32 = 0;
     while i < iovcnt {
@@ -1376,33 +1449,23 @@ unsafe fn sys_pwritev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32, offset: u64) 
     if fd < 0 || fd >= MAX_FDS as i32 {
         return EBADF;
     }
-    let fd_type = vm.fd_table[fd as usize].fd_type;
-
-    match fd_type {
-        FD_TYPE_FILE => {
-            let mut i: u32 = 0;
+    if iovcnt > IOV_MAX || (offset as i64) < 0 {
+        return EINVAL;
+    }
+    match vm.fd_table[fd as usize].fd_type {
+        FD_TYPE_FILE => fs_vectored(vm, SYS_PWRITEV, fd, iov, iovcnt, offset as i64),
+        FD_TYPE_DEVNULL => {
+            let mut total: i64 = 0;
+            let mut i = 0u32;
             while i < iovcnt {
-                let iov_base = mem::read_u64(vm.ram_base, iov + (i as u64) * 16);
-                let iov_len = mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8) as u32;
-                if iov_len > 0 {
-                    if !mem::range_ok(iov_base, iov_len as u64) {
-                        return EFAULT;
-                    }
-                    vm.fs_request.syscall_nr = SYS_PWRITEV as i32;
-                    vm.fs_request.fd = fd;
-                    vm.fs_request.buf_ptr = iov_base as u32;
-                    vm.fs_request.buf_len = iov_len;
-                    vm.fs_request.arg1 = iov_len as i64;
-                    vm.fs_request.arg2 = offset as i64;
-                    vm.status = STATUS_FS_PENDING;
-                    return 0; // host fills the result
-                }
+                total += mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8) as i64;
                 i += 1;
             }
-            0
+            total
         }
-        FD_TYPE_DEVNULL => 0,
-        _ => EBADF,
+        FD_TYPE_PIPE | FD_TYPE_SOCKET => ESPIPE,
+        FD_TYPE_NONE => EBADF,
+        _ => EINVAL,
     }
 }
 
@@ -1410,38 +1473,15 @@ unsafe fn sys_preadv(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32, offset: u64) -
     if fd < 0 || fd >= MAX_FDS as i32 {
         return EBADF;
     }
-    let fd_type = vm.fd_table[fd as usize].fd_type;
-
-    match fd_type {
-        FD_TYPE_FILE => {
-            // Read the first iovec entry and dispatch as FS request with explicit offset.
-            // Node.js's internalModuleReadJSON typically uses a single iovec.
-            let mut total: i64 = 0;
-            let mut cur_offset = offset;
-            let mut i: u32 = 0;
-            while i < iovcnt {
-                let iov_base = mem::read_u64(vm.ram_base, iov + (i as u64) * 16);
-                let iov_len = mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8) as u32;
-                if iov_len > 0 {
-                    if !mem::range_ok(iov_base, iov_len as u64) {
-                        return EFAULT;
-                    }
-                    // Dispatch FS request: use SYS_PREADV marker so JS host knows
-                    // to use the explicit offset and not update the FD cursor
-                    vm.fs_request.syscall_nr = SYS_PREADV as i32;
-                    vm.fs_request.fd = fd;
-                    vm.fs_request.buf_ptr = iov_base as u32;
-                    vm.fs_request.buf_len = iov_len;
-                    vm.fs_request.arg1 = iov_len as i64;
-                    vm.fs_request.arg2 = cur_offset as i64;
-                    vm.status = STATUS_FS_PENDING;
-                    return total; // host will fill result
-                }
-                i += 1;
-            }
-            total
-        }
-        _ => EBADF,
+    if iovcnt > IOV_MAX || (offset as i64) < 0 {
+        return EINVAL;
+    }
+    match vm.fd_table[fd as usize].fd_type {
+        FD_TYPE_FILE => fs_vectored(vm, SYS_PREADV, fd, iov, iovcnt, offset as i64),
+        FD_TYPE_DEVNULL => 0,
+        FD_TYPE_PIPE | FD_TYPE_SOCKET => ESPIPE,
+        FD_TYPE_NONE => EBADF,
+        _ => EINVAL,
     }
 }
 
@@ -1910,9 +1950,12 @@ unsafe fn sys_clock_getres(vm: &mut Vm, _clk_id: i32, res: u64) -> i64 {
 }
 
 unsafe fn sys_nanosleep(vm: &mut Vm, req: u64) -> i64 {
-    // Just read and ignore the timespec
-    let _secs = mem::read_u64(vm.ram_base, req);
-    let _nsecs = mem::read_u64(vm.ram_base, req + 8);
+    // Validated, then returns at once (a real host-timer park is WS-3d).
+    let secs = mem::read_u64(vm.ram_base, req) as i64;
+    let nsecs = mem::read_u64(vm.ram_base, req + 8) as i64;
+    if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
+        return EINVAL;
+    }
     0
 }
 
@@ -2676,6 +2719,10 @@ unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
 const POLLIN: u16 = 0x0001;
 
 unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
+    // nfds beyond RLIMIT_NOFILE is EINVAL — and bounds this guest-driven loop.
+    if nfds > 1024 {
+        return EINVAL;
+    }
     // Clear revents and find a stdin fd polled for POLLIN.
     let mut stdin_idx: i64 = -1;
     let mut i = 0u32;
@@ -3175,7 +3222,8 @@ unsafe fn sys_timerfd_settime(
 }
 
 unsafe fn sys_sched_getaffinity(vm: &mut Vm, cpusetsize: u32, mask: u64) -> i64 {
-    if cpusetsize == 0 || mask == 0 {
+    // Linux: the mask must hold every cpu and be a whole number of longs.
+    if cpusetsize < 8 || cpusetsize % 8 != 0 || mask == 0 {
         return EINVAL;
     }
     let size = if cpusetsize > 128 { 128 } else { cpusetsize };
@@ -3209,6 +3257,12 @@ unsafe fn find_free_fd(vm: &mut Vm) -> i32 {
         i += 1;
     }
     -24 // EMFILE
+}
+
+/// The error for a socket call on an fd that isn't a socket: EBADF if it isn't
+/// open at all, ENOTSOCK if it's open but something else.
+unsafe fn not_a_socket(vm: &Vm, fd: i32) -> i64 {
+    if fd_type_of(vm, fd) == FD_TYPE_NONE { EBADF } else { ENOTSOCK }
 }
 
 unsafe fn get_socket_slot(vm: &Vm, fd: i32) -> i32 {
@@ -3261,7 +3315,7 @@ unsafe fn sys_socket(vm: &mut Vm, domain: i32, sock_type: i32, _proto: i32) -> i
 
     // Only support SOCK_STREAM (1) and SOCK_DGRAM (2)
     if base_type != 1 && base_type != 2 {
-        return ENOSYS;
+        return EINVAL;
     }
 
     let slot = find_free_socket();
@@ -3291,7 +3345,7 @@ unsafe fn sys_socket(vm: &mut Vm, domain: i32, sock_type: i32, _proto: i32) -> i
 unsafe fn sys_bind(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3307,7 +3361,7 @@ unsafe fn sys_bind(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
 unsafe fn sys_listen(vm: &mut Vm, fd: i32, _backlog: i32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
 
     SOCKETS[slot as usize].state = SOCK_LISTENING;
@@ -3317,7 +3371,7 @@ unsafe fn sys_listen(vm: &mut Vm, fd: i32, _backlog: i32) -> i64 {
 unsafe fn sys_connect(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3368,7 +3422,7 @@ unsafe fn sys_connect(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
 unsafe fn sys_accept4(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64, flags: i32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3420,7 +3474,7 @@ unsafe fn sys_accept4(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64, flags: i32)
 unsafe fn sys_getsockname(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3441,7 +3495,7 @@ unsafe fn sys_getsockname(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64) -> i64 
 unsafe fn sys_getpeername(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3467,7 +3521,7 @@ unsafe fn sys_getpeername(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64) -> i64 
 unsafe fn sys_getsockopt(vm: &mut Vm, fd: i32, _level: i32, optname: i32, optval: u64, optlen: u64) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
 
     // SO_ERROR (4) — return 0 (no error, connection succeeded)
@@ -3493,7 +3547,7 @@ unsafe fn sys_getsockopt(vm: &mut Vm, fd: i32, _level: i32, optname: i32, optval
 unsafe fn sys_shutdown(vm: &mut Vm, fd: i32, _how: i32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     SOCKETS[slot as usize].state = SOCK_SHUTDOWN;
     // Wake epoll threads so peer sees the shutdown
@@ -3513,7 +3567,7 @@ unsafe fn sys_recvfrom(vm: &mut Vm, fd: i32, buf: u64, count: u32, _flags: i32) 
 unsafe fn sock_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
@@ -3553,7 +3607,7 @@ unsafe fn sock_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
 unsafe fn sock_write(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
     let slot = get_socket_slot(vm, fd);
     if slot < 0 {
-        return EBADF;
+        return not_a_socket(vm, fd);
     }
     let slot = slot as usize;
 
