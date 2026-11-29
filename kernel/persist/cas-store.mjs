@@ -44,6 +44,8 @@ class CasStore {
     this._ensureDir(this.root);
     this._ensureDir(this.root + "/sha256");
     this._ensureDir(this.root + "/sha512");
+    // Objects are copy-on-write; anything modifying one inside the root is EROFS.
+    this.vfs.rootMem.casRootPath = this.root;
   }
 
   _ensureDir(p) { try { this.vfs.rootMem.mkdir(p, 0o755); } catch {} }
@@ -72,7 +74,7 @@ class CasStore {
     }
     const path = this._objPath(algo, h);
     const existed = this.vfs.rootMem.resolve(path) !== null;
-    if (!existed) this.vfs.rootMem.createFile(path, bytes, 0o444);
+    if (!existed) this.vfs.rootMem.createFile(path, bytes, 0o644).cow = true;
     return { key: `${algo}/${h}`, algo, hex: h, integrity: `${algo}-${b64url(digest)}`, existed };
   }
 
@@ -88,13 +90,15 @@ class CasStore {
     const src = `${this.root}/${key}`;
     if (!this.has(key)) { const e = new Error(`CAS object ${key} not found`); e.code = "ENOENT"; throw e; }
     this._mkdirpFor(destPath);
-    const r = this.vfs.rootMem.link(src, destPath);
+    // A mode other than the object's (0o644, e.g. an executable bin) is a
+    // copy: the mode belongs to the inode, and a chmod of a link would change
+    // the shared object and every other link.
+    const own = mode != null && (mode & 0o7777) !== 0o644;
+    const r = own ? -1 : this.vfs.rootMem.link(src, destPath);
     if (r < 0) {
-      // Cross-backend or existing target → copy the bytes.
+      // A different mode, cross-backend, or an existing target: copy the bytes.
       const bytes = this.read(key);
       this.vfs.rootMem.createFile(destPath, bytes, mode ?? 0o644);
-    } else if (mode != null) {
-      this.vfs.rootMem.chmod(destPath, mode);
     }
     return destPath;
   }

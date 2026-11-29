@@ -28,6 +28,11 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   its unregister now removes the rule too.
 
 ### Fixed
+- CAS objects are copy-on-write. A write, truncate, chmod or utimes through a
+  `node_modules` hard link gives that path its own copy, and the shared object and the other
+  links stay intact. Before, patching one package's file changed it everywhere, and
+  `CasStore.link` with a mode chmodded the shared inode. Modifying an object inside the
+  store itself is EROFS, and executables are linked as copies with their own mode.
 - Spawning the kernel-applet and wasm-app tiers checked capabilities (`spawn.kernel`,
   `spawn.wasm-app`) that no profile grants. They need their engine's: `spawn.vm` and
   `spawn.wasm` (`spawnCapFor`).

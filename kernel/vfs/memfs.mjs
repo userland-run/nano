@@ -252,6 +252,33 @@ class MemFS {
 
   // --- File operations ---
 
+  /**
+   * Copy-on-write for content-addressed objects (kernel/persist/cas-store.mjs):
+   * a node marked `cow` is shared by hard links (node_modules materialized
+   * from the CAS). Modifying it through a link first gives that path a
+   * private copy, so the shared object and every other link stay intact;
+   * modifying it inside the CAS root itself is EROFS. Returns the node to
+   * modify, or a negative errno.
+   */
+  _writable(L) {
+    const node = L.node;
+    if (!node || !node.cow) return node;
+    // The store's root (CasStore sets casRootPath; a restored snapshot keeps
+    // the default) holds the objects themselves: those never change.
+    const root = this.casRootPath ?? "/.cas";
+    const where = this._pathOf(L.dir);
+    if (where === root || where.startsWith(root + "/")) return -ERRNO.EROFS;
+    const copy = new FSNode(L.name, L.dir, node.mode, this);
+    copy.data = node.data ? new Uint8Array(node.data) : new Uint8Array(0);
+    copy.size = node.size;
+    if (node.mtime != null) copy.mtime = node.mtime;
+    if (node.mtimeNsec) copy.mtimeNsec = node.mtimeNsec;
+    if (node.atime != null) { copy.atime = node.atime; copy.atimeNsec = node.atimeNsec; }
+    L.dir.children.set(L.name, copy);
+    node.nlink = Math.max(1, node.nlink - 1);
+    return copy;
+  }
+
   open(path, flags, mode) {
     // O_CREAT|O_EXCL never follows a final symlink (it's EEXIST); O_NOFOLLOW
     // makes a final symlink ELOOP.
@@ -282,6 +309,13 @@ class MemFS {
     }
 
     if ((flags & O_DIRECTORY) && !node.isDir) return ENOTDIR;
+
+    // Writing (or truncating) a shared CAS object through a link: a private copy.
+    if (node.cow && ((flags & 3) !== 0 || (flags & O_TRUNC))) {
+      const w = this._writable({ node, dir: L.dir, name: L.name });
+      if (typeof w === "number") return w;
+      node = w;
+    }
 
     // Write access, O_CREAT or O_TRUNC on a directory is EISDIR (Linux).
     if (node.isDir && ((flags & 3) !== 0 || (flags & (O_CREAT | O_TRUNC)))) return EISDIR;
@@ -745,8 +779,9 @@ class MemFS {
   }
 
   chmod(path, mode) {
-    const L = this.lookup(path, true);
+    let L = this.lookup(path, true);
     if (typeof L === "number") return L;
+    { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     if (!L.node) return ENOENT;
     L.node.mode = (L.node.mode & ~0o7777) | (mode & 0o7777);
     this._notify(path, "change");
@@ -755,8 +790,9 @@ class MemFS {
 
   /** Set mtime (seconds since epoch); an atime never set keeps reading as it. */
   utimes(path, mtimeSec) {
-    const L = this.lookup(path, true);
+    let L = this.lookup(path, true);
     if (typeof L === "number") return L;
+    { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     if (!L.node) return ENOENT;
     L.node.mtime = mtimeSec;
     this._notify(path, "change");
@@ -771,8 +807,9 @@ class MemFS {
    * its current value. Returns 0 or a negative errno.
    */
   utimens(path, atime, mtime, follow = true) {
-    const L = this.lookup(path, follow);
+    let L = this.lookup(path, follow);
     if (typeof L === "number") return L;
+    { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     const node = L.node;
     if (!node) return ENOENT;
     if (atime == null && mtime == null) return 0;
@@ -813,8 +850,9 @@ class MemFS {
   }
 
   truncate(path, length) {
-    const L = this.lookup(path, true);
+    let L = this.lookup(path, true);
     if (typeof L === "number") return L;
+    { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     if (!L.node) return ENOENT;
     return this._truncateNode(L.node, length);
   }
@@ -851,6 +889,7 @@ class MemFS {
         if (node.atimeNsec) entry.atimeNsec = node.atimeNsec;
       }
       if (first && node.data) entry.data = node.data.slice();
+      if (node.cow) entry.cow = true;
       if (node.target !== null) entry.target = node.target;
       nodes.push(entry);
       if (first && node.children) {
@@ -884,6 +923,7 @@ class MemFS {
       }
       if (entry.data) node.data = new Uint8Array(entry.data);
       if (entry.target !== undefined) node.target = entry.target;
+      if (entry.cow) node.cow = true;
       if (node.isDir) node.children = new Map();
       byId.set(entry.id, node);
       if (entry.id > maxIno) maxIno = entry.id;

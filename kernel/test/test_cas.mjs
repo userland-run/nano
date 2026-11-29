@@ -28,6 +28,36 @@ await test("CAS put is content-addressed + immutable + idempotent", async () => 
   assert(c.key !== a.key, "different content → different key");
 });
 
+await test("CAS objects are copy-on-write through their links; the store itself is read-only", async () => {
+  const k = new Kernel();
+  const m = k.vfs.rootMem;
+  const obj = await k.cas.put(text("shared"));
+  k.cas.link(obj.key, "/nm/a/index.js");
+  k.cas.link(obj.key, "/nm/b/index.js");
+  const read = (p) => new TextDecoder().decode(m.resolve(p).data);
+  // A write through link a (open O_WRONLY|O_TRUNC) gives a its own copy.
+  const fd = m.open("/nm/a/index.js", 0x1 | 0x200, 0);
+  assert(fd >= 0, `open for write (${fd})`);
+  m.writeFrom(fd, text("patched"), 0);
+  m.close(fd);
+  assertEqual(read("/nm/a/index.js"), "patched", "link a changed");
+  assertEqual(read("/nm/b/index.js"), "shared", "link b untouched");
+  assertEqual(new TextDecoder().decode(k.cas.read(obj.key)), "shared", "the object untouched");
+  // chmod through a link doesn't reach the object's inode.
+  assertEqual(m.chmod("/nm/b/index.js", 0o600), 0, "chmod a link");
+  assertEqual(m.resolve(`/.cas/${obj.key}`).mode & 0o777, 0o644, "the object's mode unchanged");
+  // Inside the store: EROFS.
+  assert(m.open(`/.cas/${obj.key}`, 0x1, 0) < 0, "writing an object in the store fails");
+  assertEqual(m.truncate(`/.cas/${obj.key}`, 0), -30, "truncating one is EROFS");
+  // An executable is a copy with its own mode.
+  k.cas.link(obj.key, "/nm/bin/tool", 0o755);
+  assertEqual(m.resolve("/nm/bin/tool").mode & 0o777, 0o755, "bin mode");
+  assert(m.resolve("/nm/bin/tool") !== m.resolve(`/.cas/${obj.key}`), "bin is its own inode");
+  // A snapshot keeps the copy-on-write marking.
+  const restored = m.constructor.deserialize(m.serialize());
+  assert(restored.resolve(`/.cas/${obj.key}`).cow, "cow survives serialize/deserialize");
+});
+
 await test("CAS verifies npm integrity on write", async () => {
   const k = new Kernel();
   // Correct integrity for "data" (sha256) — computed by putting once.
