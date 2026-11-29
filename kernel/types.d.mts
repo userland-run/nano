@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+//
 // kernel/types.d.mts — shared protocol IDL for the Kernel (spec UL-SPEC/nodert,
 // Appendix A). Consumed by kernel/*.mjs via JSDoc, by the SDK vendor mirror,
 // and by nano/nodert (TypeScript) as the single source of interface truth.
@@ -23,7 +27,7 @@ export interface Capabilities {
     /** May reach the in-page LLM bridge (nanoinfer.internal). Default false. */
     llm?: boolean;
   };
-  spawn: { node: boolean; vm: boolean; boa: boolean };
+  spawn: { node: boolean; vm: boolean; boa: boolean; wasm: boolean };
   /** Kernel Service ids, e.g. ["swc", "duckdb"]. */
   services: string[];
   env: "none" | "inherit" | Record<string, string>;
@@ -90,22 +94,33 @@ export type BusEvent =
   | { ev: "child-exit"; pid: number; exitCode: number | null; signal: string | null }
   | { ev: "sock-data"; sock: number; data: ArrayBuffer }
   | { ev: "listening"; pid: number; port: number }
+  /** A loopback client connected to a port the process listens on. */
+  | { ev: "connection"; port: number; readPipe: number; writePipe: number; remotePort: number }
   | { ev: "wake"; token: number };
 
-/** Sync-plane SAB channel layout (plan-defined; spec Appendix C).
- *  i32 status @0 · u16 op @4 · u16 flags @6 · u32 seq @8 ·
- *  u32 payloadLen @12 · u32 chunkOff @16 · payload window @64. */
-export declare const SYNC_STATUS: {
+/** Sync-plane SAB channel status word (the runtime value is `ST`, exported by
+ *  kernel/bus/sab-channel.mjs and the kernel index; spec Appendix C). Header:
+ *  i32 status @0 · u16 op @4 · u16 flags @6 · u32 seq @8 · u32 payloadLen @12 ·
+ *  u32 chunkOff @16 · u32 jsonLen @20 · u32 blobLen @24 · u32 heartbeat @28 ·
+ *  payload window @64 (SYNC_HEADER). */
+export interface SyncStatus {
   IDLE: 0;
   REQUEST: 1;
   RESPONSE: 2;
   RESPONSE_CHUNK: 3;
   ERROR: 4;
-};
+  REQUEST_CHUNK: 5;
+}
 
 export interface KernelOptions {
   /** Mount table; default single { "/": { backend: "mem" } }. */
   mounts?: Record<string, { backend: "mem" | "opfs" | "cas"; key?: string }>;
   /** Root capability profile for the embedder context. */
   caps?: Partial<Capabilities>;
+  /** Command basename → tier pins for the spawn router (§12.1). */
+  routing?: Record<string, string>;
+  /** Options for the content-addressed package store (persist/cas-store.mjs). */
+  cas?: Record<string, unknown>;
+  /** Sync-plane payload window in bytes per channel (default SYNC_WINDOW, 256 KiB). */
+  window?: number;
 }

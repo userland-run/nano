@@ -216,12 +216,14 @@ class NanoVM {
 
   /**
    * Create a new NanoVM instance.
-   * @param {Object} opts
-   * @param {number} opts.ramMB - RAM size in megabytes (default 512)
-   * @param {string} opts.wasm - URL to the nano.wasm file
-   * @param {string} [opts.busyboxUrl] - URL to busybox ELF (if not bundled)
-   * @param {string} [opts.nodeUrl] - URL to node ELF (if not bundled)
+   * @param {Object} [opts]
+   * @param {number} [opts.ramMB=512] - guest RAM in megabytes (at least the wasm's initial memory, 192)
+   * @param {string|ArrayBuffer|Uint8Array} [opts.wasm="/nano.wasm"] - nano.wasm: a URL, or its bytes
+   * @param {string} [opts.busyboxUrl] - URL to a busybox ELF (if not bundled)
+   * @param {string} [opts.nodeUrl] - URL to a node ELF (if not bundled)
    * @param {string|ArrayBuffer|Uint8Array} [opts.boaWasm] - boa.wasm for the scripting layer (lazy)
+   * @param {import("../../../kernel/kernel.mjs").Kernel} [opts.kernel] - share an existing Kernel (else a private one)
+   * @returns {Promise<NanoVM>}
    */
   static async create(opts = {}) {
     const vm = new NanoVM();
@@ -497,6 +499,12 @@ class NanoVM {
   // Public API — File operations
   // ============================================================
 
+  /**
+   * Create (or replace) a file in the VFS, creating missing parent directories.
+   * @param {string} path - absolute guest path
+   * @param {Uint8Array|string} content - bytes, or a string (UTF-8)
+   * @param {number} [mode=0o644] - permission bits, e.g. 0o755 for an executable
+   */
   addFile(path, content, mode) {
     this._memfs.createFile(path, content, mode);
   }
@@ -556,12 +564,22 @@ class NanoVM {
     }
   }
 
+  /**
+   * A file's contents as UTF-8 text.
+   * @param {string} path
+   * @returns {string|null} null when the path is not a regular file
+   */
   readFileString(path) {
     const node = this._memfs.resolve(path);
     if (!node || !node.isFile) return null;
     return new TextDecoder().decode(node.data || new Uint8Array(0));
   }
 
+  /**
+   * The entries of a directory.
+   * @param {string} path
+   * @returns {{ name: string, type: "dir"|"file"|"symlink", size: number }[] | null} null when not a directory
+   */
   listDir(path) {
     const node = this._memfs.resolve(path);
     if (!node || !node.isDir) return null;
@@ -576,6 +594,11 @@ class NanoVM {
     return entries;
   }
 
+  /**
+   * Extract a .tar.gz (or plain .tar) archive into the VFS root.
+   * @param {ArrayBuffer|Uint8Array} buffer
+   * @returns {Promise<void>}
+   */
   async loadTarGz(buffer) {
     await this._memfs.loadTarGz(buffer);
   }
@@ -735,6 +758,7 @@ class NanoVM {
       // A command the kernel routes to another tier (e.g. a wasm-app) runs
       // with the SCRIPT's capabilities, not the VM's (the bridge has already
       // checked spawn for that tier). VM commands run as the trusted guest.
+      /** @param {string} command @param {{ caps?: object }} [opts] */
       run: (command, { caps } = {}) => {
         const argv = String(command).trim().split(/\s+/);
         const foreign = caps ? vm._routeForeign(argv) : null;
@@ -1077,6 +1101,7 @@ class NanoVM {
     X.term_feed(this._termScratch, bytes.length);
   }
 
+  /** Release the VM: exits its kernel process and drops the wasm instance. */
   destroy() {
     if (this._kernel && this._process) {
       this._kernel.proc.exit(this._process.pid, 0);
@@ -1315,6 +1340,11 @@ class NanoVM {
     }
   }
 
+  /**
+   * Capture the VM (registers, heap/mmap and stack RAM, VFS, sockets) for
+   * restoreAndRun() or serializeSnapshot().
+   * @returns {object} an opaque snapshot record
+   */
   snapshot() {
     const dv = new DataView(this._memory.buffer);
     const v = this._vmPtr;

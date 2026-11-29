@@ -10,7 +10,8 @@ ESBUILD="${ESBUILD:-esbuild}"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 rc=0
-for entry in kernel/index.mjs runners/riscv/host/nanovm.mjs runners/node/src/host/runtime.mjs runners/wasm/src/wasm-runtime.mjs runners/boa/host/boa.mjs; do
+# The npm package entry points (package.json "exports").
+for entry in kernel/index.mjs runners/riscv/host/nanovm.mjs runners/node/src/index.mjs runners/wasm/src/index.mjs runners/boa/host/boa.mjs; do
   if "$ESBUILD" "$entry" --bundle --platform=browser --format=esm --outfile="$out/bundle.js" --log-level=error; then
     echo "ok: $entry"
   else

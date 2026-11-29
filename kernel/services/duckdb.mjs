@@ -17,6 +17,11 @@
 // Node built-ins through a computed specifier: bundlers leave it alone (it
 // only runs under Node), so a browser build doesn't try to resolve "node:*".
 const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
+/**
+ * @param {{ backend?: { connect(path: string): any } }} [opts] - an injected
+ *   SQL backend (DuckDB-wasm via loadDuckDbWasmBackend); default: the host's
+ *   node:sqlite under Node, the mini smoke evaluator elsewhere
+ */
 function createDuckDbService({ backend } = {}) {
   /** @type {Map<any, any>} sessionHandle → connection */
   const connections = new Map();

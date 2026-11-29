@@ -21,7 +21,13 @@ export {
 } from "./services/index.mjs";
 export { stripTypes } from "./services/type-strip.mjs";
 export { BusClient } from "./bus/client.mjs";
-export { SyncCaller } from "./bus/sab-channel.mjs";
+export { SyncCaller, SabChannel, SYNC_WINDOW, SYNC_HEADER, ST } from "./bus/sab-channel.mjs";
+export { MemFS, FSNode } from "./vfs/memfs.mjs";
+export { KernelVfs } from "./vfs/vfs.mjs";
+export { SpawnRouter } from "./proc/router.mjs";
+export { normalizeCaps, capsIsSubset, capsSubsetViolation, capsIntersect, checkCap, inScopes } from "./caps/caps.mjs";
+export * as capProfiles from "./caps/profiles.mjs";
+export { isNode, spawnWorker, workerContext, createModuleUrl, supportsBlobUrls, requireSharedMemory } from "./platform.mjs";
 export { ERRNO, ERRNO_NAMES, KernelError } from "./errno.mjs";
 export {
   PROTOCOL_MAJOR,
@@ -31,3 +37,16 @@ export {
   OP_NAMES,
   opNamespace,
 } from "./bus/opcodes.mjs";
+
+// The protocol IDL types (types.d.mts), re-exported for TypeScript consumers.
+/** @typedef {import("./types.d.mts").Capabilities} Capabilities */
+/** @typedef {import("./types.d.mts").Process} Process */
+/** @typedef {import("./types.d.mts").ProcessKind} ProcessKind */
+/** @typedef {import("./types.d.mts").ProcessState} ProcessState */
+/** @typedef {import("./types.d.mts").KernelOptions} KernelOptions */
+/** @typedef {import("./types.d.mts").KernelErrorJSON} KernelErrorJSON */
+/** @typedef {import("./types.d.mts").BusHello} BusHello */
+/** @typedef {import("./types.d.mts").BusRequest} BusRequest */
+/** @typedef {import("./types.d.mts").BusResponse} BusResponse */
+/** @typedef {import("./types.d.mts").BusEvent} BusEvent */
+/** @typedef {import("./types.d.mts").SyncStatus} SyncStatus */

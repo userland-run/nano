@@ -49,6 +49,35 @@ node test/run.mjs runners/riscv/images/busybox --cmd echo "Hello from RISC-V"
 node test/run.mjs runners/riscv/images/node --cmd node -e "console.log(process.arch)"
 ```
 
+## Embedding: the npm package
+
+The repo is the npm package **`@userland-run/nano`**: ESM with TypeScript declarations, Node.js 20+
+or a cross-origin-isolated browser ([browser support](docs/browser-support.md)). It is first
+published with the next release; until then `npm pack` builds the same tarball, and
+`npm run check:package` checks it the way a consumer sees it.
+
+| Import | Contents |
+|---|---|
+| `@userland-run/nano` | `NanoVM`, the RISC-V emulator host, plus `MemFS` and snapshot (de)serialization |
+| `@userland-run/nano/kernel` | the shared kernel: `Kernel`, VFS, bus, capabilities, services; the IDL types |
+| `@userland-run/nano/runners/node` | `runNode`: Node.js programs on the host JS engine |
+| `@userland-run/nano/runners/wasm` | `runWasm`: wasm32-wasip1 programs |
+| `@userland-run/nano/boa` | `BoaRuntime`: sandboxed JavaScript |
+| `@userland-run/nano/wasm/{nano.wasm,boa.wasm,nano-syscalls.json}` | the runtimes and the syscall manifest |
+
+```js
+import { readFileSync } from "node:fs";
+import { NanoVM } from "@userland-run/nano";
+
+const wasm = readFileSync(new URL(import.meta.resolve("@userland-run/nano/wasm/nano.wasm")));
+const vm = await NanoVM.create({ wasm });
+vm.addFile("/bin/busybox", readFileSync("busybox"), 0o755); // guest images aren't in the package
+const { exitCode, stdout } = await vm.run("echo hello");
+```
+
+The guest images (BusyBox, the Node.js ELF) are not in the package: take them from a
+[release](https://github.com/userland-run/nano/releases) or install apps from the catalog.
+
 ## Architecture
 
 NanoVM follows Fabrice Bellard's approach to high-performance WASM interpreters:

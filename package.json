@@ -1,0 +1,88 @@
+{
+  "name": "@userland-run/nano",
+  "version": "0.3.0",
+  "description": "NanoVM \u2014 a RISC-V Linux userland emulator, a host-engine Node.js runtime, a WASI runner and a sandboxed JS engine for the browser (userland.run)",
+  "type": "module",
+  "license": "AGPL-3.0-only OR LicenseRef-UEL",
+  "homepage": "https://userland.run",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/userland-run/nano.git"
+  },
+  "bugs": {
+    "url": "https://github.com/userland-run/nano/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/runners/riscv/host/nanovm.d.mts",
+      "default": "./runners/riscv/host/nanovm.mjs"
+    },
+    "./kernel": {
+      "types": "./types/kernel/index.d.mts",
+      "default": "./kernel/index.mjs"
+    },
+    "./runners/node": {
+      "types": "./types/runners/node/src/index.d.mts",
+      "default": "./runners/node/src/index.mjs"
+    },
+    "./runners/wasm": {
+      "types": "./types/runners/wasm/src/index.d.mts",
+      "default": "./runners/wasm/src/index.mjs"
+    },
+    "./boa": {
+      "types": "./types/runners/boa/host/boa.d.mts",
+      "default": "./runners/boa/host/boa.mjs"
+    },
+    "./wasm/nano.wasm": "./wasm/nano.wasm",
+    "./wasm/boa.wasm": "./wasm/boa.wasm",
+    "./wasm/nano-syscalls.json": "./wasm/nano-syscalls.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "kernel/",
+    "!kernel/test/",
+    "runners/riscv/host/",
+    "runners/node/src/",
+    "runners/node/fixtures/generated/",
+    "runners/node/vendor/node-lib/",
+    "runners/node/vendor/es-module-lexer/",
+    "runners/wasm/src/",
+    "runners/boa/host/",
+    "wasm/nano.wasm",
+    "wasm/boa.wasm",
+    "wasm/nano-syscalls.json",
+    "types/",
+    "LICENSE",
+    "LICENSE.md",
+    "NOTICE",
+    "README.md"
+  ],
+  "sideEffects": true,
+  "keywords": [
+    "riscv",
+    "emulator",
+    "wasm",
+    "wasi",
+    "linux",
+    "busybox",
+    "nodejs",
+    "browser",
+    "sandbox"
+  ],
+  "scripts": {
+    "types": "bash tools/gen-types.sh",
+    "prepack": "bash tools/gen-types.sh",
+    "check:package": "node tools/check-package.mjs"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.2",
+    "publint": "0.3.12",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "fflate": "0.8.2"
+  }
+}

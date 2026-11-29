@@ -274,6 +274,7 @@ export class BoaRuntime {
     );
   }
 
+  /** @param {any} source @param {{ maxHeapBytes?: number }} [opts] */
   async _init(source, { maxHeapBytes } = {}) {
     const bytes = await resolveWasmBytes(source);
     const rt = this;

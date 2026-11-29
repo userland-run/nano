@@ -17,6 +17,7 @@
 
 import { ERRNO, KernelError } from "../errno.mjs";
 
+/** @param {{ backend?: any }} [opts] - an injected bundler backend */
 function createRspackService({ backend } = {}) {
   return {
     id: "rspack",

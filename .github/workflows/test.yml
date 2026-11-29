@@ -157,6 +157,31 @@ jobs:
           ESBUILD: ${{ runner.temp }}/esb/node_modules/.bin/esbuild
         run: bash tools/check-browser-bundle.sh
 
+  # The npm package @userland-run/nano as a consumer sees it: pack, publint,
+  # attw, a strict TypeScript consumer (test/package/consumer.mts) and a Node
+  # import smoke that runs node, boa and the VM from the installed tarball.
+  package:
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wasm
+          path: wasm
+      # The package ships the slim release runtime (no trace feature).
+      - name: Use the release runtime as wasm/nano.wasm
+        run: cp wasm/nano.min.wasm wasm/nano.wasm
+      - name: Install the pinned tooling (typescript, publint, attw)
+        run: npm ci --ignore-scripts
+      - name: Package check
+        run: node tools/check-package.mjs
+
   # Nightly: the JS fuzz smoke at 50x with a fresh seed per run. A failure
   # prints the exact `--seed/--case` repro; add it as a regression test.
   fuzz-nightly:
