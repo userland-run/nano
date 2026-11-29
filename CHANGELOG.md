@@ -10,6 +10,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 ### Added
 - npm package `@userland-run/nano`: `NanoVM` plus `./kernel`, `./runners/node`,
   `./runners/wasm`, `./boa` and `./wasm/*`. It ships TypeScript declarations generated from
@@ -163,7 +165,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 - First release: an RV64GC Linux userland emulator compiled to WebAssembly. It runs BusyBox
   and Node.js in the browser, with an in-memory filesystem and snapshots.
 
-[Unreleased]: https://github.com/userland-run/nano/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/userland-run/nano/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/userland-run/nano/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/userland-run/nano/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/userland-run/nano/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/userland-run/nano/compare/v0.2.0...v0.2.1

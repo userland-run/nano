@@ -52,8 +52,14 @@ node test/run.mjs runners/riscv/images/node --cmd node -e "console.log(process.a
 ## Embedding: the npm package
 
 The repo is the npm package **`@userland-run/nano`**: ESM with TypeScript declarations, Node.js 20+
-or a cross-origin-isolated browser ([browser support](docs/browser-support.md)). It is first
-published with the next release; until then `npm pack` builds the same tarball, and
+or a cross-origin-isolated browser ([browser support](docs/browser-support.md)). Each
+[release](https://github.com/userland-run/nano/releases) attaches the package tarball:
+
+```bash
+npm install https://github.com/userland-run/nano/releases/download/v0.4.0/userland-run-nano-0.4.0.tgz
+```
+
+(npm registry publishing follows.) `npm pack` builds the same tarball from a checkout, and
 `npm run check:package` checks it the way a consumer sees it.
 
 | Import | Contents |

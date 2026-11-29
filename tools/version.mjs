@@ -40,6 +40,13 @@ const SOURCES = [
     set: (s, v) => s.replace(/^(  "version": ")[^"]+(")/m, `$1${v}$2`),
   },
   {
+    // Generated (tools/gen-syscalls-json.mjs) but tracked: its nano_version
+    // must match, or the manifest check fails the release.
+    file: "wasm/nano-syscalls.json",
+    get: (s) => JSON.parse(s).nano_version,
+    set: (s, v) => s.replace(/("nano_version":\s*")[^"]+(")/, `$1${v}$2`),
+  },
+  {
     file: "package-lock.json",
     get: (s) => { const j = JSON.parse(s); return j.version === j.packages?.[""]?.version ? j.version : `${j.version} / ${j.packages?.[""]?.version}`; },
     set: (s, v) => { const j = JSON.parse(s); j.version = v; j.packages[""].version = v; return JSON.stringify(j, null, 2) + "\n"; },
