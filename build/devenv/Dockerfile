@@ -7,7 +7,7 @@
 # ============================================================
 # Stage 1: musl cross-toolchain (reuses node-riscv approach)
 # ============================================================
-FROM ubuntu:24.04 AS toolchain
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS toolchain
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -15,7 +15,10 @@ RUN apt-get update && apt-get install -y \
     build-essential git wget xz-utils rsync python3 texinfo bison flex \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 https://github.com/richfelker/musl-cross-make.git /mcm
+# musl-cross-make pinned to a commit (its HEAD moves).
+RUN git init -q /mcm && cd /mcm \
+    && git remote add origin https://github.com/richfelker/musl-cross-make.git \
+    && git fetch -q --depth 1 origin 5e8042e63de29f8473fc3b0b831a587ba284e1a8 && git checkout -q FETCH_HEAD
 
 WORKDIR /mcm
 
@@ -33,6 +36,7 @@ RUN make -j$(nproc) install OUTPUT=/opt/cross
 # Install Linux kernel headers into cross sysroot
 WORKDIR /tmp
 RUN wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.68.tar.xz \
+    && echo "283ff410e3f352ceed161ae30c0020301326059db03e86efcb384d46ac5840e2  linux-6.6.68.tar.xz" | sha256sum -c - \
     && tar xf linux-6.6.68.tar.xz \
     && cd linux-6.6.68 \
     && make ARCH=riscv headers_install INSTALL_HDR_PATH=/opt/cross/riscv64-linux-musl/usr \
@@ -41,7 +45,7 @@ RUN wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.68.tar.xz \
 # ============================================================
 # Stage 2: Build Node.js WITH npm (static RISC-V ELF)
 # ============================================================
-FROM ubuntu:24.04 AS node-builder
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS node-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -54,6 +58,7 @@ ENV PATH="$PATH:/opt/cross/bin"
 
 WORKDIR /build
 RUN wget -q https://nodejs.org/dist/v25.4.0/node-v25.4.0.tar.xz \
+    && echo "04e365aadcd7bf4cf1a6001723ea41035bfb118d78f8a8ee2054b37fc5cb67d6  node-v25.4.0.tar.xz" | sha256sum -c - \
     && tar xf node-v25.4.0.tar.xz \
     && rm node-v25.4.0.tar.xz
 
@@ -88,7 +93,7 @@ RUN riscv64-linux-musl-strip out/Release/node
 # ============================================================
 # Stage 3: Cross-compile esbuild (Go -> RISC-V)
 # ============================================================
-FROM golang:1.23 AS esbuild-builder
+FROM golang:1.23@sha256:60deed95d3888cc5e4d9ff8a10c54e5edc008c6ae3fba6187be6fb592e19e8c0 AS esbuild-builder
 
 RUN git clone --depth 1 --branch v0.25.0 https://github.com/evanw/esbuild.git /esbuild
 
@@ -102,7 +107,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 \
 # is included for completeness but can be skipped initially.
 # Rspack requires NanoVM dlopen support (Tier 3).
 # ============================================================
-FROM ubuntu:24.04 AS rspack-builder
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS rspack-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -116,7 +121,7 @@ RUN mkdir -p /out && \
 # ============================================================
 # Stage 5: Assemble devenv with HOST Node.js (install pure-JS tools)
 # ============================================================
-FROM node:22 AS packager
+FROM node:22@sha256:7c400d78797d8cbe3f6bb21d2227b86af4cd24b0014cc9f62ff989cc16de988e AS packager
 
 # Create clean prefix structure
 RUN mkdir -p /devenv/usr/local/bin \
@@ -135,14 +140,15 @@ COPY --from=node-builder /build/node-v25.4.0/deps/npm /devenv/usr/local/lib/node
 ENV NPM_CONFIG_PREFIX=/devenv/usr/local
 
 # Install tools one group at a time for better caching
-RUN npm install -g pnpm@latest
-RUN npm install -g typescript@latest
-RUN npm install -g tsx@latest
-RUN npm install -g eslint@latest
-RUN npm install -g prettier@latest
-RUN npm install -g vitest@latest
-RUN npm install -g @rsbuild/core@latest || echo "rsbuild install skipped"
-RUN npm install -g @anthropic-ai/claude-code@latest || echo "claude-code install skipped"
+# Pinned versions (2026-11-29). TypeScript stays on 6.x: 7.x is the Go-native
+# compiler, which the RISC-V Node.js in the VM can't run.
+RUN npm install -g pnpm@12.23.0
+RUN npm install -g typescript@6.0.3
+RUN npm install -g tsx@4.23.15
+RUN npm install -g eslint@10.16.0
+RUN npm install -g prettier@3.10.1
+RUN npm install -g vitest@5.1.2
+RUN npm install -g @rsbuild/core@2.3.5 || echo "rsbuild install skipped"
 
 # Replace esbuild's platform-specific binary with our RISC-V cross-compiled one
 # esbuild npm package tries to use a platform-specific optional dependency;
@@ -207,18 +213,13 @@ RUN cat > /devenv/usr/local/bin/rsbuild <<'SCRIPT'
 exec /usr/local/bin/node /usr/local/lib/node_modules/@rsbuild/core/bin/rsbuild.js "$@"
 SCRIPT
 
-RUN cat > /devenv/usr/local/bin/claude <<'SCRIPT'
-#!/bin/sh
-exec /usr/local/bin/node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js "$@"
-SCRIPT
-
 # Make all wrapper scripts executable
 RUN chmod +x /devenv/usr/local/bin/*
 
 # ============================================================
 # Stage 6: Package as compressed tarball
 # ============================================================
-FROM ubuntu:24.04 AS archiver
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS archiver
 
 COPY --from=packager /devenv /devenv
 

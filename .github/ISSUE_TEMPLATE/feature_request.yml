@@ -1,0 +1,14 @@
+name: Feature request
+description: A syscall, builtin, API or tool NanoVM should support
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need and the program or workflow that needs it
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today (an ENOSYS, an error, a missing API)

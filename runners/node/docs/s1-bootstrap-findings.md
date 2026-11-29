@@ -1,5 +1,8 @@
 # Spike S1 — Binding Tracer Bootstrap: Findings
 
+> Historical design record for nodert's bootstrap. The spike's tracer
+> (`runners/node/spike/s1-tracer.mjs`) was removed after v0.4.0; it is in the git history.
+
 **Risk addressed:** R1 (bootstrap fails / silently misbehaves on guessed binding surfaces).
 **Method:** boot the vendored Node v25.4.0 `lib/` on the host engine (Node 24, no VM) with a
 Proxy-based `internalBinding` registry that records every `(binding, property)` access and answers

@@ -1,0 +1,35 @@
+name: Bug report
+description: Something behaves differently from Linux, Node.js or WASI, or the host crashes
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The smallest program or command that shows it, and how you ran it (test/run.mjs, NanoVM.run, the SDK, the terminal)
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release, or `git rev-parse --short HEAD`; for nano.wasm, what `uname -v` prints in the guest
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Tier
+      options: [riscv (RISC-V emulator), node (nodert), wasm (wasm32-wasip1), boa (scripting), kernel, not sure]
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Node.js version, or the browser and its version

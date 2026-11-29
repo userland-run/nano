@@ -3,7 +3,7 @@
 # Usage: bash build.sh
 
 # Stage 1: Build musl cross-toolchain from source (~10 min)
-FROM ubuntu:24.04 AS toolchain
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS toolchain
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -19,7 +19,10 @@ RUN apt-get update && apt-get install -y \
     flex \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 https://github.com/richfelker/musl-cross-make.git /mcm
+# musl-cross-make pinned to a commit (its HEAD moves).
+RUN git init -q /mcm && cd /mcm \
+    && git remote add origin https://github.com/richfelker/musl-cross-make.git \
+    && git fetch -q --depth 1 origin 5e8042e63de29f8473fc3b0b831a587ba284e1a8 && git checkout -q FETCH_HEAD
 
 WORKDIR /mcm
 
@@ -38,7 +41,7 @@ RUN printf '%s\n' \
 RUN make -j$(nproc) install OUTPUT=/opt/cross
 
 # Stage 2: Build Node.js (~30-40 min)
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -61,6 +64,7 @@ ENV PATH="$PATH:/opt/cross/bin"
 # finds them at <sysroot>/usr/include/linux/*
 WORKDIR /tmp
 RUN wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.68.tar.xz \
+    && echo "283ff410e3f352ceed161ae30c0020301326059db03e86efcb384d46ac5840e2  linux-6.6.68.tar.xz" | sha256sum -c - \
     && tar xf linux-6.6.68.tar.xz \
     && cd linux-6.6.68 \
     && make ARCH=riscv headers_install INSTALL_HDR_PATH=/opt/cross/riscv64-linux-musl/usr \
@@ -69,6 +73,7 @@ RUN wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.68.tar.xz \
 # Download Node.js v25.4.0 source
 WORKDIR /build
 RUN wget -q https://nodejs.org/dist/v25.4.0/node-v25.4.0.tar.xz \
+    && echo "04e365aadcd7bf4cf1a6001723ea41035bfb118d78f8a8ee2054b37fc5cb67d6  node-v25.4.0.tar.xz" | sha256sum -c - \
     && tar xf node-v25.4.0.tar.xz \
     && rm node-v25.4.0.tar.xz
 

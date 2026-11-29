@@ -10,6 +10,21 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Changed
+- The devenv and node-riscv images pin every input:
+  - base images by digest
+  - the Node.js and Linux source tarballs by sha256
+  - musl-cross-make by commit
+  - the devenv npm tools by version; TypeScript stays on 6.x, since 7.x is native and can't
+    run in the guest
+- Issue and pull-request templates and CODEOWNERS.
+
+### Removed
+- `@anthropic-ai/claude-code` from the devenv image.
+- Dead files: the nodert bootstrap spike's tracer (its findings moved to
+  `runners/node/docs/`), `test/find_*.py`, `test/serve.py`, `test/test.html` (superseded by
+  the browser e2e) and `.gitkeep` placeholders.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
