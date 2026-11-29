@@ -206,6 +206,8 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "nodert upstream-verbatim" node "$NODERT_DIR/test/upstream.mjs"
     # M1 net loopback + http server/client (§11)
     run_suite "nodert net+http" node "$NODERT_DIR/test/net-http.mjs"
+    # Outbound http(s) through the kernel fetch bridge (stubbed host fetch); honest tls/dns/dgram
+    run_suite "nodert outbound" node "$NODERT_DIR/test/outbound.mjs"
     run_suite "nodert SIGKILL across tiers" node "$PROJECT_ROOT/integration/signals-across-tiers.mjs"
     run_suite "node → wasm cross-tier" node "$PROJECT_ROOT/integration/node-spawns-wasm.mjs"
     run_suite "CAS ↔ nodert" node "$PROJECT_ROOT/integration/cas-nodert.mjs"

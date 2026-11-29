@@ -18,7 +18,10 @@ Format: `id | area | nodert behavior | reference behavior | rationale | spec | t
 | DIV-URL-M0 | `require("url")` | host WHATWG URL/URLSearchParams + lean helpers | upstream `lib/url.js` | upstream url needs the ada `url` binding (M2); host URL is WHATWG-standard | §8.4 |
 | DIV-RSPACK | `rspack` service | ERR_NODE_HOST_UNSUPPORTED | native bundler | No browser-wasm build of Rspack exists; use the VM or esbuild-wasm | §13 |
 | DIV-NET-M0 | `net` | nodert loopback sockets (Kernel pipes) | upstream lib/net.js (tcp_wrap) | M1; loopback-only, upstream net.js needs tcp_wrap/LibuvStreamWrap | §11 |
-| DIV-HTTP-M0 | `http` | lean HTTP/1.1 over net | upstream lib/http.js (llhttp) | M1; Content-Length bodies, no chunked-request parsing yet | §11 |
+| DIV-HTTP-M0 | `http`, `https` | lean HTTP/1.1: over the net loopback to a loopback host, through the kernel fetch bridge (the host's fetch) to any other host | upstream lib/http.js (llhttp) over tcp_wrap / TLS | M1; Content-Length bodies, no chunked-request parsing yet. A custom Agent's `createConnection` (npm's agents) isn't used: requests leave through the bridge | §11 |
+| DIV-TLS-RAW | `tls` | `tls.connect` to a loopback host is plain net; to any other host it fails with ERR_NODE_HOST_UNSUPPORTED | a TLS socket | no OpenSSL / raw sockets in a worker; https and fetch reach outside hosts through the bridge | §11 |
+| DIV-DNS | `dns` | localhost and IP literals resolve locally; other names are ENOTFOUND | the system resolver | no resolver in a worker; the bridge resolves host names host-side | §11 |
+| DIV-DGRAM | `dgram` | sockets bind, but a send fails with ERR_NODE_HOST_UNSUPPORTED (callback or `'error'` listener; dropped with neither) | UDP | no UDP egress from a worker | §11 |
 | DIV-CRYPTO-M0 | `crypto` | sha256/sha1 + hmac + random | full node:crypto (BoringSSL) | M1 subset; legacy ciphers/DH/scrypt need BoringSSL-wasm | §8.8 |
 | WASM-TERM | wasip1 apps | no termios / raw-mode TUI | native TTY | wasip1 has no termios; line-oriented tools only | wasm-tier T3 |
 | WASM-SIGNAL | wasip1 apps | kill always terminates | signal delivery | wasip1 has no signals; SIGTERM/SIGKILL both teardown | wasm-tier T4 |

@@ -46,6 +46,16 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
     sandbox scope; a top-level `var` stays local (DIV-VM-CONTEXT)
   - `process.stdin` reads the process's stdin pipe
   - `spawnSync` / `execFileSync` `input` reaches node, wasm and kernel-applet children
+  - `http.request` / `https.request` / `get` to an outside host go through the kernel fetch
+    bridge (the host's `fetch`, under the process's fetch policy), binary bodies included.
+    They used to reach the in-kernel loopback and fail with ECONNREFUSED. A loopback host
+    still uses the net loopback. `https` defaults to `https:` / 443; URL objects and the
+    `(url, options, cb)` form work; responses support `pipe` / `resume`.
+  - honest errors instead of fakes:
+    - `tls.connect` to an outside host fails with ERR_NODE_HOST_UNSUPPORTED (DIV-TLS-RAW)
+    - `dns` answers localhost and IP literals, and ENOTFOUND for other names, which used
+      to be echoed back as their own "address" (DIV-DNS)
+    - a `dgram` send reports that UDP isn't available (DIV-DGRAM)
 - Bus protocol 1.1: `fs.fstat` (stat an open fd, even after an unlink) and `fs.copyfile`
   (with `COPYFILE_EXCL`) answer now; they returned ENOSYS. The opcodes that still have no
   handler are marked reserved.

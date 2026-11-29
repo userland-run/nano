@@ -369,6 +369,10 @@
     ],
     "kernel/test_tar": [
       "kernel.vfs.link"
+    ],
+    "nodert outbound": [
+      "nodert.http",
+      "nodert.net"
     ]
   },
   "unmapped": {

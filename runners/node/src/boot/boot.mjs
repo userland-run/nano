@@ -436,6 +436,14 @@ async function boot(ctx) {
   // — no loopback proxy needed — and its outbound fetch reaches the model.
   // Streaming-capable: the Response body is a ReadableStream fed from the bridge
   // (SSE token streaming works). ref/unref keeps the loop alive across the call.
+  /** The kernel fetch bridge, for http(s).request to outside hosts. */
+  function fetchBridgeClient() {
+    return {
+      open: (args) => busAsync.call("net.fetch_open", args),
+      read: (streamId) => busAsync.call("net.fetch_read", { streamId, len: 1 << 16 }),
+    };
+  }
+
   function installFetch() {
     const enc = new TextEncoder(), dec = new TextDecoder();
     globalThis.fetch = async (input, init = {}) => {
@@ -631,15 +639,29 @@ async function boot(ctx) {
       case "child_process": case "node:child_process": return () => makeChildProcess();
       case "crypto": case "node:crypto": return () => makeCrypto(Buffer);
       case "net": case "node:net": return () => makeNet({ sync, busAsync, Buffer, EventEmitter: requireModule("events"), setImmediate: globalThis.setImmediate });
-      case "http": case "node:http": return () => makeHttp({ net: requireModule("net"), EventEmitter: requireModule("events"), Buffer });
+      case "http": case "node:http": return () => makeHttp({ net: requireModule("net"), EventEmitter: requireModule("events"), Buffer, bridge: fetchBridgeClient() });
       // tls: the upstream node:tls throws assertCrypto() without an OpenSSL
       // build. Locally, a server listens plain HTTP and real outbound TLS is
       // done host-side (the /dev/__net__ / fetch bridge), so treat TLS as net
       // and stub the rest — enough to LOAD and start a server.
       case "tls": case "node:tls": return () => {
         const net = requireModule("net");
+        // A loopback peer is a guest server (plain); an outside host needs a
+        // real TLS socket, which nodert doesn't have: say so instead of
+        // reaching the kernel loopback and getting ECONNREFUSED.
+        const connect = (...a) => {
+          const o = typeof a[0] === "object" && a[0] ? a[0] : { port: a[0], host: typeof a[1] === "string" ? a[1] : undefined };
+          const host = String(o.host ?? o.servername ?? "localhost");
+          if (/^(localhost|127(?:\.\d{1,3}){3}|::1|0\.0\.0\.0)$/i.test(host)) return net.connect(...a);
+          const EE = requireModule("events");
+          const sock = new EE();
+          sock.destroy = () => sock; sock.end = () => sock; sock.write = () => false; sock.setTimeout = () => sock;
+          sock.setNoDelay = () => sock; sock.setKeepAlive = () => sock; sock.ref = () => sock; sock.unref = () => sock;
+          queueMicrotask(() => sock.emit("error", Object.assign(new Error(`tls.connect to ${host}: raw TLS sockets aren't available on nodert; https.request and fetch reach outside hosts through the host's fetch bridge`), { code: "ERR_NODE_HOST_UNSUPPORTED" })));
+          return sock;
+        };
         return {
-          connect: (...a) => net.connect(...a),
+          connect,
           createServer: (opts, listener) => net.createServer(typeof opts === "function" ? opts : listener),
           TLSSocket: net.Socket, Server: net.Server,
           createSecureContext: () => ({}), createSecurePair: () => ({}),
@@ -652,8 +674,8 @@ async function boot(ctx) {
       // https: the local server is HTTP; outbound HTTPS is host-side. Delegate
       // to the lean http module + no-op TLS.
       case "https": case "node:https": return () => {
-        const http = requireModule("http");
-        return { ...http, createServer: (opts, l) => http.createServer(typeof opts === "function" ? opts : l), request: (...a) => http.request(...a), get: (...a) => http.get(...a), Agent: http.Agent ?? class {}, globalAgent: {} };
+        const https = makeHttp({ net: requireModule("net"), EventEmitter: requireModule("events"), Buffer, bridge: fetchBridgeClient(), defaultProtocol: "https:" });
+        return { ...https, createServer: (opts, l) => https.createServer(typeof opts === "function" ? opts : l), Agent: https.Agent ?? class {}, globalAgent: {} };
       };
       // http2: not supported (no binding); present-but-throws-on-use so servers
       // that probe/import it fall back to HTTP/1.1 rather than fail at load
@@ -662,27 +684,42 @@ async function boot(ctx) {
         const nope = () => { throw Object.assign(new Error("http2 is not supported on nodert; use HTTP/1.1"), { code: "ERR_NODE_HOST_UNSUPPORTED" }); };
         return { constants: {}, createServer: nope, createSecureServer: nope, connect: nope, getDefaultSettings: () => ({}), getPackedSettings: () => Buffer.alloc(0), getUnpackedSettings: () => ({}), sensitiveHeaders: Symbol.for("nodejs.http2.sensitiveHeaders") };
       };
-      // dns: no cares_wrap binding — and none needed (the server binds 127.0.0.1;
-      // outbound host resolution happens host-side at the fetch bridge). Resolve
-      // localhost locally; echo other hosts back.
+      // dns: no cares_wrap binding, and no resolver: outbound host names are
+      // resolved host-side, at the fetch bridge. localhost and IP literals
+      // answer locally; any other name is ENOTFOUND (it used to be echoed back
+      // as its own "address").
       case "dns": case "node:dns": return () => {
+        const ipFamily = (h) => (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) ? 4 : /^[0-9a-f:]+$/i.test(h) && h.includes(":") ? 6 : 0);
+        const notFound = (syscall, h) => Object.assign(new Error(`${syscall} ENOTFOUND ${h} (nodert has no DNS resolver; http(s) and fetch to a host name resolve it host-side)`), { code: "ENOTFOUND", errno: -3008, syscall, hostname: h });
         const lookup = (hostname, options, cb) => {
           const callback = typeof options === "function" ? options : cb;
-          const h = String(hostname); const addr = h === "localhost" ? "127.0.0.1" : h;
-          queueMicrotask(() => callback?.(null, addr, addr.includes(":") ? 6 : 4));
+          const opts = typeof options === "object" && options ? options : {};
+          const h = String(hostname);
+          const addr = h === "localhost" ? "127.0.0.1" : ipFamily(h) ? h : null;
+          queueMicrotask(() => {
+            if (!addr) return callback?.(notFound("getaddrinfo", h));
+            const family = ipFamily(addr);
+            if (opts.all) callback?.(null, [{ address: addr, family }]);
+            else callback?.(null, addr, family);
+          });
         };
+        const resolveCb = (syscall) => (h, t, cb) => {
+          const callback = typeof t === "function" ? t : cb;
+          queueMicrotask(() => (ipFamily(String(h)) ? callback?.(null, [String(h)]) : callback?.(notFound(syscall, String(h)))));
+        };
+        const resolveP = (syscall) => async (h) => { if (ipFamily(String(h))) return [String(h)]; throw notFound(syscall, String(h)); };
         const promises = {
-          lookup: (h, o) => new Promise((res, rej) => lookup(h, o, (e, address, family) => e ? rej(e) : res({ address, family }))),
-          resolve: async (h) => [h], resolve4: async (h) => [h], resolve6: async (h) => [h],
-          getServers: () => [], setServers: () => {}, reverse: async (ip) => [ip],
+          lookup: (h, o) => new Promise((res, rej) => lookup(h, o, (e, address, family) => e ? rej(e) : res(Array.isArray(address) ? address : { address, family }))),
+          resolve: resolveP("queryA"), resolve4: resolveP("queryA"), resolve6: resolveP("queryAaaa"),
+          getServers: () => [], setServers: () => {}, reverse: async (ip) => { throw notFound("getHostByAddr", ip); },
         };
         return {
           lookup, promises,
           lookupService: (a, p, cb) => queueMicrotask(() => cb?.(null, a, p)),
-          resolve: (h, t, cb) => queueMicrotask(() => (typeof t === "function" ? t : cb)?.(null, [h])),
-          resolve4: (h, cb) => queueMicrotask(() => cb?.(null, [h])),
-          resolve6: (h, cb) => queueMicrotask(() => cb?.(null, [h])),
-          reverse: (ip, cb) => queueMicrotask(() => cb?.(null, [ip])),
+          resolve: resolveCb("queryA"),
+          resolve4: resolveCb("queryA"),
+          resolve6: resolveCb("queryAaaa"),
+          reverse: (ip, cb) => queueMicrotask(() => cb?.(notFound("getHostByAddr", ip))),
           getServers: () => [], setServers: () => {}, setDefaultResultOrder: () => {}, getDefaultResultOrder: () => "verbatim",
           Resolver: class { constructor() {} setServers() {} resolve() {} },
           ADDRCONFIG: 0, V4MAPPED: 0, ALL: 0,
@@ -695,7 +732,15 @@ async function boot(ctx) {
         const EE = requireModule("events");
         class Socket extends EE {
           bind(...a) { const cb = a.find((x) => typeof x === "function"); queueMicrotask(() => { this.emit("listening"); cb?.(); }); return this; }
-          send(...a) { const cb = a.find((x) => typeof x === "function"); queueMicrotask(() => cb?.(null)); return this; }
+          // No UDP egress: a send fails, through its callback or an 'error'
+          // listener. With neither the datagram is dropped, as UDP may, instead
+          // of crashing the process on an unhandled 'error'.
+          send(...a) {
+            const cb = a.find((x) => typeof x === "function");
+            const err = Object.assign(new Error("dgram: UDP isn't available on nodert"), { code: "ERR_NODE_HOST_UNSUPPORTED" });
+            queueMicrotask(() => { if (cb) cb(err); else if (this.listenerCount("error")) this.emit("error", err); });
+            return this;
+          }
           close(cb) { queueMicrotask(() => { this.emit("close"); cb?.(); }); return this; }
           address() { return { address: "0.0.0.0", family: "IPv4", port: 0 }; }
           setBroadcast() {} setMulticastTTL() {} setMulticastLoopback() {} setMulticastInterface() {}
