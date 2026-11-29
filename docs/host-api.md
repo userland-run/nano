@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-82 exports, from `runners/riscv/src/*.rs`.
+80 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -52,8 +52,6 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_bundled_busybox_size` | `() -> i32` | — |
 | `vm_bundled_devenv_ptr` | `() -> i32` | — |
 | `vm_bundled_devenv_size` | `() -> i32` | — |
-| `vm_bundled_elf_ptr` | `() -> i32` | — |
-| `vm_bundled_elf_size` | `() -> i32` | — |
 | `vm_bundled_node_ptr` | `() -> i32` | — |
 | `vm_bundled_node_size` | `() -> i32` | — |
 | `vm_close_connection` | `(_vm_ptr: u32, conn_id: i32)` | Close a virtual connection (both sides). |

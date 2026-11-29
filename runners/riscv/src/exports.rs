@@ -384,17 +384,6 @@ pub extern "C" fn vm_bundled_node_size() -> i32 {
     NODE_DATA.len() as i32
 }
 
-// Generic ELF (legacy — points to busybox if available, else empty)
-#[no_mangle]
-pub extern "C" fn vm_bundled_elf_ptr() -> i32 {
-    BUSYBOX_DATA.as_ptr() as i32
-}
-
-#[no_mangle]
-pub extern "C" fn vm_bundled_elf_size() -> i32 {
-    BUSYBOX_DATA.len() as i32
-}
-
 // ---------- Bundled devenv ----------
 // Complete JS dev environment (Node+npm, esbuild, TS, ESLint, Prettier, etc.)
 // embedded as a compressed tarball. Only included with `--features devenv`.

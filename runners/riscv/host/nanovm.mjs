@@ -487,15 +487,6 @@ class NanoVM {
       this._nodeElf = await this._gunzip(compressed);
     }
 
-    // Generic bundled ELF (fallback for both — also gzip-compressed)
-    const elfPtr = typeof X.vm_bundled_elf_ptr === "function" ? X.vm_bundled_elf_ptr() : 0;
-    const elfSize = typeof X.vm_bundled_elf_size === "function" ? X.vm_bundled_elf_size() : 0;
-    if (elfPtr > 0 && elfSize > 0) {
-      const compressed = new Uint8Array(this._memory.buffer, elfPtr, elfSize).slice();
-      const elfBytes = await this._gunzip(compressed);
-      if (!this._busyboxElf) this._busyboxElf = elfBytes;
-      if (!this._nodeElf) this._nodeElf = elfBytes;
-    }
   }
 
   // ============================================================
