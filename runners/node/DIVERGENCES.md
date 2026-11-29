@@ -9,9 +9,6 @@ Format: `id | area | nodert behavior | reference behavior | rationale | spec | t
 | id | area | nodert | reference | rationale | spec |
 |---|---|---|---|---|---|
 | DIV-001 | process.platform/arch | `linux` / `x64` | VM: `linux` / `riscv64` | Max ecosystem compatibility; packages special-case linux/x64 | §8.3 |
-| DIV-FS-STREAMS | `fs.createReadStream`/`createWriteStream` | not implemented (TypeError) | Readable/Writable file streams | lean fs (DIV-FS-M0) has no stream layer yet; WS-5 "fs streams, FileHandle" | §8.5 |
-| DIV-UTIL-DEEPEQUAL | `util.isDeepStrictEqual` | throws (upstream comparisons needs per-thread process bindings) | structural deep equality | upstream internal/util/comparisons loads internal/process/per_thread, whose binding nodert lacks; WS-5 | §8.4 |
-| DIV-ZLIB-ASYNC | `zlib.gzip(buf, cb)` & other callback/stream APIs | throws | async zlib | only the *Sync API is backed by the kernel zlib service; WS-5 "async zlib + constants" | §8.8 |
 | DIV-BUF-M0 | `Buffer` | nodert lean Buffer (host-native primitives) | upstream `lib/buffer.js` | M0 lean bring-up; upgraded to upstream buffer.js in M1 (needs streams/blob closure) | §8 |
 | DIV-CONSOLE-M0 | `console` | lean formatter, no color | upstream `lib/internal/console/*` | M0; upgraded when Writable streams land (M1) | §8.6 |
 | DIV-FS-M0 | `fs` | nodert bus-backed fs module | upstream `lib/fs.js` | M0 covers sync+promises+callbacks; upstream fs.js + streams in M1 | §8.5 |

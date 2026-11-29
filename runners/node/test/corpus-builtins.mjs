@@ -60,9 +60,23 @@ export const BUILTINS = [
   fs("callback API", `const f=require("fs");
     f.writeFile("c.txt","cb", (e) => { f.readFile("c.txt","utf8",(e2,d)=>{ console.log(e, e2, d);
       f.stat("nope",(e3)=>console.log(e3.code)); }); });`),
-  { ...fs("streams: write then read", ""), div: "DIV-FS-STREAMS", src: `const f=require("fs");
+  fs("streams: write then read", `const f=require("fs");
     const w=f.createWriteStream("st.txt"); w.write("line1\\n"); w.end("line2\\n");
-    w.on("finish",()=>{ let s=""; f.createReadStream("st.txt",{encoding:"utf8"}).on("data",d=>s+=d).on("end",()=>console.log(JSON.stringify(s))); });` },
+    w.on("finish",()=>{ let s=""; f.createReadStream("st.txt",{encoding:"utf8"}).on("data",d=>s+=d).on("end",()=>console.log(JSON.stringify(s))); });`),
+  fs("streams: pipe, start/end, events", `const f=require("fs"); f.writeFileSync("src.txt","0123456789".repeat(1000));
+    const ev=[]; const r=f.createReadStream("src.txt"), w=f.createWriteStream("dst.txt");
+    w.on("open",fd=>ev.push("w-open:"+typeof fd)); w.on("ready",()=>ev.push("w-ready")); w.on("close",()=>{ ev.push("w-close");
+      console.log(f.readFileSync("dst.txt","utf8")===f.readFileSync("src.txt","utf8"), w.bytesWritten, ev.join(","));
+      let part=""; f.createReadStream("src.txt",{start:5,end:14,encoding:"utf8"}).on("data",d=>part+=d).on("end",()=>console.log(part)); });
+    r.pipe(w);`),
+  fs("FileHandle: open/write/read/stat/close", `const f=require("fs");
+    (async()=>{ const h=await f.promises.open("h.txt","w+"); await h.write("hello filehandle"); const s=await h.stat();
+      const b=Buffer.alloc(5); const {bytesRead}=await h.read(b,0,5,6); await h.close();
+      console.log(s.size, bytesRead, b.toString(), await f.promises.readFile("h.txt","utf8")); })();`),
+  fs("opendir + cpSync -r", `const f=require("fs"); f.mkdirSync("tree/sub",{recursive:true}); f.writeFileSync("tree/a","1"); f.writeFileSync("tree/sub/b","2");
+    (async()=>{ const names=[]; for await (const d of await f.promises.opendir("tree")) names.push(d.name+(d.isDirectory()?"/":""));
+      f.cpSync("tree","copy",{recursive:true});
+      console.log(names.sort().join(","), f.readFileSync("copy/sub/b","utf8"), f.readdirSync("copy").sort().join(",")); })();`),
   fs("mkdtemp prefix", `const f=require("fs"),p=require("path"); const d=f.mkdtempSync("tmp-");
     console.log(p.basename(d).startsWith("tmp-"), p.basename(d).length, f.statSync(d).isDirectory());`),
 
@@ -92,8 +106,7 @@ export const BUILTINS = [
   pure("util.format specifiers", `const u=require("util"); console.log(u.format("%s|%d|%i|%f|%j|%%|%s", "a", 42.9, 42.9, "1.5", {k:[1]}, 7n));`),
   pure("util.promisify / callbackify", `const u=require("util");
     const f=(x,cb)=>cb(null,x*2); u.promisify(f)(21).then(v=>{ console.log(v); u.callbackify(async (y)=>y+1)(1,(e,r)=>console.log(e,r)); });`),
-  pure("util.isDeepStrictEqual", `const u=require("util"); console.log(u.isDeepStrictEqual({a:[1,{b:2}]},{a:[1,{b:2}]}), u.isDeepStrictEqual([1],["1"]), u.isDeepStrictEqual(new Map([[1,{}]]), new Map([[1,{}]])));`,
-    { div: "DIV-UTIL-DEEPEQUAL" }),
+  pure("util.isDeepStrictEqual", `const u=require("util"); console.log(u.isDeepStrictEqual({a:[1,{b:2}]},{a:[1,{b:2}]}), u.isDeepStrictEqual([1],["1"]), u.isDeepStrictEqual(new Map([[1,{}]]), new Map([[1,{}]])));`),
   pure("util.types / inherits", `const u=require("util"); function A(){} function B(){} u.inherits(B,A);
     console.log(u.types.isDate(new Date()), u.types.isRegExp(/x/), u.types.isPromise(Promise.resolve()), u.types.isUint8Array(Buffer.alloc(1)), new B() instanceof A, B.super_===A);`),
   pure("events: once / prepend / counts / error", `const E=require("events"); const e=new E(); const log=[];
@@ -115,7 +128,13 @@ export const BUILTINS = [
   pure("zlib: sync round trips", `const z=require("zlib"); const s=Buffer.from("hello ".repeat(100));
     console.log(z.gunzipSync(z.gzipSync(s)).equals(s), z.inflateSync(z.deflateSync(s)).toString().length, z.inflateRawSync(z.deflateRawSync(s)).length);`),
   pure("zlib: callback API", `const z=require("zlib"); const s=Buffer.from("hello ".repeat(100));
-    z.gzip(s,(e,g)=>z.gunzip(g,(e2,r)=>console.log(e,e2,r.length)));`, { div: "DIV-ZLIB-ASYNC" }),
+    z.gzip(s,(e,g)=>z.gunzip(g,(e2,r)=>console.log(e,e2,r.length)));`),
+  pure("zlib: promisify, unzip, streams, constants, crc32", `const z=require("zlib"),u=require("util"),{Readable}=require("stream");
+    const s=Buffer.from("stream me ".repeat(500));
+    (async()=>{ const g=await u.promisify(z.deflate)(s); console.log(z.unzipSync(g).equals(s), z.unzipSync(z.gzipSync(s)).length);
+      const out=[]; Readable.from([s.subarray(0,100), s.subarray(100)]).pipe(z.createGzip()).pipe(z.createGunzip()).on("data",c=>out.push(c)).on("end",()=>{
+        console.log(Buffer.concat(out).equals(s), z.constants.Z_BEST_COMPRESSION, z.Z_OK, z.crc32("hello"), z.crc32(Buffer.from("world"), 1));
+        z.gunzip(Buffer.from("not gzip"), (e)=>console.log(e instanceof Error)); }); })();`),
   pure("crypto: random shapes", `const c=require("crypto"); console.log(c.randomBytes(16).length, /^[0-9a-f-]{36}$/.test(c.randomUUID()), typeof c.randomInt(10), c.createHash("sha256").update("a").update("b").digest("hex"));`),
   // (setTimeout(0) vs setImmediate order in the main module is unspecified in
   // Node itself; the ordering harness covers the deterministic cases.)

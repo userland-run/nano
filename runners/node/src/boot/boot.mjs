@@ -591,7 +591,7 @@ async function boot(ctx) {
   // the factories only run at require-time, after everything is initialized.
   function shimFactory(norm) {
     switch (norm) {
-      case "fs": return () => makeFsModule({ internalBinding, sync, busAsync, Buffer, EventEmitter: requireModule("events"), cwd: () => globalThis.process?.cwd?.() ?? init.cwd ?? "/" });
+      case "fs": return () => makeFsModule({ internalBinding, sync, busAsync, Buffer, EventEmitter: requireModule("events"), cwd: () => globalThis.process?.cwd?.() ?? init.cwd ?? "/", requireStream: () => requireModule("stream") });
       // fs/promises → the lean fs shim's promise API (avoids the upstream
       // internal/fs/watchers chain, which needs an fs_event_wrap binding).
       case "fs/promises": case "node:fs/promises": return () => requireModule("fs").promises;
@@ -752,13 +752,74 @@ async function boot(ctx) {
       return Buffer.from(r.data ?? r.result);
     };
     const mk = (m) => (buf) => call(m, buf);
-    return {
-      gzipSync: mk("gzip"), gunzipSync: mk("gunzip"),
-      deflateSync: mk("deflate"), inflateSync: mk("inflate"),
-      deflateRawSync: mk("deflateRaw"), inflateRawSync: mk("inflateRaw"),
-      brotliCompressSync: mk("brotliCompress"), brotliDecompressSync: mk("brotliDecompress"),
-      constants: {},
+    // unzip: gzip or zlib-wrapped deflate, by header.
+    const unzipSync = (buf) => {
+      const b = typeof buf === "string" ? Buffer.from(buf) : buf;
+      return b[0] === 0x1f && b[1] === 0x8b ? call("gunzip", b) : call("inflate", b);
     };
+    const syncOps = {
+      gzip: mk("gzip"), gunzip: mk("gunzip"), deflate: mk("deflate"), inflate: mk("inflate"),
+      deflateRaw: mk("deflateRaw"), inflateRaw: mk("inflateRaw"), unzip: unzipSync,
+      brotliCompress: mk("brotliCompress"), brotliDecompress: mk("brotliDecompress"),
+    };
+    // Callback forms (v1.0 WS-5: DIV-ZLIB-ASYNC) complete asynchronously like
+    // Node's (a macrotask), errors as the callback's first argument;
+    // util.promisify works on them. Streams buffer their input and transform it
+    // on flush (the kernel service works on whole buffers).
+    const later = globalThis.setImmediate ?? ((f) => queueMicrotask(f));
+    const cbOp = (fn) => (buf, opts, cb) => {
+      const callback = typeof opts === "function" ? opts : cb;
+      if (typeof callback !== "function") throw new TypeError('The "callback" argument must be of type function');
+      later(() => { let r; try { r = fn(buf); } catch (e) { callback(e); return; } callback(null, r); });
+    };
+    const streamOp = (fn) => (opts) => {
+      const { Transform } = requireModule("stream");
+      const chunks = [];
+      return new Transform({
+        ...(opts && typeof opts.highWaterMark === "number" ? { highWaterMark: opts.highWaterMark } : {}),
+        transform(chunk, enc, done) { chunks.push(typeof chunk === "string" ? Buffer.from(chunk, enc) : chunk); done(); },
+        flush(done) { try { done(null, fn(Buffer.concat(chunks))); } catch (e) { done(e); } },
+      });
+    };
+    const constants = {
+      Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
+      Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3,
+      Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+      Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
+      DEFLATE: 1, INFLATE: 2, GZIP: 3, GUNZIP: 4, DEFLATERAW: 5, INFLATERAW: 6, UNZIP: 7,
+      BROTLI_DECODE: 8, BROTLI_ENCODE: 9,
+      Z_MIN_WINDOWBITS: 8, Z_MAX_WINDOWBITS: 15, Z_DEFAULT_WINDOWBITS: 15,
+      Z_MIN_CHUNK: 64, Z_MAX_CHUNK: Infinity, Z_DEFAULT_CHUNK: 16384,
+      Z_MIN_MEMLEVEL: 1, Z_MAX_MEMLEVEL: 9, Z_DEFAULT_MEMLEVEL: 8,
+      Z_MIN_LEVEL: -1, Z_MAX_LEVEL: 9, Z_DEFAULT_LEVEL: -1,
+      BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2,
+      BROTLI_PARAM_MODE: 0, BROTLI_MODE_GENERIC: 0, BROTLI_MODE_TEXT: 1, BROTLI_MODE_FONT: 2,
+      BROTLI_PARAM_QUALITY: 1, BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11, BROTLI_DEFAULT_QUALITY: 11,
+      BROTLI_PARAM_LGWIN: 2, BROTLI_MIN_WINDOW_BITS: 10, BROTLI_MAX_WINDOW_BITS: 24, BROTLI_DEFAULT_WINDOW: 22,
+      BROTLI_PARAM_SIZE_HINT: 5,
+    };
+    let crcTable = null;
+    const crc32 = (data, value = 0) => {
+      if (!crcTable) {
+        crcTable = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c >>> 0; }
+      }
+      const b = typeof data === "string" ? Buffer.from(data) : data;
+      let c = (value ^ 0xffffffff) >>> 0;
+      for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const api = { constants, crc32 };
+    const cap = (n) => n[0].toUpperCase() + n.slice(1);
+    for (const [name, fn] of Object.entries(syncOps)) {
+      api[name + "Sync"] = fn;
+      api[name] = cbOp(fn);
+      api["create" + cap(name)] = streamOp(fn);
+    }
+    // Node also exposes the zlib codes on the module itself.
+    for (const k of Object.keys(constants)) if (k.startsWith("Z_")) api[k] = constants[k];
+    return api;
   }
 
   // node:sqlite mapped onto the DuckDB Kernel Service + sqlite core extension.

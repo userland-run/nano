@@ -117,7 +117,11 @@ function createBindings(ctx) {
     }),
 
     // --- process methods over the bus / host ---
-    process_methods: () => ({
+    // hrtimeBuffer is upstream's shared out-parameter: hrtime() fills
+    // [sec >> 32, sec & 0xffffffff, nsec]; hrtimeBigInt() writes the bigint
+    // into its first 8 bytes (internal/process/per_thread reads both views).
+    process_methods: () => (({ hrtimeBuffer, hrBig }) => ({
+      hrtimeBuffer,
       cwd: () => hostState.cwd(),
       chdir: (d) => hostState.chdir(d),
       umask: () => 0o22,
@@ -127,15 +131,21 @@ function createBindings(ctx) {
       memoryUsage: () => new Float64Array(5),
       resourceUsage: () => new Float64Array(16),
       cpuUsage: () => new Float64Array(2),
-      hrtime: () => {},
-      hrtimeBigInt: () => hostState.hrtimeBigInt(),
+      hrtime: () => {
+        const t = BigInt(hostState.hrtimeBigInt());
+        const sec = t / 1000000000n;
+        hrtimeBuffer[0] = Number(sec >> 32n);
+        hrtimeBuffer[1] = Number(sec & 0xffffffffn);
+        hrtimeBuffer[2] = Number(t % 1000000000n);
+      },
+      hrtimeBigInt: () => { hrBig[0] = BigInt(hostState.hrtimeBigInt()); return hrBig[0]; },
       kill: (pid, sig) => hostState.kill(pid, sig),
       _debugProcess: () => {}, _debugEnd: () => {},
       reallyExit: (code) => hostState.exit(code),
       exitCodes: { kNoFailure: 0, kGenericUserError: 1, kInternalJSParseError: 3 },
       loadEnvFile: () => {},
       patchProcessObject: () => {},
-    }),
+    }))((() => { const hrtimeBuffer = new Uint32Array(4); return { hrtimeBuffer, hrBig: new BigUint64Array(hrtimeBuffer.buffer, 0, 1) }; })()),
     credentials: () => ({
       getuid: () => 0, geteuid: () => 0, getgid: () => 0, getegid: () => 0,
       getgroups: () => [0], safeGetenv: (k) => hostState.env()[k],

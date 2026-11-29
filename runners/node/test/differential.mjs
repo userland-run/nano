@@ -130,7 +130,12 @@ for (const entry of CORPUS) {
   const want = oracle(entry);
   const outOk = got.stdout === want.stdout;
   const exitOk = got.exit === want.exit && got.exit === (entry.exit ?? got.exit);
-  if (outOk && exitOk) {
+  if (outOk && exitOk && entry.div) {
+    // A registered divergence that no longer diverges is stale: drop the
+    // entry's div tag and its row in runners/node/DIVERGENCES.md.
+    failed++;
+    console.error(`  STALE: ${entry.name} matches now — remove div ${entry.div} (corpus + DIVERGENCES.md)`);
+  } else if (outOk && exitOk) {
     passed++;
     console.log(`  PASS: ${entry.name}`);
   } else if (entry.div) {

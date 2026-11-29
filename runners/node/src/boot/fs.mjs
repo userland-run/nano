@@ -43,7 +43,7 @@ function resolvePath(cwd, p) {
   return "/" + parts.join("/");
 }
 
-function makeFsModule({ sync: rawSync, busAsync, Buffer, EventEmitter, cwd = () => "/" }) {
+function makeFsModule({ sync: rawSync, busAsync, Buffer, EventEmitter, cwd = () => "/", requireStream = null }) {
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   // Every bus call made here resolves relative paths against the process cwd
@@ -307,7 +307,181 @@ function makeFsModule({ sync: rawSync, busAsync, Buffer, EventEmitter, cwd = () 
     queueMicrotask(() => { try { const v = fn(...args); callback(null, v); } catch (e) { callback(e); } });
   };
 
+  // ---- streams, FileHandle, Dir, cp (v1.0 WS-5: DIV-FS-STREAMS) ----
+  // Built on upstream `stream` (running verbatim) over the sync fd ops above.
+  const stream = () => {
+    if (!requireStream) throw nodeError("ERR_NODERT_UNSUPPORTED", "stream");
+    return requireStream();
+  };
+  const toBuf = (chunk, encoding) => (typeof chunk === "string" ? Buffer.from(chunk, encoding || "utf8") : Buffer.from(chunk.buffer ?? chunk, chunk.byteOffset ?? 0, chunk.byteLength ?? chunk.length));
+
+  let ReadStreamClass = null, WriteStreamClass = null;
+  function streamClasses() {
+    if (ReadStreamClass) return;
+    const { Readable, Writable } = stream();
+    ReadStreamClass = class ReadStream extends Readable {
+      constructor(path, options) {
+        const o = typeof options === "string" ? { encoding: options } : { ...(options || {}) };
+        super({ highWaterMark: o.highWaterMark ?? 64 * 1024, encoding: o.encoding, emitClose: o.emitClose !== false, autoDestroy: true });
+        this.path = path == null ? undefined : String(path);
+        this.fd = o.fd ?? null;
+        this.flags = o.flags ?? "r";
+        this.mode = o.mode ?? 0o666;
+        this.start = o.start;
+        this.end = o.end ?? Infinity;
+        this.pos = o.start;
+        this.bytesRead = 0;
+        this.autoClose = o.autoClose !== false;
+        if (this.start !== undefined && this.start > this.end) throw nodeError("ERR_OUT_OF_RANGE", "createReadStream");
+      }
+      get pending() { return this.fd === null; }
+      _construct(cb) {
+        if (this.fd !== null) { queueMicrotask(() => { this.emit("open", this.fd); this.emit("ready"); }); return cb(); }
+        try { this.fd = openSync(this.path, this.flags, this.mode); } catch (e) { return cb(e); }
+        this.emit("open", this.fd);
+        this.emit("ready");
+        cb();
+      }
+      _read(n) {
+        const remaining = this.end - (this.pos ?? this.bytesRead) + 1;
+        const want = Math.max(0, Math.min(n, remaining));
+        if (want === 0) { this.push(null); return; }
+        const buf = Buffer.allocUnsafe(want);
+        let got;
+        try { got = readSync(this.fd, buf, 0, want, this.pos ?? null); } catch (e) { this.destroy(e); return; }
+        if (got === 0) { this.push(null); return; }
+        if (this.pos !== undefined) this.pos += got;
+        this.bytesRead += got;
+        this.push(got < want ? buf.subarray(0, got) : buf);
+      }
+      _destroy(err, cb) {
+        if (this.fd !== null && this.autoClose) { try { closeSync(this.fd); } catch {} this.fd = null; }
+        cb(err);
+      }
+      close(cb) { if (cb) this.once("close", cb); this.destroy(); }
+    };
+    WriteStreamClass = class WriteStream extends Writable {
+      constructor(path, options) {
+        const o = typeof options === "string" ? { encoding: options } : { ...(options || {}) };
+        super({ highWaterMark: o.highWaterMark ?? 16 * 1024, decodeStrings: true, defaultEncoding: o.encoding || "utf8", emitClose: o.emitClose !== false, autoDestroy: true });
+        this.path = path == null ? undefined : String(path);
+        this.fd = o.fd ?? null;
+        this.flags = o.flags ?? "w";
+        this.mode = o.mode ?? 0o666;
+        this.start = o.start;
+        this.pos = o.start;
+        this.bytesWritten = 0;
+        this.autoClose = o.autoClose !== false;
+      }
+      get pending() { return this.fd === null; }
+      _construct(cb) {
+        if (this.fd !== null) { queueMicrotask(() => { this.emit("open", this.fd); this.emit("ready"); }); return cb(); }
+        try { this.fd = openSync(this.path, this.flags, this.mode); } catch (e) { return cb(e); }
+        this.emit("open", this.fd);
+        this.emit("ready");
+        cb();
+      }
+      _write(chunk, encoding, cb) {
+        try {
+          const b = toBuf(chunk, encoding);
+          const n = writeSync(this.fd, b, 0, b.length, this.pos ?? null);
+          if (this.pos !== undefined) this.pos += n;
+          this.bytesWritten += n;
+          cb();
+        } catch (e) { cb(e); }
+      }
+      _destroy(err, cb) {
+        if (this.fd !== null && this.autoClose) { try { closeSync(this.fd); } catch {} this.fd = null; }
+        cb(err);
+      }
+      close(cb) {
+        if (cb) { if (this.closed) { queueMicrotask(cb); return; } this.once("close", cb); }
+        if (!this.writableEnded) this.end();
+        else this.destroy();
+      }
+    };
+  }
+  const createReadStream = (path, options) => { streamClasses(); return new ReadStreamClass(path, options); };
+  const createWriteStream = (path, options) => { streamClasses(); return new WriteStreamClass(path, options); };
+
+  /** fs.promises.open → FileHandle */
+  class FileHandle {
+    constructor(fd) { this.fd = fd; }
+    async read(buffer, offset, length, position) {
+      if (buffer && !(buffer instanceof Uint8Array) && typeof buffer === "object") ({ buffer, offset, length, position } = buffer);
+      buffer = buffer ?? Buffer.alloc(16384);
+      offset = offset ?? 0;
+      length = length ?? buffer.byteLength - offset;
+      const bytesRead = readSync(this.fd, buffer, offset, length, position ?? null);
+      return { bytesRead, buffer };
+    }
+    async write(data, offsetOrPos, lengthOrEnc, position) {
+      if (typeof data === "string") {
+        const b = Buffer.from(data, typeof lengthOrEnc === "string" ? lengthOrEnc : "utf8");
+        const bytesWritten = writeSync(this.fd, b, 0, b.length, typeof offsetOrPos === "number" ? offsetOrPos : null);
+        return { bytesWritten, buffer: data };
+      }
+      const off = offsetOrPos ?? 0;
+      const len = typeof lengthOrEnc === "number" ? lengthOrEnc : data.byteLength - off;
+      const bytesWritten = writeSync(this.fd, data, off, len, position ?? null);
+      return { bytesWritten, buffer: data };
+    }
+    async readFile(options) {
+      const enc = typeof options === "string" ? options : options?.encoding;
+      const chunks = [];
+      for (;;) { const b = Buffer.allocUnsafe(65536); const n = readSync(this.fd, b, 0, b.length, null); if (!n) break; chunks.push(b.subarray(0, n)); }
+      const all = Buffer.concat(chunks);
+      return enc ? all.toString(enc) : all;
+    }
+    async writeFile(data, options) {
+      const b = toBuf(data, typeof options === "string" ? options : options?.encoding);
+      let o = 0; while (o < b.length) o += writeSync(this.fd, b, o, b.length - o, null);
+    }
+    async appendFile(data, options) { return this.writeFile(data, options); }
+    async stat() { return fstatSync(this.fd); }
+    async truncate(len = 0) { return ftruncateSync(this.fd, len); }
+    async sync() {}
+    async datasync() {}
+    async chmod() {}
+    async close() { if (this.fd !== -1) { closeSync(this.fd); this.fd = -1; } }
+    createReadStream(options) { return createReadStream(null, { ...(options || {}), fd: this.fd }); }
+    createWriteStream(options) { return createWriteStream(null, { ...(options || {}), fd: this.fd }); }
+    async [Symbol.asyncDispose]() { return this.close(); }
+  }
+
+  /** fs.opendir → Dir (sync + async reads, async iteration) */
+  class Dir {
+    constructor(path, entries) { this.path = path; this._entries = entries; this._closed = false; }
+    readSync() { if (this._closed) throw nodeError("ERR_DIR_CLOSED", "read"); return this._entries.shift() ?? null; }
+    read(cb) { const p = Promise.resolve().then(() => this.readSync()); if (cb) p.then((d) => cb(null, d), cb); else return p; }
+    closeSync() { if (this._closed) throw nodeError("ERR_DIR_CLOSED", "close"); this._closed = true; }
+    close(cb) { const p = Promise.resolve().then(() => this.closeSync()); if (cb) p.then(() => cb(null), cb); else return p; }
+    async *[Symbol.asyncIterator]() { try { let d; while ((d = this.readSync())) yield d; } finally { if (!this._closed) this.closeSync(); } }
+    *[Symbol.iterator]() { let d; while ((d = this.readSync())) yield d; }
+  }
+  const opendirSync = (path) => new Dir(String(path), readdirSync(path, { withFileTypes: true }));
+
+  /** fs.cpSync(src, dest, { recursive, force, errorOnExist }) */
+  const cpSync = (src, dest, options = {}) => {
+    const st = lstatSync(src);
+    if (st.isDirectory()) {
+      if (!options.recursive) throw nodeError("ERR_FS_EISDIR", "cp", String(src));
+      try { mkdirSync(dest, { recursive: true }); } catch (e) { if (e.code !== "EEXIST") throw e; }
+      for (const name of readdirSync(src)) cpSync(`${src}/${name}`, `${dest}/${name}`, options);
+      return;
+    }
+    if (st.isSymbolicLink()) { symlinkSync(readlinkSync(src), dest); return; }
+    if (existsSync(dest)) {
+      if (options.errorOnExist && options.force === false) throw nodeError("ERR_FS_CP_EEXIST", "cp", String(dest));
+      if (options.force === false) return;
+    }
+    copyFileSync(src, dest);
+  };
+
   const promises = {
+    open: async (p, flags = "r", mode = 0o666) => new FileHandle(openSync(p, flags, mode)),
+    opendir: async (p) => opendirSync(p),
+    cp: async (s, d, o) => cpSync(s, d, o),
     readFile: async (p, o) => readFileSync(p, o),
     writeFile: async (p, d, o) => writeFileSync(p, d, o),
     appendFile: async (p, d, o) => appendFileSync(p, d, o),
@@ -348,6 +522,12 @@ function makeFsModule({ sync: rawSync, busAsync, Buffer, EventEmitter, cwd = () 
     link: cb(linkSync), chmod: cb(chmodSync), copyFile: cb(copyFileSync),
     access: (p, mode, callback) => { const c = callback ?? mode; queueMicrotask(() => { try { sync("fs.access", { path: String(p) }); c(null); } catch (e) { c(e); } }); },
     watch, watchFile, unwatchFile,
+    createReadStream, createWriteStream,
+    get ReadStream() { streamClasses(); return ReadStreamClass; },
+    get WriteStream() { streamClasses(); return WriteStreamClass; },
+    opendirSync, opendir: (p, o, c) => { const callback = typeof o === "function" ? o : c; queueMicrotask(() => { try { callback(null, opendirSync(p)); } catch (e) { callback(e); } }); },
+    Dir,
+    cpSync, cp: (s, d, o, c) => { const callback = typeof o === "function" ? o : c; const opts = typeof o === "object" ? o : {}; queueMicrotask(() => { try { cpSync(s, d, opts); callback(null); } catch (e) { callback(e); } }); },
     promises,
     constants: { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND, O_EXCL },
   };
