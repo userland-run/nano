@@ -8,6 +8,9 @@
 // byte-identical (P2).
 
 import { isNode } from "../../../../kernel/platform.mjs";
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 
 let index = null;
 let raw = null;
@@ -20,8 +23,8 @@ function initFromBytes(indexJson, rawBytes) {
 
 /** Node/worker_threads: read + brotli-decompress the vendored bundle from disk. */
 async function initFromDisk() {
-  const { readFileSync } = await import("node:fs");
-  const { brotliDecompressSync } = await import("node:zlib");
+  const { readFileSync } = await nodeImport("fs");
+  const { brotliDecompressSync } = await nodeImport("zlib");
   const dir = new URL("../../vendor/node-lib/", import.meta.url);
   index = JSON.parse(readFileSync(new URL("index.json", dir), "utf8"));
   raw = brotliDecompressSync(readFileSync(new URL(`node-lib-${index.version}.bundle.br`, dir)), {

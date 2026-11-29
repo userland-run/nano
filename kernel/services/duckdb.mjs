@@ -14,6 +14,9 @@
 // in-memory SQL evaluator answers the smoke subset when no real backend is
 // wired. Production always injects the real DuckDB-wasm connection.
 
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 function createDuckDbService({ backend } = {}) {
   /** @type {Map<any, any>} sessionHandle → connection */
   const connections = new Map();
@@ -107,7 +110,7 @@ function nodeSqliteBackend() {
   };
   return {
     async connect(path) {
-      if (!tried) { tried = true; try { ({ DatabaseSync } = await import("node:sqlite")); } catch { DatabaseSync = null; } }
+      if (!tried) { tried = true; try { ({ DatabaseSync } = await nodeImport("sqlite")); } catch { DatabaseSync = null; } }
       if (!DatabaseSync) return mini.connect(path);
       const key = path || ":memory:";
       const db = byPath.get(key) ?? (byPath.set(key, new DatabaseSync(":memory:")), byPath.get(key));

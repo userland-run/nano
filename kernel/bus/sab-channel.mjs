@@ -64,6 +64,30 @@ const dec = new TextDecoder();
 
 const align8 = (n) => (n + 7) & ~7;
 
+/**
+ * Atomics.waitAsync, or — on an engine without it — a polling stand-in with
+ * the same result shape: resolves "ok" once the value changes, re-checking at
+ * a short, backing-off interval (1 → 16 ms). The pump stays correct either way
+ * (it re-reads the status after every wake).
+ */
+const waitAsync = typeof Atomics.waitAsync === "function"
+  ? (ta, i, v) => Atomics.waitAsync(ta, i, v)
+  : (ta, i, v) => {
+      if (Atomics.load(ta, i) !== v) return { async: false, value: "not-equal" };
+      return {
+        async: true,
+        value: new Promise((resolve) => {
+          let delay = 1;
+          const tick = () => {
+            if (Atomics.load(ta, i) !== v) return resolve("ok");
+            delay = Math.min(delay * 2, 16);
+            setTimeout(tick, delay);
+          };
+          setTimeout(tick, delay);
+        }),
+      };
+    };
+
 /** Serialize {json, blob} → one payload buffer + header lengths. */
 function encodePayload(obj, blob) {
   const jsonBytes = enc.encode(JSON.stringify(obj ?? {}));
@@ -187,7 +211,7 @@ class SabChannel {
           await this._handle(cur);
           continue;
         }
-        const w = Atomics.waitAsync(status, 0, cur);
+        const w = waitAsync(status, 0, cur);
         if (w.async) await w.value;
         // Loop re-reads the current value — immune to missed transitions.
       } catch (e) {

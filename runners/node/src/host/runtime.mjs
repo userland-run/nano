@@ -107,7 +107,8 @@ async function runNode(kernel, opts) {
     stdio: { isTTY: [false, false, false] },
   };
 
-  const worker = spawnWorker(workerEntry, init, [chan.port]);
+  const worker = spawnWorker(workerEntry, init, [chan.port],
+    () => new Worker(new URL("../boot/worker-entry.mjs", import.meta.url), { type: "module" }));
 
   // The worker's hard-kill hook: Worker.terminate() (spec §7.4 SIGKILL).
   kernel.signals.registerTerminator(proc.pid, () => worker.terminate());

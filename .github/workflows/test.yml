@@ -138,6 +138,23 @@ jobs:
           results-file: userland-results.json
           token: ${{ secrets.STATUS_DISPATCH_TOKEN }}
 
+  # Every shipped entry point bundles for the browser (no unresolvable
+  # node:* imports; workers created the way bundlers detect).
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install the pinned esbuild
+        run: npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/esb" esbuild@0.25.0
+      - name: Browser bundle check
+        env:
+          ESBUILD: ${{ runner.temp }}/esb/node_modules/.bin/esbuild
+        run: bash tools/check-browser-bundle.sh
+
   # Nightly: the JS fuzz smoke at 50x with a fresh seed per run. A failure
   # prints the exact `--seed/--case` repro; add it as a regression test.
   fuzz-nightly:

@@ -12,6 +12,9 @@
 // Backing: the CAS lives under a dedicated VFS mount ("/.cas" by default) so it
 // persists with whatever backend that mount uses (mem now, opfs in K8-full).
 
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 async function sha(algo, bytes) {
   // WebCrypto in the Kernel Worker (browser) / node:crypto (headless).
   if (globalThis.crypto?.subtle) {
@@ -19,7 +22,7 @@ async function sha(algo, bytes) {
     const digest = await globalThis.crypto.subtle.digest(name, bytes);
     return new Uint8Array(digest);
   }
-  const { createHash } = await import("node:crypto");
+  const { createHash } = await nodeImport("crypto");
   return new Uint8Array(createHash(algo).update(bytes).digest());
 }
 const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join("");

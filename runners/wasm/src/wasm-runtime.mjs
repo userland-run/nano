@@ -94,7 +94,8 @@ async function runWasm(kernel, opts) {
     // Bytes are also sent for the memory-limit parse (threads); cheap.
     wasmBytes: wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
   };
-  const worker = spawnWorker(workerEntry, init, [chan.port]);
+  const worker = spawnWorker(workerEntry, init, [chan.port],
+    () => new Worker(new URL("./worker-entry.mjs", import.meta.url), { type: "module" }));
   kernel.signals.registerTerminator(proc.pid, () => worker.terminate());
 
   const exit = await new Promise((resolve) => {

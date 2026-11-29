@@ -56,7 +56,8 @@ try {
   shim.thread_spawn = shim["thread-spawn"] = (startArg) => {
     if (!sharedMemory) return -1; // ENOSYS-ish for a non-threaded module
     const tid = nextTid++;
-    const w = spawnWorker(threadEntry, { module, memory: sharedMemory, tid, startArg }, []);
+    const w = spawnWorker(threadEntry, { module, memory: sharedMemory, tid, startArg }, [],
+      () => new Worker(new URL("./thread-entry.mjs", import.meta.url), { type: "module" }));
     threadWorkers.push(w);
     return tid;
   };

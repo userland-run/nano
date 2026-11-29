@@ -37,3 +37,12 @@ Run the e2e locally with `make test-browser` (set `PLAYWRIGHT` to a
 
 Content-Security-Policy: workers are created from module URLs (and `blob:`
 URLs for generated modules) — allow `worker-src 'self' blob:`.
+
+**Bundlers.** Every entry point bundles for the browser (checked in CI by
+`tools/check-browser-bundle.sh` with esbuild): Node built-ins are only ever
+imported through computed specifiers under Node, and workers are created as
+`new Worker(new URL("…", import.meta.url), { type: "module" })`, the form
+Vite, webpack and esbuild recognise and bundle.
+
+**Without `Atomics.waitAsync`** the kernel's sync bus falls back to polling
+(1 → 16 ms back-off): correct, somewhat higher latency per sync call.

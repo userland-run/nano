@@ -9,6 +9,9 @@
 // wasm backend can replace the platform impl where byte-exact zlib framing
 // matters (the spec keeps zlib-wasm authoritative; this is the fast default).
 
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 async function createZlibService() {
   const impl = await pickBackend();
   return {
@@ -51,7 +54,7 @@ async function pickBackend() {
     };
   }
   // Node (headless/tests): node:zlib covers everything incl. brotli.
-  const z = await import("node:zlib");
+  const z = await nodeImport("zlib");
   const map = {
     gzip: z.gzipSync, gunzip: z.gunzipSync, deflate: z.deflateSync, inflate: z.inflateSync,
     deflateRaw: z.deflateRawSync, inflateRaw: z.inflateRawSync,

@@ -13,9 +13,13 @@ const isNode = typeof process !== "undefined" && process.versions?.node;
 
 let nodeWorker = null;
 let _node = null;
+// Node built-ins are imported through a computed specifier so bundlers
+// (Vite, webpack, esbuild) don't try to resolve them for a browser build; the
+// import only ever runs under Node.
+const nodeBuiltin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
 if (isNode) {
-  nodeWorker = await import("node:worker_threads");
-  const [fs, os, url] = await Promise.all([import("node:fs"), import("node:os"), import("node:url")]);
+  nodeWorker = await nodeBuiltin("worker_threads");
+  const [fs, os, url] = await Promise.all([nodeBuiltin("fs"), nodeBuiltin("os"), nodeBuiltin("url")]);
   _node = { fs, url, tmpdir: os.tmpdir() };
 }
 let _tmpSeq = 0;
@@ -25,7 +29,7 @@ let _tmpSeq = 0;
  * whose { postMessage, onMessage, terminate } is the same in both worlds.
  * `workerData` is passed to the worker at construction (transferables move).
  */
-function spawnWorker(entryUrl, workerData, transfer = []) {
+function spawnWorker(entryUrl, workerData, transfer = [], browserWorker = null) {
   if (isNode) {
     const w = new nodeWorker.Worker(new URL(entryUrl), { workerData, transferList: transfer });
     return {
@@ -35,7 +39,10 @@ function spawnWorker(entryUrl, workerData, transfer = []) {
       terminate: () => w.terminate(),
     };
   }
-  const w = new Worker(entryUrl, { type: "module" });
+  // `browserWorker` is the caller's literal `new Worker(new URL("…", import.meta.url),
+  // { type: "module" })`: the form bundlers recognise, so the worker entry is
+  // bundled with the app (a URL built elsewhere and passed in isn't).
+  const w = browserWorker ? browserWorker() : new Worker(entryUrl, { type: "module" });
   w.postMessage({ __workerData: workerData }, transfer);
   return {
     postMessage: (msg, t) => w.postMessage(msg, t ? { transfer: t } : undefined),

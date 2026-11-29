@@ -46,6 +46,9 @@ import { capsSubsetViolation, checkCap, normalizeCaps } from "../../../kernel/ca
 import { fromExposeConfig } from "../../../kernel/caps/profiles.mjs";
 import { OP } from "../../../kernel/bus/opcodes.mjs";
 import { KernelError } from "../../../kernel/errno.mjs";
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 
 /** ABI the loader speaks; must match `ABI_VERSION` in boa/src/lib.rs. */
 const ABI_VERSION = 1;
@@ -90,7 +93,7 @@ async function resolveWasmBytes(source) {
     typeof process !== "undefined" && process.versions && process.versions.node;
   const isHttp = /^https?:|^file:|^data:/.test(source);
   if (isNode && !isHttp) {
-    const { readFile } = await import("node:fs/promises");
+    const { readFile } = await nodeImport("fs/promises");
     return new Uint8Array(await readFile(source));
   }
   const resp = await fetch(source);

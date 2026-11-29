@@ -19,6 +19,9 @@
 // The result is cached: one decode serves every nodert spawn.
 
 import { isNode } from "../../../../kernel/platform.mjs";
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 
 const NODE_LIB_DIR = new URL("../../vendor/node-lib/", import.meta.url);
 const FIXTURES_DIR = new URL("../../fixtures/generated/", import.meta.url);
@@ -55,8 +58,8 @@ function toShared(u8) {
 }
 
 async function loadFromDisk() {
-  const { readFileSync } = await import("node:fs");
-  const { brotliDecompressSync } = await import("node:zlib");
+  const { readFileSync } = await nodeImport("fs");
+  const { brotliDecompressSync } = await nodeImport("zlib");
   const libIndex = JSON.parse(readFileSync(new URL("index.json", NODE_LIB_DIR), "utf8"));
   const libBytes = brotliDecompressSync(readFileSync(new URL(`node-lib-${libIndex.version}.bundle.br`, NODE_LIB_DIR)), {
     maxOutputLength: 1 << 30,

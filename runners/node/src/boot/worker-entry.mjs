@@ -11,6 +11,9 @@ import { workerContext, isNode } from "../../../../kernel/platform.mjs";
 import { BusClient } from "../../../../kernel/bus/client.mjs";
 import { SyncCaller } from "../../../../kernel/bus/sab-channel.mjs";
 import { boot } from "./boot.mjs";
+// Node built-ins through a computed specifier: bundlers leave it alone (it
+// only runs under Node), so a browser build doesn't try to resolve "node:*".
+const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 
 const ctx = await workerContext();
 const init = ctx.workerData;
@@ -18,7 +21,7 @@ const init = ctx.workerData;
 async function loadFixtures() {
   if (init.fixtures) return init.fixtures;
   if (isNode) {
-    const { readFileSync } = await import("node:fs");
+    const { readFileSync } = await nodeImport("fs");
     const dir = new URL("../../fixtures/generated/", import.meta.url);
     const read = (f) => JSON.parse(readFileSync(new URL(f, dir), "utf8"));
     return { options: read("options.json"), config: read("config.json"), constants: read("constants.json"), errno: read("errno.json") };
