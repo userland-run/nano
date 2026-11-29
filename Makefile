@@ -138,8 +138,10 @@ serve: build
 test-build:
 	bash test/build_tests.sh
 
-# Run all tests (builds minimal WASM first, then runs test suite)
-test: build-minimal
+# Run all tests (builds the trace emulator the suite runs, plus the min/trace
+# release pair the trace-feature gate compares — so local runs never test
+# stale artifacts — then runs the suite)
+test: build-min build-trace build-minimal
 	bash test/run_tests.sh
 
 # Coverage: JS (c8) + executed syscalls (trace build), checked against the

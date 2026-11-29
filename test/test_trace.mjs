@@ -50,6 +50,7 @@ async function runOnce(wasmPath) {
         if (((v >>> 24) & 0xff) === 0x0a) syscallEvents++;
       },
       emscripten_random() { return 0.5; },          // seeded-ish; deterministic
+      host_random_fill() {},                       // leave zeros: deterministic
       emscripten_date_now() { return 0; },          // frozen clock
       console_write() { /* swallow guest stdout/stderr */ },
     },
