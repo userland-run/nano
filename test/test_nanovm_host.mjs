@@ -474,6 +474,51 @@ await test("busybox httpd (fork per connection) answers every connection, not ju
   }
 });
 
+await test("virtual server: 40 sequential requests, a 64 KiB request, a full backlog", async () => {
+  // test/vserver_echo.c answers each request with the number of bytes it read.
+  const echoPath = join(here, "vserver_echo.elf");
+  if (!existsSync(echoPath)) { console.log("    (skipped: test/vserver_echo.elf missing)"); return; }
+  vm.addFile("/bin/vserver_echo", readFileSync(echoPath), 0o755);
+  vm.addFile("/tmp/__v.sh", "exec /bin/vserver_echo\n");
+  const run = vm.run("sh /tmp/__v.sh", { maxSteps: 4_000_000_000 });
+  const within = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`no response in ${ms}ms`)), ms))]);
+  const body = (r) => { const t = new TextDecoder().decode(r ?? new Uint8Array(0)); return t.slice(t.indexOf("\r\n\r\n") + 4); };
+  try {
+    const get = "GET / HTTP/1.0\r\nHost: x\r\n\r\n";
+    let first = null;
+    for (let i = 0; i < 100 && !first; i++) {
+      try { first = await within(vm.virtualServer.injectConnection(8090, get), 10_000); }
+      catch (e) { if (!/no server on port/.test(e.message)) throw e; await new Promise((r) => setTimeout(r, 50)); }
+    }
+    assertEqual(body(first), String(get.length), "first request echoed");
+    // Each injected connection used to leak its host-side socket slot: with
+    // 32 slots the server stopped answering around request 16.
+    let ok = 1;
+    for (let i = 1; i < 40; i++) if (body(await within(vm.virtualServer.injectConnection(8090, get), 10_000)) === String(get.length)) ok++;
+    assertEqual(ok, 40, "40 sequential requests answered");
+    // A request larger than the 32 KB host scratch buffer used to overwrite
+    // the wasm heap; it was also cut at the socket's 16 KB buffer.
+    const big = "x".repeat(65536);
+    const post = `POST /u HTTP/1.0\r\nContent-Length: ${big.length}\r\n\r\n${big}`;
+    assertEqual(body(await within(vm.virtualServer.injectConnection(8090, post), 30_000)), String(post.length), "64 KiB request arrives intact");
+    // A full accept backlog (8) refuses the next connection instead of
+    // overwriting a queued one — and the queued ones are all still answered.
+    const burst = [];
+    let refused = 0;
+    for (let i = 0; i < 9; i++) {
+      try { burst.push(vm.virtualServer.injectConnection(8090, get)); } catch (e) { if (/ECONNREFUSED/.test(e.message)) refused++; else throw e; }
+    }
+    const settled = await Promise.allSettled(burst.map((p) => within(p, 20_000)));
+    refused += settled.filter((r) => r.status === "rejected" && /ECONNREFUSED/.test(r.reason?.message)).length;
+    const answered = settled.filter((r) => r.status === "fulfilled" && body(r.value) === String(get.length)).length;
+    assertEqual(refused, 1, "the 9th connection is refused");
+    assertEqual(answered, 8, "the 8 queued connections are answered");
+  } finally {
+    vm.cancelRun();
+    await run;
+  }
+});
+
 await test("corrupt gzip input rejects _gunzip / loadTarGz, never an unhandled rejection", async () => {
   // A floating DecompressionStream writer promise rejects on corrupt input;
   // unobserved, that is an unhandled rejection, which kills a Node host.

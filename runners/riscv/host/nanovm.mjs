@@ -31,6 +31,7 @@ const FD_TYPE_STDOUT  = 2;
 const FD_TYPE_STDERR  = 3;
 const FD_TYPE_FILE    = 4;
 const FD_TYPE_DIR     = 5;
+const FD_TYPE_SOCKET = 10;
 const FD_TYPE_PIPE    = 6;
 const FD_TYPE_EPOLL   = 7;
 const FD_TYPE_EVENTFD = 8;
@@ -61,6 +62,10 @@ const SC_LEDGER = (() => {
   const seen = new Set();
   return (nr) => { if (!seen.has(nr)) { seen.add(nr); fs.appendFileSync(path, nr + "\n"); } };
 })();
+
+// Injected requests are fed in chunks that fit the 32 KB scratch buffer and
+// the guest socket's 16 KB receive ring.
+const CONN_CHUNK = 16384;
 
 // Status codes
 const STATUS_OK             = 0;
@@ -1527,6 +1532,11 @@ class NanoVM {
           // Idle interactive prompt: sleep until keystrokes arrive (or a short
           // fallback) instead of busy-polling the tty ~50k times/sec.
           await this._parkStdin();
+        } else if (this._blockedOnSocket) {
+          // A blocking socket read with nothing buffered yet: wait for an
+          // injected connection's next request bytes (or a short fallback).
+          this._blockedOnSocket = false;
+          await this._parkServer(5);
         } else if (this._blockedOnNet) {
           // Net read arrived before the next response chunk: sleep until the
           // stream pump delivers data / EOF (or a short fallback), mirroring
@@ -1638,6 +1648,16 @@ class NanoVM {
     let i = pending.length;
     while (i-- > 0) {
       const conn = pending[i];
+      // Stream the rest of a large request as the server's buffer drains.
+      if (conn.pendingReq) {
+        const chunk = conn.pendingReq.subarray(0, CONN_CHUNK);
+        new Uint8Array(this._memory.buffer).set(chunk, scratchPtr);
+        const w = X.vm_conn_write(this._vmPtr, conn.connId, scratchPtr, chunk.length);
+        if (w < 0) conn.pendingReq = null; // the server closed its side
+        else if (w > 0) conn.pendingReq = conn.pendingReq.length > w ? conn.pendingReq.subarray(w) : null;
+        // Keep the run loop from parking while request bytes are still queued.
+        if (conn.pendingReq) this._serverWakePending = true;
+      }
       const n = X.vm_read_response(this._vmPtr, conn.connId, scratchPtr, BUF_SIZE);
       if (n > 0) {
         // Copy response bytes from WASM memory
@@ -2504,6 +2524,15 @@ class NanoVM {
     // In-VM stdin park: a stdin read()/ppoll() blocked waiting for input.
     // Re-attempt against the tty ring; if still waiting, leave FS_PENDING so the
     // run loop re-polls (and yields to the event loop so keystrokes can arrive).
+    // A blocking socket read parked waiting for data (e.g. the next chunk of
+    // a streamed injected request): push queued request bytes, then retry.
+    if (X.vm_io_retry && syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS &&
+        this._fdRead(dv, gfd).fd_type === FD_TYPE_SOCKET) {
+      this._pollConnections();
+      X.vm_io_retry(this._vmPtr);
+      this._blockedOnSocket = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
+      return;
+    }
     if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
       const isStdin = syscallNr === SYS_PPOLL ||
         (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
@@ -3070,20 +3099,24 @@ class VirtualServer {
       throw new Error("Scratch buffer not allocated");
     }
 
-    // Write request bytes into the allocated scratch buffer
-    const mem = new Uint8Array(vm._memory.buffer);
-    mem.set(requestBytes, vm._scratchPtr);
+    // Inject with the first chunk only — it must fit the 32 KB scratch buffer
+    // and the socket's 16 KB receive ring (a bigger request used to be copied
+    // whole into scratch, overwriting the wasm heap, then cut at 16 KB).
+    // _pollConnections streams the rest as the server drains its buffer.
+    const first = Math.min(requestBytes.length, CONN_CHUNK);
+    new Uint8Array(vm._memory.buffer).set(requestBytes.subarray(0, first), vm._scratchPtr);
+    const connId = X.vm_inject_connection(vm._vmPtr, port, vm._scratchPtr, first);
 
-    // Inject the connection
-    const connId = X.vm_inject_connection(
-      vm._vmPtr,
-      port,
-      vm._scratchPtr,
-      requestBytes.length
-    );
-
+    if (connId === -3) {
+      throw new Error(`inject_connection failed: ECONNREFUSED (accept backlog on port ${port} is full)`);
+    }
     if (connId < 0) {
       throw new Error(`inject_connection failed: ${connId} (no server on port ${port}?)`);
+    }
+    let pendingReq = requestBytes.subarray(first);
+    if (pendingReq.length && !X.vm_conn_write) {
+      console.warn(`[nanovm] request truncated to ${first} bytes: this wasm build has no vm_conn_write`);
+      pendingReq = null;
     }
 
     // Return a promise that resolves when the response is complete
@@ -3092,6 +3125,7 @@ class VirtualServer {
         connId,
         resolve,
         responseChunks: [],
+        pendingReq: pendingReq && pendingReq.length ? pendingReq : null,
       });
       // Wake a run loop parked on an idle server so it accepts this connection
       // now instead of after the heartbeat. If it isn't parked yet, latch the

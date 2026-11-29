@@ -539,6 +539,14 @@ pub unsafe extern "C" fn vm_read_response(
     crate::syscall::read_response(conn_id, dst_ptr, dst_len)
 }
 
+/// Stream more request bytes (at `src_ptr` in wasm memory) into injected
+/// connection `conn_id`. Returns bytes accepted (0 = buffer full), -1 = gone.
+#[no_mangle]
+pub unsafe extern "C" fn vm_conn_write(vm_ptr: u32, conn_id: i32, src_ptr: u32, len: u32) -> i32 {
+    let vm = &mut *(vm_ptr as *mut Vm);
+    crate::syscall::conn_write(vm, conn_id, src_ptr, len)
+}
+
 /// Close a virtual connection (both sides).
 #[no_mangle]
 pub unsafe extern "C" fn vm_close_connection(_vm_ptr: u32, conn_id: i32) {

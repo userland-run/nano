@@ -71,5 +71,19 @@ for name in "${TESTS[@]}"; do
     fi
 done
 
+# Freestanding C test programs (no libc; the syscall harness header).
+CC="$(command -v riscv64-elf-gcc || command -v riscv64-linux-gnu-gcc || command -v riscv64-unknown-elf-gcc || true)"
+for name in vserver_echo; do
+    if [ -z "$CC" ]; then echo "SKIP: ${name}.elf (no riscv64 gcc)"; continue; fi
+    echo -n "Building ${name}.elf ... "
+    if "$CC" -march=rv64gc -mabi=lp64d -O1 -static -nostdlib -ffreestanding -fno-builtin \
+         -fno-stack-protector -fno-pie -no-pie -Wl,--build-id=none -I "$SCRIPT_DIR" \
+         -o "$SCRIPT_DIR/${name}.elf" "$SCRIPT_DIR/${name}.c" 2>/dev/null; then
+        echo "OK ($(wc -c < "$SCRIPT_DIR/${name}.elf" | tr -d ' ') bytes)"; BUILT=$((BUILT + 1))
+    else
+        echo "FAILED"; FAILED=$((FAILED + 1))
+    fi
+done
+
 echo ""
 echo "Built: $BUILT  Failed: $FAILED"

@@ -152,11 +152,26 @@ const SOCK_CONNECTED: u8 = 4;
 const SOCK_SHUTDOWN: u8 = 5;
 
 const ACCEPT_QUEUE_SIZE: usize = 8;
+const HOST_CONN: u8 = 1;
+
+/// Return a socket slot to the pool.
+unsafe fn free_socket_slot(slot: usize) {
+    SOCKETS[slot].state = SOCK_FREE;
+    SOCKETS[slot].guest_fd = -1;
+    SOCKETS[slot].peer_idx = -1;
+    SOCKETS[slot].recv_head = 0;
+    SOCKETS[slot].recv_tail = 0;
+    SOCKETS[slot].accept_head = 0;
+    SOCKETS[slot].accept_tail = 0;
+    SOCKETS[slot]._pad[0] = 0;
+}
 
 #[derive(Copy, Clone)]
 struct SocketSlot {
     state: u8,
     nonblock: u8,
+    /// _pad[0] = HOST_CONN marks the host's side of an injected connection
+    /// (the virtual client); the layout is unchanged for snapshots.
     _pad: [u8; 2],
     local_port: u16,
     _pad2: u16,
@@ -1799,13 +1814,19 @@ unsafe fn drop_fd_local(vm: &mut Vm, fd: usize) -> FdEntry {
         FD_TYPE_SOCKET if last => {
             let slot = e.host_fd as usize;
             if slot < MAX_SOCKETS {
-                SOCKETS[slot].state = SOCK_FREE;
-                SOCKETS[slot].guest_fd = -1;
-                SOCKETS[slot].peer_idx = -1;
-                SOCKETS[slot].recv_head = 0;
-                SOCKETS[slot].recv_tail = 0;
-                SOCKETS[slot].accept_head = 0;
-                SOCKETS[slot].accept_tail = 0;
+                let peer = SOCKETS[slot].peer_idx;
+                free_socket_slot(slot);
+                // The host's virtual client of an injected connection is freed
+                // with the guest's side once the host is done with it too —
+                // otherwise every request leaked a slot (32 slots → ~16 requests).
+                if peer >= 0 && (peer as usize) < MAX_SOCKETS {
+                    let p = peer as usize;
+                    if SOCKETS[p]._pad[0] == HOST_CONN && SOCKETS[p].peer_idx == slot as i32
+                        && SOCKETS[p].state == SOCK_SHUTDOWN
+                    {
+                        free_socket_slot(p);
+                    }
+                }
                 // Peer will see EPOLLHUP — wake epoll threads
                 wake_epoll_threads(vm);
             }
@@ -2816,6 +2837,17 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
         return 1;
     }
     match vm.fs_request.syscall_nr as u64 {
+        SYS_READ if fd_type_of(vm, vm.fs_request.fd) == FD_TYPE_SOCKET => {
+            // A parked blocking socket read: complete it once data or EOF is there.
+            let (fd, buf, len) = (vm.fs_request.fd, vm.fs_request.buf_ptr as u64, vm.fs_request.buf_len);
+            vm.status = STATUS_OK;
+            let r = sock_read(vm, fd, buf, len);
+            if vm.status == STATUS_FS_PENDING {
+                return 0; // still nothing — sock_read re-parked
+            }
+            vm.x[10] = r as u64;
+            1
+        }
         SYS_READ => {
             let r = crate::tty::try_read(vm, vm.fs_request.buf_ptr as u64, vm.fs_request.buf_len);
             if r == crate::tty::WAIT {
@@ -3418,6 +3450,10 @@ unsafe fn sys_connect(vm: &mut Vm, fd: i32, addr: u64, _addrlen: u32) -> i64 {
         return ECONNREFUSED;
     }
     let listener = listener as usize;
+    // Backlog full: refuse rather than overwrite a pending connection.
+    if SOCKETS[listener].accept_tail.wrapping_sub(SOCKETS[listener].accept_head) as usize >= ACCEPT_QUEUE_SIZE {
+        return ECONNREFUSED;
+    }
 
     // Create a server-side socket for this connection
     let server_slot = find_free_socket();
@@ -3621,7 +3657,16 @@ unsafe fn sock_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
         if vm.fd_table[fd as usize].flags & 0x800 != 0 {
             return EAGAIN;
         }
-        return 0; // no data, non-blocking returns EAGAIN, blocking returns 0
+        // Blocking socket, peer still open, nothing buffered: park (FS_PENDING)
+        // until data or EOF — the host re-attempts via vm_io_retry. It used to
+        // return 0, which reads as EOF: a request streamed in chunks was cut
+        // at the first one.
+        vm.fs_request.syscall_nr = SYS_READ as i32;
+        vm.fs_request.fd = fd;
+        vm.fs_request.buf_ptr = buf as u32;
+        vm.fs_request.buf_len = count;
+        vm.status = STATUS_FS_PENDING;
+        return 0;
     }
 
     let to_read = if (count as usize) < available { count as usize } else { available };
@@ -3723,6 +3768,12 @@ pub unsafe fn inject_connection(vm: &mut Vm, port: u16, req_ptr: u32, req_len: u
     if listen_idx < 0 {
         return -1; // no server listening on this port
     }
+    // A full accept backlog refuses the connection (ECONNREFUSED) instead of
+    // overwriting a queued one.
+    let lq = listen_idx as usize;
+    if SOCKETS[lq].accept_tail.wrapping_sub(SOCKETS[lq].accept_head) as usize >= ACCEPT_QUEUE_SIZE {
+        return -3;
+    }
 
     // Allocate server-side socket (what accept() returns to the server)
     let server_idx = find_free_socket();
@@ -3754,9 +3805,12 @@ pub unsafe fn inject_connection(vm: &mut Vm, port: u16, req_ptr: u32, req_len: u
     SOCKETS[ci].guest_fd = -1;
     SOCKETS[ci].recv_head = 0;
     SOCKETS[ci].recv_tail = 0;
+    SOCKETS[ci]._pad[0] = HOST_CONN;
+    SOCKETS[si]._pad[0] = 0;
 
-    // Write request bytes into server-side recv buffer
-    // (this is what the server will read after accept())
+    // Write the first part of the request into the server-side recv buffer
+    // (what the server reads after accept()); the host streams the rest with
+    // conn_write as the server drains it.
     let len = if (req_len as usize) < SOCK_BUF_SIZE { req_len as usize } else { SOCK_BUF_SIZE };
     let src = req_ptr as *const u8;
     let mut j = 0;
@@ -3824,15 +3878,55 @@ pub unsafe fn close_connection(conn_id: i32) {
         return;
     }
     let ci = conn_id as usize;
-    let peer = SOCKETS[ci].peer_idx;
-
-    // Mark client side as shutdown so server sees EOF on write
-    SOCKETS[ci].state = SOCK_SHUTDOWN;
-
-    // Also mark the server side so it sees EPOLLHUP
-    if peer >= 0 && (peer as usize) < MAX_SOCKETS {
-        if SOCKETS[peer as usize].state == SOCK_CONNECTED {
-            SOCKETS[peer as usize].state = SOCK_SHUTDOWN;
-        }
+    if SOCKETS[ci].state == SOCK_FREE {
+        return;
     }
+    let peer = SOCKETS[ci].peer_idx;
+    let peer_alive = peer >= 0 && (peer as usize) < MAX_SOCKETS
+        && SOCKETS[peer as usize].state != SOCK_FREE
+        && SOCKETS[peer as usize].peer_idx == ci as i32;
+    if !peer_alive {
+        // The guest already closed its side: nothing references this slot.
+        free_socket_slot(ci);
+        return;
+    }
+    // The guest's side is still open: it sees EOF/EPOLLHUP; the slot is freed
+    // when the guest closes it (drop_fd_local).
+    SOCKETS[ci].state = SOCK_SHUTDOWN;
+    if SOCKETS[peer as usize].state == SOCK_CONNECTED {
+        SOCKETS[peer as usize].state = SOCK_SHUTDOWN;
+    }
+}
+
+/// Stream more request bytes into an injected connection (the server-side
+/// recv ring), as much as fits. Returns bytes accepted (0 = full, try later)
+/// or -1 if the connection is gone.
+pub unsafe fn conn_write(vm: &mut Vm, conn_id: i32, src_ptr: u32, len: u32) -> i32 {
+    if conn_id < 0 || (conn_id as usize) >= MAX_SOCKETS {
+        return -1;
+    }
+    let ci = conn_id as usize;
+    let peer = SOCKETS[ci].peer_idx;
+    if SOCKETS[ci].state != SOCK_CONNECTED || peer < 0 || (peer as usize) >= MAX_SOCKETS {
+        return -1;
+    }
+    let si = peer as usize;
+    if SOCKETS[si].state == SOCK_FREE || SOCKETS[si].peer_idx != ci as i32 {
+        return -1;
+    }
+    let used = SOCKETS[si].recv_tail.wrapping_sub(SOCKETS[si].recv_head) as usize;
+    let space = SOCK_BUF_SIZE - used.min(SOCK_BUF_SIZE);
+    let n = if (len as usize) < space { len as usize } else { space };
+    let tail = SOCKETS[si].recv_tail as usize;
+    let src = src_ptr as *const u8;
+    let mut j = 0;
+    while j < n {
+        SOCKETS[si].recv_buf[(tail + j) % SOCK_BUF_SIZE] = *src.add(j);
+        j += 1;
+    }
+    SOCKETS[si].recv_tail = SOCKETS[si].recv_tail.wrapping_add(n as u32);
+    if n > 0 {
+        wake_epoll_threads(vm);
+    }
+    n as i32
 }
