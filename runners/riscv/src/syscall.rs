@@ -903,6 +903,32 @@ pub unsafe fn handle(vm: &mut Vm) {
 static mut BRK_HWM: u64 = 0;
 static mut MMAP_HWM: u64 = 0;
 
+/// The brk heap may span this much above brk_start; the mmap region begins
+/// right after it (elf.rs / exports.rs place mmap_next_addr there). Beyond
+/// it brk fails, and allocators fall back to mmap (musl and glibc both do).
+pub const BRK_SPAN: u64 = 64 * 1024 * 1024;
+/// Address space kept free below the stack top for the stack to grow into
+/// (matches the RLIMIT_STACK we report); mmap never hands it out.
+const STACK_RESERVE: u64 = 8 * 1024 * 1024;
+
+/// Highest end address a non-fixed mapping may reach.
+#[inline(always)]
+unsafe fn mmap_limit(vm: &Vm) -> u64 {
+    vm.stack_limit.saturating_sub(STACK_RESERVE).min(vm.ram_size as u64)
+}
+
+/// Fresh anonymous memory must read as zero: zero the part of [start, end)
+/// below the mmap high-water mark (above it is engine-zero), then raise it.
+unsafe fn zero_mmap_growth(vm: &Vm, start: u64, end: u64) {
+    let zero_end = core::cmp::min(end, MMAP_HWM);
+    if zero_end > start {
+        mem::zero_mem(vm.ram_base, start, (zero_end - start) as usize);
+    }
+    if end > MMAP_HWM {
+        MMAP_HWM = end;
+    }
+}
+
 unsafe fn sys_brk(vm: &mut Vm, addr: u64) -> i64 {
     // brk_start == u64::MAX means uninitialized
     if vm.brk_start == u64::MAX {
@@ -917,6 +943,11 @@ unsafe fn sys_brk(vm: &mut Vm, addr: u64) -> i64 {
     // Align up to page
     let new_brk = (addr + PAGE_SIZE - 1) & PAGE_MASK;
     let old_brk = vm.brk_current;
+    // The heap ends where the mmap region (or the stack reserve) begins: a
+    // request past it fails the Linux way — brk returns the unchanged break.
+    if new_brk > vm.brk_start.saturating_add(BRK_SPAN) || new_brk > mmap_limit(vm) {
+        return old_brk as i64;
+    }
 
     // Zero new memory if expanding — but only the part below the brk
     // high-water mark; memory above it is virgin (engine-zero) already.
@@ -967,6 +998,8 @@ unsafe fn sys_mmap(
     }
 
     let ram_limit = vm.ram_size as u64;
+    // Non-fixed mappings stay below the stack reserve.
+    let bump_limit = mmap_limit(vm);
 
     // True when this address came from the munmap free list (below the frontier,
     // holding stale bytes) → must be fully zeroed.
@@ -984,7 +1017,7 @@ unsafe fn sys_mmap(
             } else {
                 let next = vm.mmap_next_addr;
                 let end = next + len;
-                if end > ram_limit {
+                if end > bump_limit {
                     host::debug_log(0x1E000000 | ((next >> 10) as i32 & 0xFFFFFF));
                     host::debug_log(0x1F000000 | ((len >> 10) as i32 & 0xFFFFFF));
                     return ENOMEM;
@@ -996,7 +1029,7 @@ unsafe fn sys_mmap(
             // Bump allocator — check bounds BEFORE advancing pointer
             let next = vm.mmap_next_addr;
             let end = next + len;
-            if end > ram_limit {
+            if end > bump_limit {
                 // Log: next_addr in KB (fits in 24 bits up to 16GB)
                 host::debug_log(0x1E000000 | ((next >> 10) as i32 & 0xFFFFFF));
                 // Log: len in KB
@@ -1230,56 +1263,60 @@ unsafe fn take_free_region(len: u64) -> Option<u64> {
 /// mremap(old_addr, old_size, new_size, flags, [new_addr])
 /// V8 uses this to grow heap segments. flags: MREMAP_MAYMOVE=1, MREMAP_FIXED=2
 unsafe fn sys_mremap(vm: &mut Vm, old_addr: u64, old_size: u64, new_size: u64, flags: u64) -> i64 {
+    const MREMAP_MAYMOVE: u64 = 1;
+    // MREMAP_FIXED / MREMAP_DONTUNMAP aren't supported (EINVAL, as Linux
+    // gives for flags it doesn't know).
+    if old_addr & (PAGE_SIZE - 1) != 0 || new_size == 0 || flags & !MREMAP_MAYMOVE != 0 {
+        return EINVAL;
+    }
     let old_len = (old_size + PAGE_SIZE - 1) & PAGE_MASK;
     let new_len = (new_size + PAGE_SIZE - 1) & PAGE_MASK;
-    let ram_limit = vm.ram_size as u64;
+    let (old_end, new_end) = match (old_addr.checked_add(old_len), old_addr.checked_add(new_len)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return EINVAL,
+    };
 
-    // Shrink: just return old_addr (bump allocator doesn't free)
+    // Shrink: the tail is unmapped (reusable), the mapping stays put.
     if new_len <= old_len {
+        if new_len < old_len {
+            sys_munmap(vm, new_end, old_len - new_len);
+        }
         return old_addr as i64;
     }
 
-    let old_end = old_addr + old_len;
-    let new_end = old_addr + new_len;
-
-    // Try to grow in-place:
-    // With a bump allocator, allocations are contiguous. In-place growth is only safe when:
-    // 1. The region is at the bump frontier (old_end == mmap_next_addr)
-    // 2. The region is above the bump pointer (e.g. MAP_FIXED or stack area)
-    // 3. The region is below the mmap area (e.g. brk/heap growth before mmap starts)
-    // For regions WITHIN the bump allocator range but not at the frontier,
-    // growth would overlap the next allocation — return ENOMEM (matching Linux behavior).
-    if old_end == vm.mmap_next_addr {
-        // Case 1: region is at the bump frontier — extend it
-        if new_end <= ram_limit {
-            vm.mmap_next_addr = new_end;
-            return old_addr as i64;
-        }
-    } else if old_end > vm.mmap_next_addr {
-        // Case 2: region is above bump pointer (e.g. MAP_FIXED or stack area)
-        // Allow in-place growth if within RAM, but do NOT advance bump pointer
-        if new_end <= ram_limit {
-            return old_addr as i64;
-        }
-    } else if old_end < vm.brk_current && new_end <= vm.brk_current {
-        // Case 3: region is in brk area, growth stays within brk
+    // Grow in place only at the bump frontier (nothing can sit after it). The
+    // growth may cover memory freed earlier, so it is zeroed like mmap.
+    if old_end == vm.mmap_next_addr && new_end <= mmap_limit(vm) {
+        zero_mmap_growth(vm, old_end, new_end);
+        vm.mmap_next_addr = new_end;
         return old_addr as i64;
     }
-    // All other cases: can't grow in-place (adjacent pages may be allocated)
 
-    // MREMAP_MAYMOVE: allocate new space from bump allocator, copy data
-    if flags & 1 != 0 {
-        let new_addr = vm.mmap_next_addr;
-        let move_end = new_addr + new_len;
-        if move_end > ram_limit {
-            return ENOMEM;
-        }
-        mem::copy_within(vm.ram_base, old_addr, new_addr, old_len as usize);
-        vm.mmap_next_addr = move_end;
-        return new_addr as i64;
+    if flags & MREMAP_MAYMOVE == 0 {
+        return ENOMEM;
     }
-
-    ENOMEM
+    // Move: a freed region big enough, else the frontier. Copy the contents,
+    // zero the growth, and release the old range.
+    let (new_addr, dirty) = match take_free_region(new_len) {
+        Some(a) => (a, true),
+        None => {
+            let a = vm.mmap_next_addr;
+            let e = match a.checked_add(new_len) {
+                Some(e) if e <= mmap_limit(vm) => e,
+                _ => return ENOMEM,
+            };
+            vm.mmap_next_addr = e;
+            (a, false)
+        }
+    };
+    mem::copy_within(vm.ram_base, old_addr, new_addr, old_len as usize);
+    if dirty {
+        mem::zero_mem(vm.ram_base, new_addr + old_len, (new_len - old_len) as usize);
+    } else {
+        zero_mmap_growth(vm, new_addr + old_len, new_addr + new_len);
+    }
+    sys_munmap(vm, old_addr, old_len);
+    new_addr as i64
 }
 
 /// writev(fd, iov, iovcnt) - write from gather buffers

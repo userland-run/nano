@@ -49,6 +49,12 @@ after DONTNEED page reads zero: 0
 munmap: 0
 munmap unaligned: -EINVAL
 mmap bad fd: -EBADF
+mremap growth over freed memory reads zero: yes
+mremap unaligned: -EINVAL
+mremap bad flags: -EINVAL
+mremap shrink keeps address: 1
 brk query > 0: yes
+brk grows 1 MiB: yes
+fresh brk memory reads zero: yes
 brk grows: yes
 brk shrinks: yes

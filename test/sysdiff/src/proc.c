@@ -125,8 +125,28 @@ int main(void) {
   T("munmap", sc2(NR_munmap, m2, 65536));
   T("munmap unaligned", sc2(NR_munmap, (i64)m2 + 1, 4096));
   T("mmap bad fd", sc6(NR_mmap, 0, 4096, PROT_READ, MAP_PRIVATE, 99, 0));
+  // Freed memory that is mapped again — in place, at the end of the region —
+  // must read as zero, never as the previous mapping's bytes.
+  u8 *dm = (u8 *)sc6(NR_mmap, 0, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (int i = 0; i < 65536; i++) dm[i] = 0xAA;
+  sc2(NR_munmap, dm, 65536);
+  u8 *sm = (u8 *)sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  sm[0] = 5;
+  u8 *gr = (u8 *)sc5(NR_mremap, sm, 4096, 65536, MREMAP_MAYMOVE, 0);
+  int dirty = 0;
+  for (int i = 4096; i < 65536; i++) dirty |= gr[i];
+  B("mremap growth over freed memory reads zero", (u64)gr < (u64)-4096 && gr[0] == 5 && !dirty);
+  T("mremap unaligned", sc5(NR_mremap, (i64)gr + 1, 4096, 8192, MREMAP_MAYMOVE, 0));
+  T("mremap bad flags", sc5(NR_mremap, gr, 65536, 131072, 0x40, 0));
+  T("mremap shrink keeps address", sc5(NR_mremap, gr, 65536, 4096, 0, 0) == (i64)gr);
   i64 b0 = sc1(NR_brk, 0);
   B("brk query > 0", b0 > 0);
+  // This binary carries a 192 KiB non-loaded section of 0xAA bytes (build.sh):
+  // a fresh heap must never show those staged file bytes.
+  B("brk grows 1 MiB", sc1(NR_brk, b0 + (1 << 20)) == b0 + (1 << 20));
+  int heapdirty = 0;
+  for (int i = 0; i < (1 << 20); i++) heapdirty |= ((volatile u8 *)b0)[i];
+  B("fresh brk memory reads zero", !heapdirty);
   B("brk grows", sc1(NR_brk, b0 + 65536) == b0 + 65536);
   ((volatile u8 *)b0)[65535] = 1;
   B("brk shrinks", sc1(NR_brk, b0) == b0);

@@ -177,8 +177,52 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
     vm.brk_start = brk_start;
     vm.brk_current = brk_start;
 
-    // mmap region starts well above brk
-    vm.mmap_next_addr = brk_start + 64 * 1024 * 1024; // 64MB above brk
+    // The host staged the whole file at elf_addr; only the segments were
+    // copied into place. Every staged byte the image doesn't cover — symbol
+    // tables past the last segment, the pages below the first — plus the
+    // last page's tail would otherwise surface as "fresh" heap/mmap memory
+    // (the allocators treat never-used memory as zero). Zero them.
+    let mut order = [0usize; 8];
+    let mut i = 0;
+    while i < n_loads {
+        order[i] = i;
+        i += 1;
+    }
+    // insertion sort by vaddr (n ≤ 8)
+    let mut a = 1;
+    while a < n_loads {
+        let mut b = a;
+        while b > 0 && loads[order[b - 1]].1 > loads[order[b]].1 {
+            order.swap(b - 1, b);
+            b -= 1;
+        }
+        a += 1;
+    }
+    let staged_end = elf_addr + elf_size as u64;
+    let mut cursor = elf_addr;
+    let mut k = 0;
+    while k < n_loads {
+        let (_, v, _, msz) = loads[order[k]];
+        if v > cursor {
+            let stop = if v < staged_end { v } else { staged_end };
+            if stop > cursor {
+                mem::zero_mem(vm.ram_base, cursor, (stop - cursor) as usize);
+            }
+        }
+        if v + msz > cursor {
+            cursor = v + msz;
+        }
+        k += 1;
+    }
+    if staged_end > cursor {
+        mem::zero_mem(vm.ram_base, cursor, (staged_end - cursor) as usize);
+    }
+    if brk_start > highest_addr {
+        mem::zero_mem(vm.ram_base, highest_addr, (brk_start - highest_addr) as usize);
+    }
+
+    // mmap region starts above the brk span
+    vm.mmap_next_addr = brk_start + crate::syscall::BRK_SPAN;
     // New program image → drop any munmap free-list entries from a prior run so
     // stale address ranges are never handed back to the fresh program.
     crate::syscall::reset_mmap_free();
