@@ -135,6 +135,19 @@ export const BUILTINS = [
       const out=[]; Readable.from([s.subarray(0,100), s.subarray(100)]).pipe(z.createGzip()).pipe(z.createGunzip()).on("data",c=>out.push(c)).on("end",()=>{
         console.log(Buffer.concat(out).equals(s), z.constants.Z_BEST_COMPRESSION, z.Z_OK, z.crc32("hello"), z.crc32(Buffer.from("world"), 1));
         z.gunzip(Buffer.from("not gzip"), (e)=>console.log(e instanceof Error)); }); })();`),
+  pure("crypto: md5/sha1/sha256/sha384/sha512 + HMAC (long key), large inputs", `const c=require("crypto"); const big="x".repeat(200000); const o=[];
+    for (const a of ["md5","sha1","sha256","sha384","sha512"]) o.push(c.createHash(a).update("abc").digest("hex"), c.createHash(a).update(big).digest("base64"), c.createHmac(a,"k".repeat(200)).update("m").digest("hex"));
+    console.log(o.join(" "), c.getHashes().includes("sha512"));`),
+  pure("crypto: randomBytes over 64 KiB, randomInt range", `const c=require("crypto"); console.log(c.randomBytes(100000).length, [...Array(300)].every(()=>{const n=c.randomInt(5,9); return n>=5&&n<9;}), c.randomFillSync(Buffer.alloc(70000)).length);`),
+  pure("vm: createContext, runInContext, runInNewContext, Script, isContext", `const vm=require("vm"); const ctx=vm.createContext({x:2,list:[1,2]}); const o=[vm.isContext(ctx), vm.isContext({}), vm.runInContext("x*21",ctx)];
+    vm.runInContext("y = x + 1; list.push(3)", ctx); o.push(ctx.y, ctx.list.length, vm.runInNewContext("a+b",{a:1,b:2}));
+    new vm.Script("z = typeof Math.max").runInContext(ctx); o.push(ctx.z);
+    try { vm.runInContext("throw new Error('boom')", ctx) } catch (e) { o.push(e.message) } console.log(JSON.stringify(o));`),
+  pure("zlib: brotli round trip", `const z=require("zlib"); const s=Buffer.from("brotli ".repeat(1000)); const c=z.brotliCompressSync(s); console.log(z.brotliDecompressSync(c).equals(s), c.length < s.length);`),
+  pure("child_process: spawnSync / execFileSync input (string and bytes)", `const cp=require("child_process");
+    const a=cp.spawnSync("node",["-e","process.stdin.pipe(process.stdout)"],{input:"piped-text"});
+    const b=cp.spawnSync("node",["-e","let n=0;process.stdin.on('data',c=>n+=c.length).on('end',()=>console.log(n))"],{input:Buffer.alloc(5000,1)});
+    console.log(JSON.stringify([String(a.stdout), String(b.stdout).trim(), String(cp.execFileSync("node",["-e","process.stdin.pipe(process.stdout)"],{input:"x"}))]));`),
   pure("crypto: random shapes", `const c=require("crypto"); console.log(c.randomBytes(16).length, /^[0-9a-f-]{36}$/.test(c.randomUUID()), typeof c.randomInt(10), c.createHash("sha256").update("a").update("b").digest("hex"));`),
   // (setTimeout(0) vs setImmediate order in the main module is unspecified in
   // Node itself; the ordering harness covers the deterministic cases.)

@@ -36,6 +36,7 @@ function registerNodertDelegate(kernel, opts = {}) {
         entryPath: nodeArgs.entryPath,
         cwd, env, caps, ppid: parent?.pid ?? 1,
         timeoutMs: req.timeoutMs ?? 60000,
+        _stdin: req.stdinPipe != null ? kernel.pipes.get(req.stdinPipe) ?? undefined : undefined,
       });
       return { exitCode: r.exitCode, signal: r.signal, stdout: r.stdout, stderr: r.stderr };
     }

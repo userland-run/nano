@@ -323,8 +323,20 @@ function buildHandlers(hub) {
     if (!delegate) {
       throw new KernelError(ERRNO.ENOSYS, undefined, `no ${tier} spawn delegate registered`);
     }
+    // spawnSync's `input`: a stdin pipe holding it, closed for writing.
+    let stdinPipe;
+    if (a.wait && (a.input != null || a.inputB64 != null)) {
+      const pipe = hub.kernel.pipes.create();
+      const bytes = a.inputB64 != null
+        ? Uint8Array.from(globalThis.atob(a.inputB64), (c) => c.charCodeAt(0))
+        : new TextEncoder().encode(String(a.input));
+      if (bytes.length) pipe.write(bytes);
+      pipe.closeWrite();
+      stdinPipe = pipe.id;
+    }
     const res = await delegate({
       parent: p,
+      stdinPipe,
       argv: a.argv ?? [],
       cwd: a.cwd ?? p.cwd,
       env: a.env ?? p.env,

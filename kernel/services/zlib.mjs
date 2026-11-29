@@ -37,8 +37,15 @@ function toU8(v) {
 }
 
 async function pickBackend() {
-  // Browser: native streams for gzip/deflate; wasm/brotli fallback noted.
-  if (typeof CompressionStream !== "undefined") {
+  // Node first: it has CompressionStream too (since 18), but only node:zlib has
+  // brotli, so the stream branch is for browsers.
+  if (!globalThis.process?.versions?.node) return pickStreamBackend();
+  return pickNodeBackend();
+}
+
+async function pickStreamBackend() {
+  // Browser: native streams for gzip/deflate; brotli needs a wasm backend.
+  {
     const via = async (fmt, data) => runStream(new CompressionStream(fmt), data);
     const unvia = async (fmt, data) => runStream(new DecompressionStream(fmt), data);
     return async (method, data) => {
@@ -53,6 +60,9 @@ async function pickBackend() {
       }
     };
   }
+}
+
+async function pickNodeBackend() {
   // Node (headless/tests): node:zlib covers everything incl. brotli.
   const z = await nodeImport("zlib");
   const map = {

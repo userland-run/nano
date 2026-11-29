@@ -158,7 +158,7 @@ function createBindings(ctx) {
     trace_events: () => ({ isTraceCategoryEnabled: () => false, trace: () => {}, getCategoryEnabledBuffer: () => new Uint8Array(1), categoryGroupEnabled: () => false }),
     inspector: () => ({ consoleCall: () => {}, isEnabled: () => false, open: () => {}, close: () => {}, url: () => undefined }),
     report: () => ({ getReport: () => "{}", writeReport: () => "", shouldReportOnSignal: () => false }),
-    contextify: () => makeContextifyBinding(),
+    contextify: () => makeContextifyBinding(privateSymbols),
     module_wrap: () => ({ ModuleWrap: class ModuleWrap {}, setImportModuleDynamicallyCallback: () => {}, setInitializeImportMetaObjectCallback: () => {} }),
     messaging: () => ({
       MessageChannel: globalThis.MessageChannel, MessagePort: globalThis.MessagePort,
@@ -436,12 +436,33 @@ function makeTypesBinding() {
   };
 }
 
-function makeContextifyBinding() {
+// vm contexts on the host engine. A Worker has no second realm, so a
+// "contextified" object is a sandbox scope: the code runs as a direct eval
+// inside `with (proxy)`, where every free identifier resolves on the context
+// object first (assignments to undeclared names land there), then on the
+// global. `this` is the context. Like Node's vm, this is not a security
+// boundary. Divergence DIV-VM-CONTEXT: a top-level `var`/function declaration
+// stays local to the evaluation instead of becoming a context property.
+const CONTEXTS = new WeakSet();
+const SANDBOX_RUNNER = new Function("__nanoCtx", "__nanoCode",
+  "with (__nanoCtx) { return eval(__nanoCode); }");
+function runInSandbox(ctx, code) {
+  const proxy = new Proxy(ctx, {
+    has: (t, k) => k !== "__nanoCtx" && k !== "__nanoCode",
+    get: (t, k) => (k === Symbol.unscopables ? undefined : k in t ? t[k] : globalThis[k]),
+    set: (t, k, v) => { t[k] = v; return true; },
+  });
+  return SANDBOX_RUNNER.call(ctx, proxy, String(code));
+}
+
+function makeContextifyBinding(privateSymbols) {
+  // lib/internal/vm.js's isContext() checks this private symbol on the object.
+  const mark = privateSymbols?.contextify_context_private_symbol;
   return {
     ContextifyScript: class ContextifyScript {
       constructor(code, filename, ...rest) { this._code = code; this._filename = filename; }
       runInThisContext() { return (0, eval)(this._code); }
-      runInContext() { throw new Error("nodert: createContext deferred (§8.9)"); }
+      runInContext(ctx) { return runInSandbox(ctx, this._code); }
       createCachedData() { return new Uint8Array(0); }
     },
     ContextifyContext: class ContextifyContext {},
@@ -450,7 +471,15 @@ function makeContextifyBinding() {
       return { function: fn, cachedData: null, cachedDataProduced: false };
     },
     constants: { measureMemory: { mode: { SUMMARY: 0, DETAILED: 1 }, execution: { DEFAULT: 0, EAGER: 1 } }, contextify: {} },
-    makeContext: () => {}, isContext: () => false, startSigintWatchdog: () => {}, stopSigintWatchdog: () => false,
+    // makeContext returns the context (a fresh one for vm.constants.DONT_CONTEXTIFY).
+    makeContext: (obj) => {
+      const ctx = obj && typeof obj === "object" ? obj : {};
+      CONTEXTS.add(ctx);
+      if (mark !== undefined) Object.defineProperty(ctx, mark, { value: true, enumerable: false, configurable: true });
+      return ctx;
+    },
+    isContext: (obj) => obj !== null && typeof obj === "object" && CONTEXTS.has(obj),
+    startSigintWatchdog: () => {}, stopSigintWatchdog: () => false,
   };
 }
 

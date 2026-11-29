@@ -33,7 +33,8 @@ function registerWasmDelegate(kernel) {
     catch { return { exitCode: 126, stderr: `${argv[0]}: cannot read wasm\n`, stdout: "" }; }
 
     if (wait) {
-      const r = await runWasm(kernel, { wasmBytes, argv, cwd, env, caps, ppid: parent?.pid ?? 1, timeoutMs: req.timeoutMs ?? 60000 });
+      const stdinPipe = req.stdinPipe != null ? kernel.pipes.get(req.stdinPipe) ?? undefined : undefined;
+      const r = await runWasm(kernel, { wasmBytes, argv, cwd, env, caps, ppid: parent?.pid ?? 1, timeoutMs: req.timeoutMs ?? 60000, _stdin: stdinPipe });
       return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
     }
     // Async spawn: pipes the parent drains.

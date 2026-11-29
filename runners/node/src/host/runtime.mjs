@@ -30,6 +30,15 @@ async function runNode(kernel, opts) {
   const stdin = opts._stdin ?? kernel.pipes.create();
   const stdout = opts._stdout ?? kernel.pipes.create();
   const stderr = opts._stderr ?? kernel.pipes.create();
+  // A stdin nobody else writes (no caller-owned pipe): opts.stdinBytes, if
+  // any, then EOF, so a program reading stdin ends instead of waiting forever.
+  if (!opts._stdin) {
+    if (opts.stdinBytes != null) {
+      const b = typeof opts.stdinBytes === "string" ? new TextEncoder().encode(opts.stdinBytes) : opts.stdinBytes;
+      if (b.length) stdin.write(b);
+    }
+    stdin.closeWrite();
+  }
 
   const proc = opts._reuseProc ?? kernel.registerProcess({
     kind: "node",
@@ -104,6 +113,7 @@ async function runNode(kernel, opts) {
     isWorker: !!opts.isWorker,
     ipcRead: opts.ipcRead ?? null,
     ipcWrite: opts.ipcWrite ?? null,
+    stdinPipe: stdin.id,
     stdio: { isTTY: [false, false, false] },
   };
 

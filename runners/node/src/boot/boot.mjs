@@ -195,7 +195,7 @@ async function boot(ctx) {
     const { Writable } = requireModule("stream");
     proc.stdout = makeStdioStream(Writable, 1, init.stdio?.isTTY?.[1]);
     proc.stderr = makeStdioStream(Writable, 2, init.stdio?.isTTY?.[2]);
-    proc.stdin = makeStdinStream(requireModule("stream").Readable, init.stdio?.isTTY?.[0]);
+    proc.stdin = makeStdinStream(requireModule("stream").Readable, init.stdio?.isTTY?.[0], init.stdinPipe);
     consoleObj = makeUpstreamConsole(proc.stdout, proc.stderr);
   } catch {
     proc.stdout = makeStdioWriter(writeStdout, init.stdio?.isTTY?.[1]);
@@ -511,13 +511,31 @@ async function boot(ctx) {
     s._type = isTTY ? "tty" : "pipe";
     return s;
   }
-  function makeStdinStream(Readable, isTTY) {
-    const s = new Readable({ read() {} });
+  function makeStdinStream(Readable, isTTY, pipeId) {
+    // fd 0 is the process's stdin pipe (proc.pipe_read). It's pumped only once
+    // something reads, so a program that never touches stdin doesn't keep the
+    // event loop alive waiting on it.
+    let pumping = false;
+    const s = new Readable({
+      read() {
+        if (pumping) return;
+        if (pipeId == null) { s.push(null); return; }
+        pumping = true;
+        loop.refHandle();
+        (async () => {
+          try {
+            for (;;) {
+              const r = await busAsync.call("proc.pipe_read", { pipeId });
+              if (r.eof) break;
+              s.push(Buffer.from(new Uint8Array(r.data)));
+            }
+          } catch {} finally { s.push(null); loop.unrefHandle(); }
+        })();
+      },
+    });
     s.isTTY = !!isTTY;
     s.fd = 0;
     s.setRawMode = () => s;
-    // No stdin data source wired in M0/M1 headless — push EOF so reads end.
-    queueMicrotask(() => s.push(null));
     return s;
   }
   function makeUpstreamConsole(stdout, stderr) {
@@ -874,9 +892,14 @@ async function boot(ctx) {
     const spawnSync = (cmd, args, options = {}) => {
       const opts = Array.isArray(args) ? options : (args ?? {});
       const argv = Array.isArray(args) ? [cmd, ...args] : [cmd];
+      // `input` becomes the child's stdin (a string, or bytes as base64).
+      const input = opts.input == null ? undefined : typeof opts.input === "string" ? opts.input : undefined;
+      const inputB64 = opts.input != null && typeof opts.input !== "string"
+        ? Buffer.from(opts.input.buffer ?? opts.input, opts.input.byteOffset ?? 0, opts.input.byteLength ?? opts.input.length).toString("base64")
+        : undefined;
       const r = sync("proc.spawn", {
         argv, cwd: opts.cwd ?? proc.cwd(), env: opts.env ?? proc.env,
-        wait: true, timeoutMs: opts.timeout,
+        wait: true, timeoutMs: opts.timeout, input, inputB64,
       });
       const res = r.result ?? r;
       const enc = (s) => (opts.encoding && opts.encoding !== "buffer" ? s : Buffer.from(s));

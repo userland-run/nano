@@ -20,6 +20,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - A fork copies only non-zero pages: about 12.7 MiB RSS per forked shell.
   - Processes holding sockets still fork serialized. See `docs/concurrency.md`.
 - `vm_interrupt_pending` export.
+- nodert:
+  - `crypto`: md5, sha384 and sha512 (hashes and HMACs)
+  - `vm`: `createContext` / `runInContext` / `runInNewContext` / `isContext`, as a
+    sandbox scope; a top-level `var` stays local (DIV-VM-CONTEXT)
+  - `process.stdin` reads the process's stdin pipe
+  - `spawnSync` / `execFileSync` `input` reaches node, wasm and kernel-applet children
 - Bus protocol 1.1: `fs.fstat` (stat an open fd, even after an unlink) and `fs.copyfile`
   (with `COPYFILE_EXCL`) answer now; they returned ENOSYS. The opcodes that still have no
   handler are marked reserved.
@@ -28,6 +34,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   its unregister now removes the rule too.
 
 ### Fixed
+- nodert `crypto.randomBytes` / `randomFillSync` over 64 KiB threw: they fill in chunks
+  now. `randomInt` uses the CSPRNG without modulo bias, instead of `Math.random`.
+- `zlib` brotli under a Node host failed with "needs the wasm backend": the service took
+  the browser stream branch because Node has `CompressionStream` too.
 - CAS objects are copy-on-write. A write, truncate, chmod or utimes through a
   `node_modules` hard link gives that path its own copy, and the shared object and the other
   links stay intact. Before, patching one package's file changed it everywhere, and

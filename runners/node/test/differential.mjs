@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Kernel, registerBuiltinServices } from "../../../kernel/index.mjs";
+import { registerNodertDelegate } from "../src/host/delegate.mjs";
 import { runNode } from "../src/host/runtime.mjs";
 import { BUILTINS } from "./corpus-builtins.mjs";
 
@@ -76,6 +77,7 @@ const withDir = (dir, src) => `const D=${JSON.stringify(dir)};\n${src}`;
 async function runOnNodert(entry) {
   const kernel = new Kernel();
   await registerBuiltinServices(kernel); // zlib & co. are kernel services
+  registerNodertDelegate(kernel); // child_process.spawnSync("node", …) runs a nodert child
   if (entry.seedDirs) for (const d of entry.seedDirs) kernel.vfs.mkdir(d, 0o777);
   if (entry.seed) for (const [p, c] of Object.entries(entry.seed)) kernel.vfs.rootMem.createFile(p, c);
   let src = entry.src, cwd = "/";
