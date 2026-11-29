@@ -97,6 +97,22 @@ test("KernelError basic shape", () => {
   assert(e instanceof Error, "instanceof Error");
 });
 
+test("ERRNO is Linux's asm-generic numbering", () => {
+  const linux = { EPERM: 1, ENOENT: 2, EIO: 5, EAGAIN: 11, ENOMSG: 42, EIDRM: 43, ENODATA: 61, ENOLINK: 67,
+    EPROTO: 71, EMULTIHOP: 72, EBADMSG: 74, EOVERFLOW: 75, EILSEQ: 84, ENOTSOCK: 88, ENOTSUP: 95,
+    EOPNOTSUPP: 95, ENETDOWN: 100, ENETUNREACH: 101, ENETRESET: 102, ETIMEDOUT: 110, EHOSTDOWN: 112,
+    ESTALE: 116, EDQUOT: 122, ECANCELED: 125, EOWNERDEAD: 130, ENOTRECOVERABLE: 131 };
+  for (const [name, num] of Object.entries(linux)) assertEqual(ERRNO[name], num, name);
+  // One name per number, except the Linux aliases.
+  const aliases = new Set(["EOPNOTSUPP"]);
+  const seen = new Map();
+  for (const [name, num] of Object.entries(ERRNO)) {
+    if (aliases.has(name)) continue;
+    assert(!seen.has(num), `${name} and ${seen.get(num)} share ${num}`);
+    seen.set(num, name);
+  }
+});
+
 test("KernelError.fromNegative round-trips MemFS returns", () => {
   const e = KernelError.fromNegative(-17);
   assertEqual(e.errno, 17, "errno");

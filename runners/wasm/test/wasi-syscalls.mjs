@@ -13,7 +13,8 @@
 
 import { Kernel, registerBuiltinServices } from "../../../kernel/index.mjs";
 import { OP } from "../../../kernel/bus/opcodes.mjs";
-import { createWasiShim } from "../src/wasi-shim.mjs";
+import { createWasiShim, toWasiErrno } from "../src/wasi-shim.mjs";
+import { ERRNO } from "../../../kernel/errno.mjs";
 import { runWasm } from "../src/wasm-runtime.mjs";
 import { appPreopens, createWasmAppRunner } from "../src/wasm-app.mjs";
 import { stdinEchoModule, envDumpModule } from "./wasm-fixtures.mjs";
@@ -393,6 +394,17 @@ await test("out-of-bounds guest pointers are EFAULT, never a trap", async () => 
   assertEqual(shim.environ_sizes_get(end, end), 21, "environ_sizes_get result pointer past the end");
   assertEqual(shim.args_get(-8, -8), 21, "args_get with wrapped pointers");
   assertEqual(shim.fd_write(1, end - 4, 4, 0), 21, "fd_write iovec past the end");
+});
+
+await test("kernel errnos map to their WASI numbers (not the EIO fallback)", () => {
+  // wasi_snapshot_preview1 `errno` values for a spread of names, incl. ones the
+  // old 25-entry table sent to EIO.
+  const want = { EPERM: 63, ENOENT: 44, EINTR: 27, EIO: 29, EBADF: 8, EAGAIN: 6, EACCES: 2, EFAULT: 21,
+    ENOTTY: 59, EPIPE: 64, ENOTSOCK: 57, EOPNOTSUPP: 58, ENOTSUP: 58, ECONNREFUSED: 14, ECONNRESET: 15,
+    EADDRINUSE: 3, ETIMEDOUT: 73, EILSEQ: 25, EDQUOT: 19, EPROTO: 65, ENETDOWN: 38, EOVERFLOW: 61 };
+  for (const [name, wasi] of Object.entries(want)) assertEqual(toWasiErrno({ errno: ERRNO[name] }), wasi, name);
+  assertEqual(toWasiErrno({ errno: 9999 }), 29, "unknown errno → EIO");
+  assertEqual(toWasiErrno(undefined), 29, "no error object → EIO");
 });
 
 console.log(`\n=== WASI shim syscalls + wasm-app semantics: ${passed} passed, ${failed} failed ===`);

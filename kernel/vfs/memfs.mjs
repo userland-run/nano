@@ -2,6 +2,8 @@
 // Copyright (C) 2026 And The Next GmbH - https://userland.run
 // Part of NanoVM; dual-licensed - see LICENSE.md.
 
+import { ERRNO } from "../errno.mjs";
+
 /**
  * In-memory POSIX-like filesystem for NanoVM.
  * Provides FSNode (inode) and MemFS (filesystem operations) classes.
@@ -71,22 +73,22 @@ const O_APPEND    = 0x400;
 const O_DIRECTORY = 0x10000;
 const O_NOFOLLOW  = 0x20000;
 
-// Errors
-const EPERM    = -1;
-const ENOENT   = -2;
-const EBADF    = -9;
-const EEXIST   = -17;
-const ENOTDIR  = -20;
-const EBUSY    = -16;
-const ELOOP    = -40;
+// Errors: MemFS returns negative Linux errnos (the kernel/errno.mjs table).
+const EPERM     = -ERRNO.EPERM;
+const ENOENT    = -ERRNO.ENOENT;
+const EBADF     = -ERRNO.EBADF;
+const EEXIST    = -ERRNO.EEXIST;
+const ENOTDIR   = -ERRNO.ENOTDIR;
+const EBUSY     = -ERRNO.EBUSY;
+const ELOOP     = -ERRNO.ELOOP;
+const EISDIR    = -ERRNO.EISDIR;
+const EINVAL    = -ERRNO.EINVAL;
+const EMFILE    = -ERRNO.EMFILE;
+const ENOSPC    = -ERRNO.ENOSPC;
+const EFBIG     = -ERRNO.EFBIG;
+const ENOTEMPTY = -ERRNO.ENOTEMPTY;
 /** Symlinks followed while resolving one path before ELOOP (Linux: 40). */
 const MAX_SYMLINKS = 40;
-const EISDIR   = -21;
-const EINVAL   = -22;
-const EMFILE   = -24;
-const ENOSPC   = -28;
-const EFBIG    = -27;
-const ENOTEMPTY = -39;
 
 // Largest file MemFS will grow (a JS typed array must fit it, and a guest
 // pwrite at a huge offset must fail cleanly instead of throwing RangeError).

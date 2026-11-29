@@ -7,12 +7,11 @@
 // Upstream lib/fs.js runs verbatim in M1 (needs the full fs binding + streams).
 // All I/O flows through the sync Syscall Bus plane. Divergence: DIV-FS-M0.
 
+import { ERRNO } from "../../../../kernel/errno.mjs";
 const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 0x40, O_TRUNC = 0x200, O_APPEND = 0x400, O_EXCL = 0x80;
 
 // Node-shaped errors: `code`, negative `errno`, `syscall`, `path` and the
 // "ENOENT: no such file or directory, open '/x'" message libraries match on.
-const ERRNO = { EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EAGAIN: 11, EACCES: 13, EEXIST: 17, EXDEV: 18, ENOTDIR: 20,
-  EISDIR: 21, EINVAL: 22, EMFILE: 24, ENOSPC: 28, EROFS: 30, ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40 };
 const DESC = { EPERM: "operation not permitted", ENOENT: "no such file or directory", EIO: "i/o error",
   EBADF: "bad file descriptor", EAGAIN: "resource temporarily unavailable", EACCES: "permission denied",
   EEXIST: "file already exists", EXDEV: "cross-device link not permitted", ENOTDIR: "not a directory",

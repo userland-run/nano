@@ -20,7 +20,7 @@ import { applyUtimens } from "./utimens.mjs";
 import { VM, FD_ENTRY, FS_REQUEST, VM_STRUCT_SIZE as LAYOUT_STRUCT_SIZE, VM_ABI_VERSION } from "./vm-layout.generated.mjs";
 /** Byte offset of guest register x<n> in the Vm struct. */
 const REG = (n) => VM.x + n * 8;
-import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
+import { Kernel, FetchBridge, ERRNO } from "../../../kernel/index.mjs";
 
 // ============================================================
 // VM struct constants (must match src/types.rs)
@@ -48,6 +48,13 @@ const O_APPEND   = 0x400;
 const O_CLOEXEC  = 0x80000;
 const SETFL_MASK = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x40000; // F_SETFL-settable bits
 const AT_FDCWD   = -100;
+// host_fd values of the sentinel device files (not errnos): /dev/__snapshot__
+// and /dev/__net__ writes are intercepted by the host.
+const SNAPSHOT_SENTINEL_FD = -99;
+const NET_SENTINEL_FD = -98;
+// vm_inject_connection results < 0 (not errnos): -1 no listener on the port,
+// -2 out of socket slots, -3 the accept backlog is full.
+const INJECT_BACKLOG_FULL = -3;
 const AT_EMPTY_PATH = 0x1000;
 
 // VM struct offsets
@@ -827,11 +834,11 @@ class NanoVM {
   _interpFor(elfBytes) {
     const p = elfInterp(elfBytes);
     if (p === null) return null;
-    if (!p || !this._exports.vm_load_elf_interp) return -8;
+    if (!p || !this._exports.vm_load_elf_interp) return -ERRNO.ENOEXEC;
     const node = this._memfs.resolve(p, true);
-    if (!node || !node.isFile || !node.data || !node.data.length) return -2;
+    if (!node || !node.isFile || !node.data || !node.data.length) return -ERRNO.ENOENT;
     const b = node.data;
-    if (checkElf(b, this._ramSize) || !elfIsDyn(b) || elfInterp(b) !== null) return -8;
+    if (checkElf(b, this._ramSize) || !elfIsDyn(b) || elfInterp(b) !== null) return -ERRNO.ENOEXEC;
     return b;
   }
 
@@ -847,7 +854,7 @@ class NanoVM {
     mem.set(elfBytes, this._ramPtr);
     if (!interp) return X.vm_load_elf(this._vmPtr, 0, elfBytes.length);
     const tmp = Math.floor((this._ramSize - 12 * 1024 * 1024 - interp.length) / 65536) * 65536;
-    if (tmp <= elfBytes.length) return -12;
+    if (tmp <= elfBytes.length) return -ERRNO.ENOMEM;
     mem.set(interp, this._ramPtr + tmp);
     return X.vm_load_elf_interp(this._vmPtr, 0, elfBytes.length, tmp, interp.length);
   }
@@ -1861,7 +1868,7 @@ class NanoVM {
         await this._parkServer(timeoutMs);
         this._pollConnections();
         const dv = new DataView(this._memory.buffer);
-        dv.setBigInt64(this._vmPtr + REG(10), BigInt(-4), true); // a0 = -EINTR
+        dv.setBigInt64(this._vmPtr + REG(10), BigInt(-ERRNO.EINTR), true); // a0
         dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
         iter--;
         continue;
@@ -2180,12 +2187,12 @@ class NanoVM {
       if (dirfd === AT_FDCWD) {
         base = this._readCwd();
       } else {
-        if (dirfd < 0 || dirfd >= MAX_FDS) return -9; // EBADF
+        if (dirfd < 0 || dirfd >= MAX_FDS) return -ERRNO.EBADF;
         const fe = this._fdRead(new DataView(this._memory.buffer), dirfd);
-        if (fe.fd_type === FD_TYPE_NONE) return -9;
-        if (fe.fd_type !== FD_TYPE_DIR) return -20; // ENOTDIR
+        if (fe.fd_type === FD_TYPE_NONE) return -ERRNO.EBADF;
+        if (fe.fd_type !== FD_TYPE_DIR) return -ERRNO.ENOTDIR;
         const desc = this._memfs.openFiles.get(fe.host_fd);
-        if (!desc) return -9;
+        if (!desc) return -ERRNO.EBADF;
         base = this._memfs._pathOf(desc.node);
       }
     }
@@ -2226,7 +2233,7 @@ class NanoVM {
       const o = this._vmPtr + FD_TABLE_OFF + i * FD_ENTRY_SIZE;
       if (dv.getInt32(o, true) === FD_TYPE_NONE) return i;
     }
-    return -24; // EMFILE
+    return -ERRNO.EMFILE;
   }
 
   /** The shared open-file description behind a FILE/DIR guest fd, or null. */
@@ -2285,13 +2292,13 @@ class NanoVM {
     let total = 0;
     for (let i = 0; ; i++) {
       const at = Number(gptr) + i * 8;
-      if (at + 8 > this._ramSize) return -14;
+      if (at + 8 > this._ramSize) return -ERRNO.EFAULT;
       const strPtr = Number(dv.getBigUint64(this._ramPtr + at, true));
       if (strPtr === 0) break;
       const str = this._readGuestCStr(strPtr);
-      if (str === null) return this._readGuestCStr(strPtr, Infinity) === null ? -14 : -7;
+      if (str === null) return this._readGuestCStr(strPtr, Infinity) === null ? -ERRNO.EFAULT : -ERRNO.E2BIG;
       total += str.length + 1 + 8;
-      if (total > 2 * 1024 * 1024) return -7;
+      if (total > 2 * 1024 * 1024) return -ERRNO.E2BIG;
       out.push(str);
     }
     return out;
@@ -2535,15 +2542,15 @@ class NanoVM {
 
     // Resolve the target in the guest VFS (following symlinks).
     let target = this._memfs.resolve(execPath, true);
-    if (!target || !target.isFile) return fail(-2); // ENOENT
-    if (!(target.mode & 0o111)) return fail(-13); // EACCES — present but not executable
+    if (!target || !target.isFile) return fail(-ERRNO.ENOENT);
+    if (!(target.mode & 0o111)) return fail(-ERRNO.EACCES); // present but not executable
 
     // `#!` scripts (Linux binfmt_script): the first line (≤ 255 bytes) names
     // the interpreter and at most one argument; the interpreter runs with
     // [interp, arg?, script, argv[1..]]. Interpreters may be scripts too, up
     // to 4 levels (then ELOOP).
     for (let depth = 0; target.data && target.data[0] === 0x23 && target.data[1] === 0x21; depth++) {
-      if (depth >= 4) return fail(-40); // ELOOP
+      if (depth >= 4) return fail(-ERRNO.ELOOP);
       const head = target.data.subarray(2, Math.min(target.data.length, 256));
       let nl = head.indexOf(0x0a);
       if (nl < 0) nl = head.length;
@@ -2551,13 +2558,13 @@ class NanoVM {
       const sp = line.search(/[ \t]/);
       const interp = sp < 0 ? line : line.slice(0, sp);
       const optArg = sp < 0 ? "" : line.slice(sp).replace(/^[ \t]+/, "");
-      if (!interp) return fail(-8); // ENOEXEC: "#!" with no interpreter
+      if (!interp) return fail(-ERRNO.ENOEXEC); // "#!" with no interpreter
       const scriptArg = execPath;
       const interpPath = this._resolvePath(interp, AT_FDCWD);
       if (typeof interpPath === "number") return fail(interpPath);
       const it = this._memfs.resolve(interpPath, true);
-      if (!it || !it.isFile) return fail(-2);
-      if (!(it.mode & 0o111)) return fail(-13);
+      if (!it || !it.isFile) return fail(-ERRNO.ENOENT);
+      if (!(it.mode & 0o111)) return fail(-ERRNO.EACCES);
       argv.splice(0, argv.length ? 1 : 0, interp, ...(optArg ? [optArg] : []), scriptArg);
       execPath = interpPath;
       target = it;
@@ -2575,7 +2582,7 @@ class NanoVM {
     // Everything elf.rs would reject is rejected HERE, while the old image is
     // still intact and execve can return an error to it (point of no return
     // is _resetVM below).
-    const bad = elfBytes ? checkElf(elfBytes, this._ramSize) : -8;
+    const bad = elfBytes ? checkElf(elfBytes, this._ramSize) : -ERRNO.ENOEXEC;
     if (bad) return fail(bad);
     // A dynamic executable's interpreter must exist and be loadable too.
     const interp = this._interpFor(elfBytes);
@@ -2735,7 +2742,7 @@ class NanoVM {
       return;
     }
     if (!r.error && r.copied > 0) this._noteWrite(bufPtr, r.copied);
-    this._setA0(dv, r.error ? -5 /* EIO */ : r.copied);
+    this._setA0(dv, r.error ? -ERRNO.EIO : r.copied);
     dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
   }
 
@@ -2818,7 +2825,7 @@ class NanoVM {
       this._blockedOnStdin = false;
       this._blockedOnNet = false;
       this._asyncNet = null;
-      this._setA0(dv, -5); // EIO
+      this._setA0(dv, -ERRNO.EIO);
       dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
     }
   }
@@ -2935,7 +2942,7 @@ class NanoVM {
           return done(0);
         }
       }
-      return done(-3); // ESRCH
+      return done(-ERRNO.ESRCH);
     }
 
     if (syscallNr === SYS_WAIT4) {
@@ -2945,8 +2952,8 @@ class NanoVM {
       for (let i = 0; i < this._zombies.length; i++) {
         if (wpid <= 0 || this._zombies[i].pid === wpid) { zi = i; break; }
       }
-      if (zi < 0) return done(-10); // ECHILD
-      if (statusPtr && !this._guestOk(statusPtr, 4)) return done(-14); // EFAULT
+      if (zi < 0) return done(-ERRNO.ECHILD);
+      if (statusPtr && !this._guestOk(statusPtr, 4)) return done(-ERRNO.EFAULT);
       const z = this._zombies.splice(zi, 1)[0];
       // wait status: WEXITSTATUS = (status >> 8) & 0xff.
       if (statusPtr) {
@@ -2960,13 +2967,13 @@ class NanoVM {
 
     if (syscallNr === SYS_CHDIR) {
       if (typeof path === "number") return done(path);
-      if (!rawPath) return done(-2); // ENOENT
+      if (!rawPath) return done(-ERRNO.ENOENT);
       const node = memfs.resolve(path, true);
-      if (!node) return done(-2);
-      if (!node.isDir) return done(-20); // ENOTDIR
+      if (!node) return done(-ERRNO.ENOENT);
+      if (!node.isDir) return done(-ERRNO.ENOTDIR);
       // Store the canonical (physical) path, like the kernel's getcwd().
       const canon = new TextEncoder().encode(memfs._pathOf(node));
-      if (canon.length >= 256) return done(-36); // ENAMETOOLONG (vm.cwd is 256 bytes)
+      if (canon.length >= 256) return done(-ERRNO.ENAMETOOLONG); // vm.cwd is 256 bytes
       const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
       cwd.fill(0);
       cwd.set(canon);
@@ -2982,39 +2989,39 @@ class NanoVM {
 
     // Snapshot sentinel: detect openat for /dev/__snapshot__
     // writeFileSync will open, write, then close. We intercept the open
-    // to assign a sentinel host_fd (-99), and intercept the write to that
+    // to assign SNAPSHOT_SENTINEL_FD as its host_fd, and intercept the write to that
     // fd to trigger the snapshot.
     if (syscallNr === SYS_OPENAT && path === "/dev/__snapshot__") {
       const newGfd = this._fdAlloc(dv);
       if (newGfd >= 0) {
-        this._fdWrite(dv, newGfd, FD_TYPE_FILE, -99, 0, 0);
+        this._fdWrite(dv, newGfd, FD_TYPE_FILE, SNAPSHOT_SENTINEL_FD, 0, 0);
       }
-      return done(newGfd >= 0 ? newGfd : -28);
+      return done(newGfd >= 0 ? newGfd : -ERRNO.ENOSPC);
     }
 
-    // Network sentinel: openat /dev/__net__ assigns host_fd -98. The guest writes
+    // Network sentinel: openat /dev/__net__ assigns NET_SENTINEL_FD. The guest writes
     // a request ("METHOD URL\nHeader: v\n\nbody") then reads back an HTTP-like
     // response; the actual host fetch runs in the (async) run loop after close.
     if (syscallNr === SYS_OPENAT && path === "/dev/__net__") {
-      if (this._netDisabled) return done(-13); // EACCES
+      if (this._netDisabled) return done(-ERRNO.EACCES);
       // A fully-consumed previous response (guest saw EOF/EIO) is stale — drop
       // it so this open can start a fresh request/response cycle.
       if (this._netStream && this._netStream.eofDelivered) this._netStream = null;
       const newGfd = this._fdAlloc(dv);
-      if (newGfd >= 0) this._fdWrite(dv, newGfd, FD_TYPE_FILE, -98, 0, 0);
-      return done(newGfd >= 0 ? newGfd : -28);
+      if (newGfd >= 0) this._fdWrite(dv, newGfd, FD_TYPE_FILE, NET_SENTINEL_FD, 0, 0);
+      return done(newGfd >= 0 ? newGfd : -ERRNO.ENOSPC);
     }
-    // Handle sentinel fd operations (host_fd === -99)
+    // Handle sentinel fd operations (host_fd === SNAPSHOT_SENTINEL_FD)
     if (gfd >= 0 && gfd < MAX_FDS && syscallNr !== SYS_MMAP) {
       const fe = this._fdRead(dv, gfd);
-      if (fe.host_fd === -99) {
+      if (fe.host_fd === SNAPSHOT_SENTINEL_FD) {
         if (syscallNr === SYS_WRITE) {
           // Pretend write succeeded
           return done(bufLen || arg1);
         }
         if (syscallNr === SYS_FSTAT) {
           // Return fake regular file stat
-          if (!this._guestOk(arg1 >>> 0, 128)) return done(-14);
+          if (!this._guestOk(arg1 >>> 0, 128)) return done(-ERRNO.EFAULT);
           const statBufPhys = ramPtr + (arg1 >>> 0);
           new Uint8Array(this._memory.buffer, statBufPhys, 128).fill(0);
           const sdv = new DataView(this._memory.buffer, statBufPhys, 128);
@@ -3031,18 +3038,18 @@ class NanoVM {
           return done(0);
         }
       }
-      // Network sentinel fd (host_fd === -98): accumulate the request on write,
+      // Network sentinel fd (host_fd === NET_SENTINEL_FD): accumulate the request on write,
       // serve the streamed response on read; close after a write triggers fetch.
-      if (fe.host_fd === -98) {
+      if (fe.host_fd === NET_SENTINEL_FD) {
         if (syscallNr === SYS_WRITE) {
           const count = bufLen || arg1;
-          if (!this._guestOk(bufPtr, count)) return done(-14);
+          if (!this._guestOk(bufPtr, count)) return done(-ERRNO.EFAULT);
           (this._netReq = this._netReq || []).push(
             new Uint8Array(this._memory.buffer, ramPtr + bufPtr, count).slice());
           return done(count);
         }
         if (syscallNr === SYS_READ) {
-          if (!this._guestOk(bufPtr, bufLen)) return done(-14);
+          if (!this._guestOk(bufPtr, bufLen)) return done(-ERRNO.EFAULT);
           // First read after a written request (single-fd RDWR shim): fetch first,
           // then serve — the run loop awaits and calls _serveNetRead.
           if (this._netReq && this._netReq.length && !this._netStream) {
@@ -3053,7 +3060,7 @@ class NanoVM {
           return;
         }
         if (syscallNr === SYS_FSTAT) {
-          if (!this._guestOk(arg1 >>> 0, 128)) return done(-14);
+          if (!this._guestOk(arg1 >>> 0, 128)) return done(-ERRNO.EFAULT);
           const statBufPhys = ramPtr + (arg1 >>> 0);
           new Uint8Array(this._memory.buffer, statBufPhys, 128).fill(0);
           const sdv = new DataView(this._memory.buffer, statBufPhys, 128);
@@ -3080,7 +3087,7 @@ class NanoVM {
     switch (syscallNr) {
 
       case SYS_OPENAT: {
-        if (!rawPath) { result = -2; break; } // ENOENT
+        if (!rawPath) { result = -ERRNO.ENOENT; break; }
         const flags = arg1;
         const mode = arg2;
         const hostFd = memfs.open(path, flags, mode);
@@ -3102,9 +3109,9 @@ class NanoVM {
       }
 
       case SYS_CLOSE: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (fe.fd_type === FD_TYPE_NONE) { result = -9; break; }
+        if (fe.fd_type === FD_TYPE_NONE) { result = -ERRNO.EBADF; break; }
         // Drop this fd, then release the description / pipe only if it was the
         // last reference (dups, and fork parents' tables, keep it alive).
         this._fdClear(dv, gfd);
@@ -3116,7 +3123,7 @@ class NanoVM {
       case SYS_FCNTL: {
         // F_SETFL on a FILE/DIR fd: the status flags live on the shared
         // description (Rust already updated this process's fd copies).
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(this._fdRead(dv, gfd));
         if (desc && arg1 === 4) desc.flags = (desc.flags & ~SETFL_MASK) | (arg2 & SETFL_MASK);
         result = 0;
@@ -3124,12 +3131,12 @@ class NanoVM {
       }
 
       case SYS_LSEEK: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (fe.fd_type === FD_TYPE_NONE) { result = -9; break; }
-        if (fe.fd_type === FD_TYPE_PIPE) { result = -29; break; } // ESPIPE
+        if (fe.fd_type === FD_TYPE_NONE) { result = -ERRNO.EBADF; break; }
+        if (fe.fd_type === FD_TYPE_PIPE) { result = -ERRNO.ESPIPE; break; }
         const desc = this._desc(fe);
-        if (!desc) { result = -29; break; }
+        if (!desc) { result = -ERRNO.ESPIPE; break; }
         const offset = arg1;
         const whence = arg2;
         let newOff;
@@ -3138,18 +3145,18 @@ class NanoVM {
         else if (whence === 2) {                                               // SEEK_END
           const sz = memfs.lseekSize(fe.host_fd);
           newOff = (sz < 0 ? 0 : sz) + offset;
-        } else { result = -22; break; }
-        if (newOff < 0) { result = -22; break; }
+        } else { result = -ERRNO.EINVAL; break; }
+        if (newOff < 0) { result = -ERRNO.EINVAL; break; }
         desc.offset = newOff;
         result = newOff;
         break;
       }
 
       case SYS_READ: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
         const count = bufLen || arg1;
-        if (!this._guestOk(bufPtr, count)) { result = -14; break; } // EFAULT
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         if (fe.fd_type === FD_TYPE_STDIN) {
           const avail = this._stdinAvailable();
           if (avail > 0) {
@@ -3170,13 +3177,13 @@ class NanoVM {
           // blocking read would wait — under serialized fork that writer can
           // only be this process or a suspended parent, so EOF stands in
           // (WS-4 makes pipes block); O_NONBLOCK gets the honest EAGAIN.
-          if (result === 0 && count > 0 && (fe.flags & O_NONBLOCK) && this._pipeEnds(fe.host_fd, true) > 0) result = -11;
+          if (result === 0 && count > 0 && (fe.flags & O_NONBLOCK) && this._pipeEnds(fe.host_fd, true) > 0) result = -ERRNO.EAGAIN;
           if (result > 0) this._noteWrite(bufPtr, result);
           break;
         }
-        if (fe.fd_type !== FD_TYPE_FILE && fe.fd_type !== FD_TYPE_DIR) { result = -9; break; }
+        if (fe.fd_type !== FD_TYPE_FILE && fe.fd_type !== FD_TYPE_DIR) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
-        if (!desc) { result = -9; break; }
+        if (!desc) { result = -ERRNO.EBADF; break; }
         if (this._isDevNull(desc.node)) { result = 0; break; } // /dev/null: always EOF
         if (this._isDevRandom(desc.node)) { // /dev/(u)random: CSPRNG bytes, never EOF
           randomFill(this._memory.buffer, ramPtr + bufPtr, count);
@@ -3197,7 +3204,7 @@ class NanoVM {
       case SYS_PREADV:
       case SYS_WRITEV:
       case SYS_PWRITEV: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
         const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
         const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
@@ -3206,9 +3213,9 @@ class NanoVM {
             : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
           break;
         }
-        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
-        if (!desc) { result = -9; break; }
+        if (!desc) { result = -ERRNO.EBADF; break; }
         if (this._isDevNull(desc.node)) { result = write ? iovTotal(dv, ramPtr, bufPtr, arg1) : 0; break; }
         if (this._isDevRandom(desc.node)) {
           result = write ? iovTotal(dv, ramPtr, bufPtr, arg1)
@@ -3229,12 +3236,12 @@ class NanoVM {
 
       case SYS_PREAD64: {
         // Read at an explicit offset (arg2) without moving the fd cursor.
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
         const count = bufLen || arg1;
-        if (!this._guestOk(bufPtr, count)) { result = -14; break; }
-        if (arg2 < 0) { result = -22; break; }
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
+        if (arg2 < 0) { result = -ERRNO.EINVAL; break; }
         result = memfs.pread(fe.host_fd, this._memory, ramPtr + bufPtr, count, arg2);
         if (result > 0) this._noteWrite(bufPtr, result);
         break;
@@ -3246,27 +3253,27 @@ class NanoVM {
       // "SQL logic error" / "Failed to execute statement". (pwritev delegates the
       // first non-empty iovec from Rust, exactly like preadv.)
       case SYS_PWRITE64: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
         const count = bufLen || arg1;
-        if (!this._guestOk(bufPtr, count)) { result = -14; break; }
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         result = memfs.pwrite(fe.host_fd, this._memory, ramPtr + bufPtr, count, arg2);
         break;
       }
 
       case SYS_WRITE: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
         const count = bufLen || arg1;
-        if (!this._guestOk(bufPtr, count)) { result = -14; break; }
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         if (fe.fd_type === FD_TYPE_PIPE) {
-          result = this._pipeBroken(fe.host_fd) ? -32 : this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count);
+          result = this._pipeBroken(fe.host_fd) ? -ERRNO.EPIPE : this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count);
           break;
         }
-        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
-        if (!desc) { result = -9; break; }
+        if (!desc) { result = -ERRNO.EBADF; break; }
         if (this._isDevNull(desc.node) || this._isDevRandom(desc.node)) { result = count; break; } // discard
         // O_APPEND is a property of the description: every write lands at EOF.
         let writeOff = desc.offset;
@@ -3281,14 +3288,14 @@ class NanoVM {
       }
 
       case SYS_GETDENTS64: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (fe.fd_type !== FD_TYPE_DIR) { result = -20; break; }
+        if (fe.fd_type !== FD_TYPE_DIR) { result = -ERRNO.ENOTDIR; break; }
         const desc = this._desc(fe);
-        if (!desc) { result = -9; break; }
+        if (!desc) { result = -ERRNO.EBADF; break; }
         const bufGuestAddr = arg1;
         const bufSize = arg2;
-        if (!this._guestOk(bufGuestAddr, bufSize)) { result = -14; break; }
+        if (!this._guestOk(bufGuestAddr, bufSize)) { result = -ERRNO.EFAULT; break; }
         // The directory cursor is the description's offset (lseek/rewinddir reset it).
         const r = memfs.getdents(fe.host_fd, this._memory, ramPtr + bufGuestAddr, bufSize, desc.offset);
         if (typeof r === "object") {
@@ -3302,16 +3309,16 @@ class NanoVM {
       }
 
       case SYS_FSTAT: {
-        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
         const fe = this._fdRead(dv, gfd);
-        if (!this._guestOk(arg1 >>> 0, 128)) { result = -14; break; }
+        if (!this._guestOk(arg1 >>> 0, 128)) { result = -ERRNO.EFAULT; break; }
         const statBufPhys = ramPtr + (arg1 >>> 0);
         if (fe.fd_type >= FD_TYPE_STDIN && fe.fd_type <= FD_TYPE_STDERR) {
           result = memfs._writeCharDevStat(this._memory, statBufPhys);
         } else if (fe.fd_type === FD_TYPE_FILE || fe.fd_type === FD_TYPE_DIR) {
           result = memfs.fstat(fe.host_fd, this._memory, statBufPhys);
         } else {
-          result = -9;
+          result = -ERRNO.EBADF;
         }
         if (result === 0) this._noteWrite(arg1 >>> 0, 128);
         break;
@@ -3323,12 +3330,12 @@ class NanoVM {
         const bufG = (isStatx ? arg2 : arg1) >>> 0;
         const flags = isStatx ? arg1 : arg2;
         const size = isStatx ? 256 : 128;
-        if (!this._guestOk(bufG, size)) { result = -14; break; }
+        if (!this._guestOk(bufG, size)) { result = -ERRNO.EFAULT; break; }
         const bufPhys = ramPtr + bufG;
         if (!rawPath) {
           // fstatat(fd, "", AT_EMPTY_PATH) / statx(fd, "", AT_EMPTY_PATH, …) —
           // libuv's fstat — stats the fd's own node (AT_FDCWD → the cwd).
-          if (!(flags & AT_EMPTY_PATH)) { result = -2; break; }
+          if (!(flags & AT_EMPTY_PATH)) { result = -ERRNO.ENOENT; break; }
           let node;
           if (gfd === AT_FDCWD) node = memfs.resolve(this._readCwd());
           else if (gfd >= 0 && gfd < MAX_FDS) {
@@ -3343,7 +3350,7 @@ class NanoVM {
             const desc = this._desc(fe);
             node = desc && desc.node;
           }
-          if (!node) { result = -9; break; }
+          if (!node) { result = -ERRNO.EBADF; break; }
           result = isStatx ? memfs._writeStatx(node, this._memory, bufPhys)
                            : memfs._writeStat(node, this._memory, bufPhys);
         } else {
@@ -3357,29 +3364,29 @@ class NanoVM {
       case SYS_READLINKAT: {
         const rBufG = arg1 >>> 0;
         const rCount = arg2;
-        if (!this._guestOk(rBufG, rCount)) { result = -14; break; }
+        if (!this._guestOk(rBufG, rCount)) { result = -ERRNO.EFAULT; break; }
         result = memfs.readlink(path, this._memory, ramPtr + rBufG, rCount);
         if (result > 0) this._noteWrite(rBufG, result);
         break;
       }
 
       case SYS_MKDIRAT: {
-        result = rawPath ? memfs.mkdir(path, arg1) : -2;
+        result = rawPath ? memfs.mkdir(path, arg1) : -ERRNO.ENOENT;
         break;
       }
 
       case SYS_UNLINKAT: {
-        result = rawPath ? memfs.unlink(path, arg1) : -2;
+        result = rawPath ? memfs.unlink(path, arg1) : -ERRNO.ENOENT;
         break;
       }
 
       case SYS_FACCESSAT: {
-        result = rawPath ? memfs.access(path) : -2;
+        result = rawPath ? memfs.access(path) : -ERRNO.ENOENT;
         break;
       }
 
       case SYS_FCHMODAT: {
-        result = rawPath ? memfs.chmod(path, arg1) : -2;
+        result = rawPath ? memfs.chmod(path, arg1) : -ERRNO.ENOENT;
         break;
       }
 
@@ -3388,8 +3395,8 @@ class NanoVM {
         const raw2 = rawPath2();
         const path2 = this._resolvePath(raw2, arg1);
         if (typeof path2 === "number") { result = path2; break; }
-        if (!rawPath || !raw2) { result = -2; break; }
-        if ((arg2 & 1) && memfs.resolve(path2, false)) { result = -17; break; } // EEXIST
+        if (!rawPath || !raw2) { result = -ERRNO.ENOENT; break; }
+        if ((arg2 & 1) && memfs.resolve(path2, false)) { result = -ERRNO.EEXIST; break; }
         result = memfs.rename(path, path2);
         break;
       }
@@ -3398,42 +3405,42 @@ class NanoVM {
         // arg1 = struct timespec times[2] (0 = now), arg2 = flags. An empty
         // path with a dirfd is futimens(fd).
         const AT_SYMLINK_NOFOLLOW = 0x100;
-        if (arg2 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { result = -22; break; }
+        if (arg2 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { result = -ERRNO.EINVAL; break; }
         let node;
         if (!rawPath) {
-          if (gfd === AT_FDCWD) { result = -2; break; } // "" relative to the cwd (NULL is EFAULT in Rust)
+          if (gfd === AT_FDCWD) { result = -ERRNO.ENOENT; break; } // "" relative to the cwd (NULL is EFAULT in Rust)
           const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
           const desc = fe && this._desc(fe);
-          if (!desc) { result = -9; break; }
+          if (!desc) { result = -ERRNO.EBADF; break; }
           node = desc.node;
         } else {
           node = memfs.resolve(path, !(arg2 & AT_SYMLINK_NOFOLLOW));
-          if (!node) { result = -2; break; }
+          if (!node) { result = -ERRNO.ENOENT; break; }
         }
         const timesG = arg1 >>> 0;
-        if (timesG && !this._guestOk(timesG, 32)) { result = -14; break; }
+        if (timesG && !this._guestOk(timesG, 32)) { result = -ERRNO.EFAULT; break; }
         result = applyUtimens(dv, timesG ? ramPtr + timesG : -1, node);
         break;
       }
 
       case SYS_TRUNCATE: {
-        result = rawPath ? memfs.truncate(path, arg1) : -2;
+        result = rawPath ? memfs.truncate(path, arg1) : -ERRNO.ENOENT;
         break;
       }
 
       case SYS_FTRUNCATE: {
         // Linux: EINVAL unless a regular file open for writing.
         const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
-        if (!fe || fe.fd_type === 0) { result = -9; break; }
+        if (!fe || fe.fd_type === 0) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
-        if (!desc || !desc.node.isFile || (desc.flags & 3) === 0) { result = -22; break; }
+        if (!desc || !desc.node.isFile || (desc.flags & 3) === 0) { result = -ERRNO.EINVAL; break; }
         result = memfs.ftruncate(fe.host_fd, arg1);
         break;
       }
 
       case SYS_FCHMOD: {
         const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
-        if (!fe || fe.fd_type === 0) { result = -9; break; }
+        if (!fe || fe.fd_type === 0) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
         if (!desc) { result = 0; break; } // pipes/sockets/ttys: nothing to record
         desc.node.mode = (desc.node.mode & ~0o7777) | (arg1 & 0o7777);
@@ -3445,7 +3452,7 @@ class NanoVM {
         // fd = olddirfd, arg1 = newdirfd, arg2 = flags (AT_SYMLINK_FOLLOW 0x400).
         const path2 = this._resolvePath(rawPath2(), arg1);
         if (typeof path2 === "number") { result = path2; break; }
-        if (!rawPath || !rawPath2()) { result = -2; break; }
+        if (!rawPath || !rawPath2()) { result = -ERRNO.ENOENT; break; }
         let src = path;
         if (arg2 & 0x400) { const real = memfs.realpath(path); if (typeof real === "number") { result = real; break; } src = real; }
         result = memfs.link(src, path2);
@@ -3455,7 +3462,7 @@ class NanoVM {
       case SYS_SYMLINKAT: {
         // path = the link (resolved against newdirfd); path2 = the target, verbatim.
         const target = rawPath2();
-        if (!target || !rawPath) { result = -2; break; }
+        if (!target || !rawPath) { result = -ERRNO.ENOENT; break; }
         result = memfs.symlink(path, target);
         break;
       }
@@ -3465,9 +3472,9 @@ class NanoVM {
         // copy up to bufLen bytes of the file at offset arg2 to guest arg1.
         const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
         const desc = fe && this._desc(fe);
-        if (!desc || !desc.node.isFile) { result = -19; break; } // ENODEV
+        if (!desc || !desc.node.isFile) { result = -ERRNO.ENODEV; break; }
         const gaddr = arg1;
-        if (!this._guestOk(gaddr, bufLen)) { result = -14; break; }
+        if (!this._guestOk(gaddr, bufLen)) { result = -ERRNO.EFAULT; break; }
         const n = memfs.pread(fe.host_fd, this._memory, ramPtr + gaddr, bufLen, arg2);
         if (n < 0) { result = n; break; }
         this._noteWrite(gaddr, n);
@@ -3477,7 +3484,7 @@ class NanoVM {
 
       default: {
         console.warn(`[NanoVM] unhandled FS syscall ${syscallNr}`);
-        result = -38; // ENOSYS
+        result = -ERRNO.ENOSYS;
         break;
       }
     }
@@ -3529,7 +3536,7 @@ class VirtualServer {
     new Uint8Array(vm._memory.buffer).set(requestBytes.subarray(0, first), vm._scratchPtr);
     const connId = X.vm_inject_connection(vm._vmPtr, port, vm._scratchPtr, first);
 
-    if (connId === -3) {
+    if (connId === INJECT_BACKLOG_FULL) {
       throw new Error(`inject_connection failed: ECONNREFUSED (accept backlog on port ${port} is full)`);
     }
     if (connId < 0) {
