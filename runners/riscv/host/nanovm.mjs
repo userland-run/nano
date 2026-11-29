@@ -108,6 +108,8 @@ const SYS_LSEEK      = 62;
 const SYS_READ       = 63;
 const SYS_NANOSLEEP  = 101;
 const SYS_KILL       = 129;
+const SYS_RT_SIGSUSPEND = 133;
+const SYS_RT_SIGTIMEDWAIT = 137;
 const VM_PID_OFF     = 576; // Vm.pid (i32), Vm.ppid at +4
 const SYS_CLOCK_NANOSLEEP = 115;
 const FD_TYPE_TIMERFD = 11;
@@ -1555,8 +1557,16 @@ class NanoVM {
           if (frame.held) this._exports.vm_fork_exit(this._vmPtr);
           this._forkRestore(frame.snap);
           for (const fe of childFds) this._releaseHost(fe.fd_type, fe.host_fd);
-          // Signals the child (or a grandchild) sent this parent while it was suspended.
-          for (const sig of frame.pendingSignals || []) X.vm_raise_signal?.(this._vmPtr, sig);
+          // SIGCHLD for the child that just exited (CLD_EXITED / CLD_KILLED), then
+          // the signals the child (or a grandchild) sent this parent while it
+          // was suspended — each with its sender in siginfo.
+          const z = this._zombies[this._zombies.length - 1];
+          if (X.vm_raise_signal_info) {
+            X.vm_raise_signal_info(this._vmPtr, 17, z.signal ? 2 : 1, z.pid, z.signal || z.exitCode);
+            for (const { sig, from } of frame.pendingSignals || []) X.vm_raise_signal_info(this._vmPtr, sig, 0, from, 0);
+          } else {
+            for (const { sig } of frame.pendingSignals || []) X.vm_raise_signal?.(this._vmPtr, sig);
+          }
           const fdv = new DataView(this._memory.buffer);
           this._setA0(fdv, frame.childPid);
           fdv.setInt32(this._vmPtr + 528, STATUS_OK, true);
@@ -2614,6 +2624,7 @@ class NanoVM {
     // A parked sleep (nanosleep/clock_nanosleep) or blocking timerfd read:
     // retry; while still pending, the run loop sleeps a moment.
     if (X.vm_io_retry && (syscallNr === SYS_NANOSLEEP || syscallNr === SYS_CLOCK_NANOSLEEP ||
+        syscallNr === SYS_RT_SIGSUSPEND || syscallNr === SYS_RT_SIGTIMEDWAIT ||
         (syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_TIMERFD))) {
       X.vm_io_retry(this._vmPtr);
       this._blockedOnTimer = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
@@ -2688,7 +2699,8 @@ class NanoVM {
         const t = frame.snap.vmStruct;
         const pid = new DataView(t.buffer, t.byteOffset).getInt32(VM_PID_OFF, true) || 1;
         if (pid === target) {
-          if (sig) (frame.pendingSignals ||= []).push(sig);
+          const from = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+          if (sig) (frame.pendingSignals ||= []).push({ sig, from });
           return done(0);
         }
       }

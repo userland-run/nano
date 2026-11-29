@@ -74,6 +74,18 @@ pub unsafe extern "C" fn vm_step(vm_ptr: u32, budget: i32) -> i32 {
     }
     vm.status = STATUS_RUNNING;
     let result = cpu::exec(vm, budget);
+    // An illegal instruction / breakpoint with a handler installed runs it.
+    if vm.status == STATUS_FAULT {
+        crate::syscall::fault_to_handler(vm);
+    }
+    // Budget boundary: due timers fire and pending signals are delivered here
+    // too — a guest spinning without syscalls still gets its Ctrl-C / SIGALRM.
+    if vm.status == STATUS_RUNNING {
+        crate::syscall::check_timers(vm);
+        if crate::syscall::signal_deliverable(vm) {
+            crate::syscall::deliver_signals(vm);
+        }
+    }
     if vm.status == STATUS_RUNNING {
         vm.status = STATUS_OK;
     }
@@ -339,6 +351,17 @@ pub unsafe extern "C" fn vm_set_pid(vm_ptr: u32, pid: i32, ppid: i32) {
     let slot = vm._tid_extra as usize;
     if slot < vm.thread_tids.len() {
         vm.thread_tids[slot] = pid;
+    }
+}
+
+/// Queue signal `sig` with the siginfo its handler sees: si_code, si_pid and
+/// (SIGCHLD) si_status — the host's SIGCHLD on a child exit, and signals
+/// another process sent to this one while it was suspended.
+#[no_mangle]
+pub unsafe extern "C" fn vm_raise_signal_info(vm_ptr: u32, sig: u32, code: i32, pid: i32, status: i32) {
+    if (1..=64).contains(&sig) {
+        let info = crate::syscall::SigInfo { code, pid, status, addr: 0 };
+        crate::syscall::raise_signal_info(&mut *(vm_ptr as *mut Vm), sig, info);
     }
 }
 

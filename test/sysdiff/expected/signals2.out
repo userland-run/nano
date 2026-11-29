@@ -1,0 +1,46 @@
+sigaction SA_SIGINFO: 0
+kill self: 0
+si_signo: 10
+si_code (SI_USER): 0
+si_pid is self: yes
+handler mask blocks the signal: yes
+handler mask blocks sa_mask: yes
+mask restored after return: yes
+ucontext pc saved: yes
+ucontext a0 = the syscall's result: 0
+frame below the interrupted sp: yes
+tkill si_code (SI_TKILL): -6
+SA_NODEFER leaves the signal unblocked: yes
+SA_RESETHAND ran once: 1
+SA_RESETHAND disposition after: 0
+nested order: 1>2<1<
+kill returns the a0 the handler wrote: 77
+FP register restored: yes
+frm restored: 0
+sigaltstack: 0
+handler ran on the alternate stack: yes
+sigaltstack reports SS_ONSTACK inside: yes
+nanosleep interrupted: -EINTR
+SIGALRM handler ran: 1
+SIGALRM si_code (SI_KERNEL): 128
+rem >= 1s: yes
+SIGALRM reached a busy loop: yes
+nanosleep with an ignored SIGALRM: 0
+rt_sigsuspend: -EINTR
+handler ran during sigsuspend: 1
+mask restored after sigsuspend: yes
+rt_sigtimedwait: 10
+sigtimedwait si_signo: 10
+handler did not run: 0
+rt_sigtimedwait nothing pending: -EAGAIN
+wait4 returns the child: yes
+SIGCHLD si_signo: 17
+SIGCHLD si_code (CLD_EXITED): 1
+SIGCHLD si_pid is the child: yes
+SIGCHLD si_status: 3
+SIGILL handler signo: 4
+SIGILL si_code (ILL_ILLOPC): 1
+SIGILL si_addr is the faulting pc: yes
+SIGTRAP handler signo: 5
+SIGTRAP si_code (TRAP_BRKPT): 1
+resumed after the faults: yes

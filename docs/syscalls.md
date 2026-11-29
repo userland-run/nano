@@ -89,13 +89,24 @@ Syscalls are handled in two ways:
 
 | Nr | Name | Notes |
 |----|------|-------|
-| 134 | rt_sigaction | Stub (returns 0; handlers are never recorded or delivered) |
-| 135 | rt_sigprocmask | Stub (returns 0; mask is not tracked) |
-| 132 | sigaltstack | Records alternate stack (ENOMEM below MINSIGSTKSZ, EINVAL on bad flags) |
+| 134 | rt_sigaction | Handler, flags and sa_mask (SA_SIGINFO, SA_RESTART, SA_NODEFER, SA_RESETHAND, SA_ONSTACK); SIGKILL/SIGSTOP refused |
+| 135 | rt_sigprocmask | Per-process mask (SIGKILL/SIGSTOP unblockable) |
+| 139 | rt_sigreturn | Restores registers, FP state, mask and alt-stack config from the signal frame |
+| 133 | rt_sigsuspend | Waits with a temporary mask; the original comes back when the handler returns |
+| 137 | rt_sigtimedwait | Takes a pending signal from the set (with siginfo) or waits, EAGAIN on timeout |
+| 132 | sigaltstack | Alternate signal stack (SS_ONSTACK reported while on it, EPERM to change it then, SS_AUTODISARM, ENOMEM below MINSIGSTKSZ) |
 | 136 | rt_sigpending | Signals raised but not yet delivered |
 | 129 | kill | This process (own pid, 0, -1, -pid) locally; a suspended fork parent gets the signal queued until it resumes; a zombie child accepts it; else ESRCH |
 | 130 | tkill | A thread of this process (ESRCH otherwise) |
 | 131 | tgkill | A thread of this process (tgid must be its pid) |
+
+Delivery builds the Linux riscv64 `rt_sigframe` (siginfo + ucontext with pc, x1–x31, f0–f31, fcsr) on the
+stack or alternate stack; handlers get `(signo, &siginfo, &ucontext)` and return through a trampoline in its
+own private page. Signals are delivered at syscall boundaries and when an instruction budget runs out (a
+busy loop still gets SIGINT/SIGALRM); an ignored signal never interrupts a blocking call; SA_RESTART
+re-issues read/write/wait4/accept/recvfrom instead of returning EINTR. SIGCHLD carries the child's pid
+and status; SIGILL/SIGTRAP reach an installed handler with `si_addr` = the faulting pc. Job-control stop
+signals are ignored (there is no job control).
 
 ### Time (internal)
 
@@ -105,6 +116,8 @@ Syscalls are handled in two ways:
 | 114 | clock_getres | Reports 1ms resolution |
 | 101 | nanosleep | Sleeps on the host clock (the VM parks; EINTR + `rem` on a signal). With other runnable guest threads it returns at once instead of stalling them |
 | 115 | clock_nanosleep | As nanosleep; CLOCK_REALTIME/MONOTONIC/BOOTTIME, TIMER_ABSTIME |
+| 103 | setitimer | ITIMER_REAL raises SIGALRM (one-shot or periodic; `alarm()` uses it); VIRTUAL/PROF accepted, never fire |
+| 102 | getitimer | Remaining time and interval of ITIMER_REAL |
 
 ### Timerfd (internal)
 

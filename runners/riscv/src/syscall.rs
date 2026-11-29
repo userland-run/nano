@@ -61,6 +61,10 @@ const SYS_SCHED_GETAFFINITY: u64 = 123;
 const SYS_SCHED_YIELD: u64 = 124;
 const SYS_KILL: u64 = 129;
 const SYS_RT_SIGPENDING: u64 = 136;
+const SYS_RT_SIGSUSPEND: u64 = 133;
+const SYS_RT_SIGTIMEDWAIT: u64 = 137;
+const SYS_GETITIMER: u64 = 102;
+const SYS_SETITIMER: u64 = 103;
 const SYS_TKILL: u64 = 130;
 const SYS_TGKILL: u64 = 131;
 const SYS_SIGALTSTACK: u64 = 132;
@@ -349,176 +353,540 @@ const NSIG: usize = 64;
 /// `kill -64` — SIGRTMAX — index past the end and abort the whole wasm.)
 const SIG_SLOTS: usize = NSIG + 1;
 const SIGINT: u32 = 2;
-const SIG_TRAMPOLINE: u64 = 0x800; // guest addr of the injected rt_sigreturn stub
+// --- POSIX signals (v1.0 WS-3b) ---------------------------------------------
+//
+// Delivery builds the Linux riscv64 rt_sigframe on the guest stack (or the
+// alternate signal stack): siginfo (128 bytes) followed by a ucontext whose
+// mcontext holds pc + x1..x31 and the FP registers. The handler runs with
+// a0 = signo, a1 = &siginfo, a2 = &ucontext, ra = the rt_sigreturn trampoline;
+// rt_sigreturn restores everything from that frame, so handlers nest, mask
+// (sa_mask, SA_NODEFER) and SA_RESETHAND/SA_ONSTACK/SS_AUTODISARM behave as on
+// Linux, and a handler that siglongjmps out simply abandons its frame.
+
+const SA_SIGINFO: u64 = 0x4;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const SS_ONSTACK: i32 = 1;
+const SS_DISABLE: i32 = 2;
+const SS_AUTODISARM: i32 = 1 << 31;
+/// SIGKILL / SIGSTOP can't be blocked.
+const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const SI_TKILL: i32 = -6;
+
+// rt_sigframe layout (Linux riscv64).
+const FRAME_SIZE: u64 = 128 + 960;
+const UC: u64 = 128; // struct ucontext
+const UC_STACK: u64 = UC + 16; // stack_t { ss_sp; ss_flags; ss_size }
+const UC_SIGMASK: u64 = UC + 40;
+const UC_MCONTEXT: u64 = UC + 176; // __gregs[32] ([0] = pc), then FP state
+const UC_FPREGS: u64 = UC_MCONTEXT + 256; // f[32] (u64), fcsr (u32)
 
 static mut SIG_HANDLERS: [u64; SIG_SLOTS] = [0; SIG_SLOTS]; // 0 = SIG_DFL, 1 = SIG_IGN, else addr
 static mut SIG_FLAGS: [u64; SIG_SLOTS] = [0; SIG_SLOTS];
-static mut SIG_SAVED_X: [u64; 32] = [0; 32];
-static mut SIG_SAVED_PC: u64 = 0;
-static mut SIG_ACTIVE: bool = false; // currently inside a handler
-static mut TRAMPOLINE_READY: bool = false;
+static mut SIG_MASKS: [u64; SIG_SLOTS] = [0; SIG_SLOTS]; // sa_mask
+
+/// What a pending signal's siginfo will say.
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub code: i32,
+    pub pid: i32,
+    pub status: i32,
+    pub addr: u64,
+}
+const NO_INFO: SigInfo = SigInfo { code: SI_USER, pid: 0, status: 0, addr: 0 };
+static mut SIG_INFO: [SigInfo; SIG_SLOTS] = [NO_INFO; SIG_SLOTS];
+
+/// Guest address of the rt_sigreturn trampoline page (0 = not mapped yet).
+static mut TRAMPOLINE: u64 = 0;
+/// While rt_sigsuspend waits: the mask to put back once a handler returns.
+static mut SUSPEND_MASK: u64 = 0;
+static mut SUSPENDED: bool = false;
+
+/// ITIMER_REAL (setitimer/alarm): next expiry and period, host ms (0 = off).
+static mut ITIMER_DEADLINE: f64 = 0.0;
+static mut ITIMER_INTERVAL: f64 = 0.0;
 
 pub unsafe fn signals_reset() {
     SIG_HANDLERS = [0; SIG_SLOTS];
     SIG_FLAGS = [0; SIG_SLOTS];
-    SIG_ACTIVE = false;
-    TRAMPOLINE_READY = false;
+    SIG_MASKS = [0; SIG_SLOTS];
+    SIG_INFO = [NO_INFO; SIG_SLOTS];
+    TRAMPOLINE = 0;
+    SUSPENDED = false;
+    ITIMER_DEADLINE = 0.0;
+    ITIMER_INTERVAL = 0.0;
 }
 
-// Serialized-fork signal preservation. SIG_HANDLERS/SIG_FLAGS are process-global
+// Serialized-fork signal preservation. The dispositions are process-global
 // statics, but a forked child's execve() runs reset_statics()/signals_reset() —
 // which would also clobber the PARENT shell's handlers (they share the globals).
 // The host saves them on clone() and restores them when the child exits, through
 // this scratch buffer, so an interactive shell KEEPS its SIGINT handler across
-// running a command → Ctrl-C at the prompt aborts the input line, it doesn't kill
-// the shell. (A real OS keeps handlers per-process; only the exec'ing child resets.)
-static mut SIG_DUMP: [u64; 2 * SIG_SLOTS] = [0; 2 * SIG_SLOTS];
+// running a command. Layout: handlers | flags | masks | trampoline | itimer×2.
+const SIG_DUMP_WORDS: usize = 3 * SIG_SLOTS + 3;
+static mut SIG_DUMP: [u64; SIG_DUMP_WORDS] = [0; SIG_DUMP_WORDS];
 
-/// Copy the current handler/flag tables into the scratch buffer; return its addr.
+/// Copy the current disposition tables into the scratch buffer; return its addr.
 pub unsafe fn signals_dump() -> u32 {
     let mut i = 0;
     while i < SIG_SLOTS {
         SIG_DUMP[i] = SIG_HANDLERS[i];
         SIG_DUMP[SIG_SLOTS + i] = SIG_FLAGS[i];
+        SIG_DUMP[2 * SIG_SLOTS + i] = SIG_MASKS[i];
         i += 1;
     }
+    SIG_DUMP[3 * SIG_SLOTS] = TRAMPOLINE;
+    SIG_DUMP[3 * SIG_SLOTS + 1] = ITIMER_DEADLINE.to_bits();
+    SIG_DUMP[3 * SIG_SLOTS + 2] = ITIMER_INTERVAL.to_bits();
     SIG_DUMP.as_ptr() as u32
 }
 
 /// Byte size of the signals_dump() buffer.
 pub fn signals_dump_len() -> u32 {
-    (2 * SIG_SLOTS * 8) as u32
+    (SIG_DUMP_WORDS * 8) as u32
 }
 
-/// Restore the handler/flag tables from the scratch buffer (written by the host).
+/// Restore the disposition tables from the scratch buffer (written by the host).
 pub unsafe fn signals_load() {
     let mut i = 0;
     while i < SIG_SLOTS {
         SIG_HANDLERS[i] = SIG_DUMP[i];
         SIG_FLAGS[i] = SIG_DUMP[SIG_SLOTS + i];
+        SIG_MASKS[i] = SIG_DUMP[2 * SIG_SLOTS + i];
         i += 1;
     }
+    TRAMPOLINE = SIG_DUMP[3 * SIG_SLOTS];
+    ITIMER_DEADLINE = f64::from_bits(SIG_DUMP[3 * SIG_SLOTS + 1]);
+    ITIMER_INTERVAL = f64::from_bits(SIG_DUMP[3 * SIG_SLOTS + 2]);
 }
 
-/// Mark a signal pending on this VM (from ^C, kill, or the host).
+/// Mark a signal pending on this VM (from ^C, kill, or the host), sent by this process.
 pub unsafe fn raise_signal(vm: &mut Vm, signum: u32) {
+    let pid = if vm.pid > 0 { vm.pid } else { 1 };
+    raise_signal_info(vm, signum, SigInfo { code: SI_USER, pid, status: 0, addr: 0 });
+}
+
+/// Mark a signal pending with the siginfo its handler will see. Standard
+/// signals don't queue: a signal already pending keeps its first siginfo.
+pub unsafe fn raise_signal_info(vm: &mut Vm, signum: u32, info: SigInfo) {
     if signum >= 1 && (signum as usize) <= NSIG {
-        vm.sig_pending |= 1u64 << (signum - 1);
+        let bit = 1u64 << (signum - 1);
+        if vm.sig_pending & bit == 0 {
+            SIG_INFO[signum as usize] = info;
+        }
+        vm.sig_pending |= bit;
     }
 }
 
-/// Signals whose default disposition is "ignore" (vs terminate).
+/// Signals whose default disposition doesn't terminate: ignore, and the
+/// job-control stops (there is no job control here, so a stop is a no-op
+/// rather than a kill).
 fn default_ignore(sig: u32) -> bool {
-    matches!(sig, 17 | 18 | 23 | 28 | 29) // SIGCHLD SIGCONT SIGURG SIGWINCH SIGIO
+    matches!(sig, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28 | 29) // CHLD CONT STOP TSTP TTIN TTOU URG WINCH IO
 }
 
-unsafe fn ensure_trampoline(vm: &Vm) {
-    if !TRAMPOLINE_READY {
-        // li a7, 139 (rt_sigreturn); ecall
-        mem::write_u32(vm.ram_base, SIG_TRAMPOLINE, 0x08B0_0893);
-        mem::write_u32(vm.ram_base, SIG_TRAMPOLINE + 4, 0x0000_0073);
-        TRAMPOLINE_READY = true;
+unsafe fn sig_ignored(sig: u32) -> bool {
+    let h = SIG_HANDLERS[sig as usize];
+    h == 1 || (h == 0 && default_ignore(sig))
+}
+
+fn terminate_by_signal(vm: &mut Vm, sig: u32) {
+    vm.exit_code = 128 + sig as i32;
+    vm.term_sig = sig as i32;
+    vm.status = STATUS_FAULT;
+}
+
+/// The rt_sigreturn trampoline, in its own private page (Linux uses the vDSO).
+unsafe fn ensure_trampoline(vm: &mut Vm) -> u64 {
+    if TRAMPOLINE != 0 {
+        return TRAMPOLINE;
+    }
+    let a = sys_mmap(vm, 0, PAGE_SIZE, 5, 0x22, -1, 0); // PROT_READ|EXEC, MAP_PRIVATE|ANONYMOUS
+    let addr = if a > 0 { a as u64 } else { 0x800 };
+    mem::write_u32(vm.ram_base, addr, 0x08B0_0893); // li a7, 139 (rt_sigreturn)
+    mem::write_u32(vm.ram_base, addr + 4, 0x0000_0073); // ecall
+    mem::note_store_range(addr, 8);
+    TRAMPOLINE = addr;
+    addr
+}
+
+/// The next pending, unblocked signal that isn't ignored — ignored ones are
+/// discarded on the way. 0 if none.
+unsafe fn next_signal(vm: &mut Vm) -> u32 {
+    loop {
+        let d = vm.sig_pending & !(vm.sig_mask & !UNBLOCKABLE);
+        if d == 0 {
+            return 0;
+        }
+        let sig = d.trailing_zeros() + 1;
+        if sig_ignored(sig) {
+            vm.sig_pending &= !(1u64 << (sig - 1));
+            continue;
+        }
+        return sig;
     }
 }
 
-/// Deliver one pending, unblocked signal if any. May redirect vm.pc to a handler
-/// (saving the interrupted context) or terminate the VM on a default-fatal
-/// signal. No-op while already inside a handler.
+/// Deliver one pending, unblocked signal: run its handler (building the
+/// frame) or apply the default action (terminate). Ignored signals are dropped.
 pub unsafe fn deliver_signals(vm: &mut Vm) {
-    if SIG_ACTIVE {
-        // A handler that returns normally clears SIG_ACTIVE via the rt_sigreturn
-        // trampoline. But busybox ash's SIGINT handler (onsig) escapes through
-        // longjmp and never runs the trampoline — which would leave SIG_ACTIVE
-        // stuck true forever, blocking every later signal and (via io_retry's
-        // EINTR path) spinning the shell in a prompt-reprint storm. Detect the
-        // escape by the stack pointer: the guest SP (x[2]) always sits BELOW the
-        // pre-handler SP (SIG_SAVED_X[2]) while the handler frame is live, so once
-        // it has unwound to/above that level the frame is gone (longjmped out) and
-        // we can safely recover and deliver the next signal.
-        if vm.x[2] >= SIG_SAVED_X[2] {
-            SIG_ACTIVE = false;
-        } else {
-            return;
-        }
-    }
-    let deliverable = vm.sig_pending & !vm.sig_mask;
-    if deliverable == 0 {
+    let sig = next_signal(vm);
+    if sig == 0 {
         return;
     }
-    let bit = deliverable.trailing_zeros();
-    let signum = bit + 1;
-    vm.sig_pending &= !(1u64 << bit);
-
-    let h = SIG_HANDLERS[signum as usize];
-    if h == 1 {
-        return; // SIG_IGN
-    }
-    if h == 0 {
-        // SIG_DFL
-        if default_ignore(signum) {
-            return;
-        }
-        vm.exit_code = 128 + signum as i32;
-        vm.term_sig = signum as i32;
-        vm.status = STATUS_FAULT;
+    if SIG_HANDLERS[sig as usize] == 0 {
+        vm.sig_pending &= !(1u64 << (sig - 1));
+        terminate_by_signal(vm, sig);
         return;
     }
-    // Custom handler: invoke with the simplified frame.
-    ensure_trampoline(vm);
-    SIG_SAVED_X = vm.x;
-    SIG_SAVED_PC = vm.pc;
-    SIG_ACTIVE = true;
-    vm.x[10] = signum as u64; // a0 = signum
-    vm.x[1] = SIG_TRAMPOLINE; // ra = restorer trampoline
-    vm.pc = h;
+    setup_frame(vm, sig);
 }
 
-unsafe fn sys_rt_sigaction(vm: &mut Vm, signum: u32, act: u64, oldact: u64) -> i64 {
-    if signum < 1 || signum as usize > NSIG {
+/// Build the rt_sigframe for `sig` and enter its handler.
+unsafe fn setup_frame(vm: &mut Vm, sig: u32) {
+    let idx = sig as usize;
+    let bit = 1u64 << (sig - 1);
+    vm.sig_pending &= !bit;
+    let info = SIG_INFO[idx];
+    SIG_INFO[idx] = NO_INFO;
+    let flags = SIG_FLAGS[idx];
+    let handler = SIG_HANDLERS[idx];
+    let tramp = ensure_trampoline(vm);
+    let base = vm.ram_base;
+
+    // Alternate stack: when SA_ONSTACK asks for it, it is configured, and we
+    // aren't on it already.
+    let sp = vm.x[2];
+    let (ss_sp, ss_size, ss_flags) = (vm.sigaltstack_sp, vm.sigaltstack_size, vm.sigaltstack_flags);
+    let alt_ok = ss_size != 0 && ss_flags & SS_DISABLE == 0;
+    let on_alt = alt_ok && sp > ss_sp && sp - ss_sp <= ss_size;
+    let switching = flags & SA_ONSTACK != 0 && alt_ok && !on_alt;
+    let top = if switching { ss_sp + ss_size } else { sp };
+    let frame = top.wrapping_sub(FRAME_SIZE) & !15;
+    if !mem::range_ok(frame, FRAME_SIZE) {
+        terminate_by_signal(vm, 11); // no room for a frame: SIGSEGV
+        return;
+    }
+    mem::zero_mem(base, frame, FRAME_SIZE as usize);
+
+    // siginfo_t
+    mem::write_u32(base, frame, sig);
+    mem::write_u32(base, frame + 8, info.code as u32);
+    if matches!(sig, 4 | 5 | 7 | 8 | 11) && info.code > 0 {
+        mem::write_u64(base, frame + 16, info.addr); // si_addr (a fault)
+    } else {
+        mem::write_u32(base, frame + 16, info.pid as u32); // si_pid
+        mem::write_u32(base, frame + 20, 0); // si_uid
+        if sig == 17 {
+            mem::write_u32(base, frame + 24, info.status as u32); // si_status
+        }
+    }
+
+    // ucontext: the stack config, the mask to restore, the interrupted context.
+    let saved_ss_flags = (ss_flags & SS_AUTODISARM)
+        | if on_alt { SS_ONSTACK } else if ss_size == 0 || ss_flags & SS_DISABLE != 0 { SS_DISABLE } else { 0 };
+    mem::write_u64(base, frame + UC_STACK, ss_sp);
+    mem::write_u32(base, frame + UC_STACK + 8, saved_ss_flags as u32);
+    mem::write_u64(base, frame + UC_STACK + 16, ss_size);
+    let restore_mask = if SUSPENDED { SUSPENDED = false; SUSPEND_MASK } else { vm.sig_mask };
+    mem::write_u64(base, frame + UC_SIGMASK, restore_mask);
+    mem::write_u64(base, frame + UC_MCONTEXT, vm.pc);
+    let mut i = 1;
+    while i < 32 {
+        mem::write_u64(base, frame + UC_MCONTEXT + 8 * i as u64, vm.x[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 32 {
+        mem::write_u64(base, frame + UC_FPREGS + 8 * j as u64, vm.f[j]);
+        j += 1;
+    }
+    mem::write_u32(base, frame + UC_FPREGS + 256, vm.fcsr);
+
+    if switching && ss_flags & SS_AUTODISARM != 0 {
+        vm.sigaltstack_sp = 0;
+        vm.sigaltstack_size = 0;
+        vm.sigaltstack_flags = SS_DISABLE;
+    }
+    // Block sa_mask (and the signal itself unless SA_NODEFER) while it runs.
+    vm.sig_mask = (restore_mask | SIG_MASKS[idx] | if flags & SA_NODEFER == 0 { bit } else { 0 }) & !UNBLOCKABLE;
+    if flags & SA_RESETHAND != 0 {
+        SIG_HANDLERS[idx] = 0;
+        SIG_FLAGS[idx] &= !SA_SIGINFO;
+    }
+
+    vm.x[1] = tramp;
+    vm.x[2] = frame;
+    vm.x[10] = sig as u64;
+    vm.x[11] = frame;
+    vm.x[12] = frame + UC;
+    vm.pc = handler;
+}
+
+/// A synchronous fault (SIGILL / SIGTRAP from the executor) with a handler
+/// installed and the signal not blocked runs that handler, its siginfo
+/// carrying the faulting pc. Otherwise it stays fatal — Linux forces the
+/// default action for a blocked or ignored fault. Returns true if a handler
+/// was entered (the VM runs again).
+pub unsafe fn fault_to_handler(vm: &mut Vm) -> bool {
+    let sig = vm.term_sig as u32;
+    if !matches!(sig, 4 | 5) || SIG_HANDLERS[sig as usize] <= 1 || vm.sig_mask & (1u64 << (sig - 1)) != 0 {
+        return false;
+    }
+    vm.status = STATUS_RUNNING;
+    vm.exit_code = 0;
+    vm.term_sig = 0;
+    // si_code: ILL_ILLOPC / TRAP_BRKPT (both 1); si_addr = the faulting pc.
+    raise_signal_info(vm, sig, SigInfo { code: 1, pid: 0, status: 0, addr: vm.fault_pc });
+    setup_frame(vm, sig);
+    vm.status == STATUS_RUNNING
+}
+
+/// Raise SIGALRM if the ITIMER_REAL timer is due (re-arming a periodic one).
+pub unsafe fn check_timers(vm: &mut Vm) {
+    if ITIMER_DEADLINE <= 0.0 {
+        return;
+    }
+    let now = host::emscripten_date_now();
+    if now < ITIMER_DEADLINE {
+        return;
+    }
+    raise_signal_info(vm, 14, SigInfo { code: SI_KERNEL, pid: 0, status: 0, addr: 0 });
+    ITIMER_DEADLINE = if ITIMER_INTERVAL > 0.0 { (ITIMER_DEADLINE + ITIMER_INTERVAL).max(now) } else { 0.0 };
+}
+
+/// True when a pending, unblocked signal is deliverable at the next boundary.
+pub unsafe fn signal_deliverable(vm: &Vm) -> bool {
+    vm.sig_pending & !(vm.sig_mask & !UNBLOCKABLE) != 0
+}
+
+unsafe fn sys_rt_sigaction(vm: &mut Vm, signum: u32, act: u64, oldact: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 || signum < 1 || signum as usize > NSIG {
         return EINVAL;
     }
     // SIGKILL (9) / SIGSTOP (19) cannot be caught or ignored (Linux: EINVAL).
     if act != 0 && (signum == 9 || signum == 19) {
         return EINVAL;
     }
+    if (act != 0 && !mem::range_ok(act, 24)) || (oldact != 0 && !mem::range_ok(oldact, 24)) {
+        return EFAULT;
+    }
     let idx = signum as usize;
+    // struct sigaction (riscv64 kernel): handler, flags, mask — no restorer.
+    let (h, fl, m) = if act != 0 {
+        (mem::read_u64(vm.ram_base, act), mem::read_u64(vm.ram_base, act + 8), mem::read_u64(vm.ram_base, act + 16))
+    } else {
+        (0, 0, 0)
+    };
     if oldact != 0 {
         mem::write_u64(vm.ram_base, oldact, SIG_HANDLERS[idx]);
         mem::write_u64(vm.ram_base, oldact + 8, SIG_FLAGS[idx]);
-        mem::write_u64(vm.ram_base, oldact + 16, 0);
+        mem::write_u64(vm.ram_base, oldact + 16, SIG_MASKS[idx]);
     }
     if act != 0 {
-        SIG_HANDLERS[idx] = mem::read_u64(vm.ram_base, act);
-        SIG_FLAGS[idx] = mem::read_u64(vm.ram_base, act + 8);
-    }
-    0
-}
-
-unsafe fn sys_rt_sigprocmask(vm: &mut Vm, how: i32, set: u64, oldset: u64) -> i64 {
-    if oldset != 0 {
-        mem::write_u64(vm.ram_base, oldset, vm.sig_mask);
-    }
-    if set != 0 {
-        let s = mem::read_u64(vm.ram_base, set);
-        match how {
-            0 => vm.sig_mask |= s,  // SIG_BLOCK
-            1 => vm.sig_mask &= !s, // SIG_UNBLOCK
-            2 => vm.sig_mask = s,   // SIG_SETMASK
-            _ => return EINVAL,
+        SIG_HANDLERS[idx] = h;
+        SIG_FLAGS[idx] = fl;
+        SIG_MASKS[idx] = m & !UNBLOCKABLE;
+        // A signal that is now ignored is discarded if it is pending.
+        if sig_ignored(signum) {
+            vm.sig_pending &= !(1u64 << (signum - 1));
         }
     }
     0
 }
 
-/// rt_sigreturn: restore the context saved at signal delivery.
-unsafe fn sys_rt_sigreturn(vm: &mut Vm) -> i64 {
-    if SIG_ACTIVE {
-        vm.x = SIG_SAVED_X;
-        vm.pc = SIG_SAVED_PC;
-        SIG_ACTIVE = false;
+unsafe fn sys_rt_sigprocmask(vm: &mut Vm, how: i32, set: u64, oldset: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return EINVAL;
     }
-    // handle() will write our return value into a0; return the restored a0 so it
-    // is preserved.
+    if (set != 0 && !mem::range_ok(set, 8)) || (oldset != 0 && !mem::range_ok(oldset, 8)) {
+        return EFAULT;
+    }
+    let s = if set != 0 { mem::read_u64(vm.ram_base, set) } else { 0 };
+    if set != 0 && !(0..=2).contains(&how) {
+        return EINVAL;
+    }
+    if oldset != 0 {
+        mem::write_u64(vm.ram_base, oldset, vm.sig_mask);
+    }
+    if set != 0 {
+        match how {
+            0 => vm.sig_mask |= s,  // SIG_BLOCK
+            1 => vm.sig_mask &= !s, // SIG_UNBLOCK
+            _ => vm.sig_mask = s,   // SIG_SETMASK
+        }
+        vm.sig_mask &= !UNBLOCKABLE;
+    }
+    0
+}
+
+/// rt_sigsuspend(mask, sigsetsize): wait for a signal with `mask` in place;
+/// the original mask comes back when the handler returns. Always EINTR.
+unsafe fn sys_rt_sigsuspend(vm: &mut Vm, mask: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return EINVAL;
+    }
+    if !mem::range_ok(mask, 8) {
+        return EFAULT;
+    }
+    SUSPEND_MASK = vm.sig_mask;
+    SUSPENDED = true;
+    vm.sig_mask = mem::read_u64(vm.ram_base, mask) & !UNBLOCKABLE;
+    if next_signal(vm) != 0 {
+        return -4; // EINTR; the signal is delivered at the syscall boundary
+    }
+    vm.fs_request.syscall_nr = SYS_RT_SIGSUSPEND as i32;
+    vm.status = STATUS_FS_PENDING;
+    0
+}
+
+/// rt_sigtimedwait(set, info, timeout, sigsetsize): take a pending signal in
+/// `set` (it is not delivered); wait for one (EAGAIN on timeout).
+static mut SIGWAIT_SET: u64 = 0;
+static mut SIGWAIT_INFO: u64 = 0;
+static mut SIGWAIT_UNTIL_MS: f64 = 0.0;
+
+unsafe fn sigwait_take(vm: &mut Vm) -> i64 {
+    let hit = vm.sig_pending & SIGWAIT_SET;
+    if hit == 0 {
+        return 0;
+    }
+    let sig = hit.trailing_zeros() + 1;
+    vm.sig_pending &= !(1u64 << (sig - 1));
+    let info = SIG_INFO[sig as usize];
+    SIG_INFO[sig as usize] = NO_INFO;
+    if SIGWAIT_INFO != 0 {
+        mem::zero_mem(vm.ram_base, SIGWAIT_INFO, 128);
+        mem::write_u32(vm.ram_base, SIGWAIT_INFO, sig);
+        mem::write_u32(vm.ram_base, SIGWAIT_INFO + 8, info.code as u32);
+        mem::write_u32(vm.ram_base, SIGWAIT_INFO + 16, info.pid as u32);
+    }
+    sig as i64
+}
+
+unsafe fn sys_rt_sigtimedwait(vm: &mut Vm, set: u64, info: u64, timeout: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return EINVAL;
+    }
+    if !mem::range_ok(set, 8) || (info != 0 && !mem::range_ok(info, 128)) || (timeout != 0 && !mem::range_ok(timeout, 16)) {
+        return EFAULT;
+    }
+    SIGWAIT_SET = mem::read_u64(vm.ram_base, set) & !UNBLOCKABLE;
+    SIGWAIT_INFO = info;
+    let got = sigwait_take(vm);
+    if got != 0 {
+        return got;
+    }
+    SIGWAIT_UNTIL_MS = f64::INFINITY;
+    if timeout != 0 {
+        let s = mem::read_u64(vm.ram_base, timeout) as i64;
+        let ns = mem::read_u64(vm.ram_base, timeout + 8) as i64;
+        if s < 0 || !(0..1_000_000_000).contains(&ns) {
+            return EINVAL;
+        }
+        if s == 0 && ns == 0 {
+            return EAGAIN;
+        }
+        SIGWAIT_UNTIL_MS = host::emscripten_date_now() + s as f64 * 1000.0 + ns as f64 / 1e6;
+    }
+    vm.fs_request.syscall_nr = SYS_RT_SIGTIMEDWAIT as i32;
+    vm.status = STATUS_FS_PENDING;
+    0
+}
+
+/// setitimer(which, new, old) / getitimer(which, cur): ITIMER_REAL raises
+/// SIGALRM (alarm(3) is built on it). ITIMER_VIRTUAL/PROF are accepted but
+/// never fire (no CPU-time clock).
+unsafe fn write_itimer(vm: &mut Vm, at: u64) {
+    let now = host::emscripten_date_now();
+    let left = if ITIMER_DEADLINE > 0.0 { (ITIMER_DEADLINE - now).max(0.001) } else { 0.0 };
+    let tv = |ms: f64| ((ms / 1000.0) as u64, ((ms % 1000.0) * 1000.0) as u64);
+    let (is, iu) = tv(ITIMER_INTERVAL);
+    let (vs, vu) = tv(left);
+    mem::write_u64(vm.ram_base, at, is);
+    mem::write_u64(vm.ram_base, at + 8, iu);
+    mem::write_u64(vm.ram_base, at + 16, vs);
+    mem::write_u64(vm.ram_base, at + 24, vu);
+}
+
+unsafe fn sys_setitimer(vm: &mut Vm, which: i32, new: u64, old: u64) -> i64 {
+    if !(0..=2).contains(&which) {
+        return EINVAL;
+    }
+    if (new != 0 && !mem::range_ok(new, 32)) || (old != 0 && !mem::range_ok(old, 32)) {
+        return EFAULT;
+    }
+    if which != 0 {
+        if old != 0 {
+            mem::zero_mem(vm.ram_base, old, 32);
+        }
+        return 0;
+    }
+    let rd = |o: u64| mem::read_u64(vm.ram_base, new + o) as i64;
+    let (is, iu, vs, vu) = if new != 0 { (rd(0), rd(8), rd(16), rd(24)) } else { (0, 0, 0, 0) };
+    if new != 0 && (is < 0 || vs < 0 || !(0..1_000_000).contains(&iu) || !(0..1_000_000).contains(&vu)) {
+        return EINVAL;
+    }
+    if old != 0 {
+        write_itimer(vm, old);
+    }
+    if new != 0 {
+        let value = vs as f64 * 1000.0 + vu as f64 / 1000.0;
+        ITIMER_INTERVAL = is as f64 * 1000.0 + iu as f64 / 1000.0;
+        ITIMER_DEADLINE = if value > 0.0 { host::emscripten_date_now() + value } else { 0.0 };
+    }
+    0
+}
+
+unsafe fn sys_getitimer(vm: &mut Vm, which: i32, cur: u64) -> i64 {
+    if !(0..=2).contains(&which) {
+        return EINVAL;
+    }
+    if !mem::range_ok(cur, 32) {
+        return EFAULT;
+    }
+    if which != 0 {
+        mem::zero_mem(vm.ram_base, cur, 32);
+        return 0;
+    }
+    write_itimer(vm, cur);
+    0
+}
+
+/// rt_sigreturn: restore the context saved in the frame at sp.
+unsafe fn sys_rt_sigreturn(vm: &mut Vm) -> i64 {
+    let frame = vm.x[2];
+    if !mem::range_ok(frame, FRAME_SIZE) {
+        terminate_by_signal(vm, 11);
+        return 0;
+    }
+    let base = vm.ram_base;
+    vm.pc = mem::read_u64(base, frame + UC_MCONTEXT);
+    let mut i = 1;
+    while i < 32 {
+        vm.x[i] = mem::read_u64(base, frame + UC_MCONTEXT + 8 * i as u64);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 32 {
+        vm.f[j] = mem::read_u64(base, frame + UC_FPREGS + 8 * j as u64);
+        j += 1;
+    }
+    vm.fcsr = mem::read_u32(base, frame + UC_FPREGS + 256) & 0xff;
+    vm.sig_mask = mem::read_u64(base, frame + UC_SIGMASK) & !UNBLOCKABLE;
+    // restore_altstack: put back the stack config the frame saved (this is
+    // what re-arms an SS_AUTODISARM stack). Not while still on that stack.
+    let ss_flags = mem::read_u32(base, frame + UC_STACK + 8) as i32;
+    if ss_flags & SS_ONSTACK == 0 {
+        vm.sigaltstack_sp = mem::read_u64(base, frame + UC_STACK);
+        vm.sigaltstack_flags = ss_flags;
+        vm.sigaltstack_size = mem::read_u64(base, frame + UC_STACK + 16);
+    }
+    // handle() writes the return value into a0: return the restored a0.
     vm.x[10] as i64
 }
 
@@ -838,8 +1206,12 @@ pub unsafe fn handle(vm: &mut Vm) {
         // GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE; anything else is EINVAL.
         SYS_GETRANDOM => if a2 & !7 != 0 { EINVAL } else { sys_getrandom(vm, a0, a1 as u32) },
 
-        SYS_RT_SIGACTION => sys_rt_sigaction(vm, a0 as u32, a1, a2),
-        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(vm, a0 as i32, a1, a2),
+        SYS_RT_SIGACTION => sys_rt_sigaction(vm, a0 as u32, a1, a2, a3),
+        SYS_RT_SIGPROCMASK => sys_rt_sigprocmask(vm, a0 as i32, a1, a2, a3),
+        SYS_RT_SIGSUSPEND => sys_rt_sigsuspend(vm, a0, a1),
+        SYS_RT_SIGTIMEDWAIT => sys_rt_sigtimedwait(vm, a0, a1, a2, a3),
+        SYS_SETITIMER => sys_setitimer(vm, a0 as i32, a1, a2),
+        SYS_GETITIMER => sys_getitimer(vm, a0 as i32, a1),
         SYS_RT_SIGRETURN => sys_rt_sigreturn(vm),
         SYS_SIGALTSTACK => sys_sigaltstack(vm, a0, a1),
         // rt_sigpending(set, sigsetsize): signals raised but not yet delivered.
@@ -864,7 +1236,7 @@ pub unsafe fn handle(vm: &mut Vm) {
                 EINVAL
             } else if pid == 0 || pid == -1 || pid == me || pid == -me {
                 if a1 != 0 {
-                    raise_signal(vm, a1 as u32);
+                    raise_signal_info(vm, a1 as u32, SigInfo { code: SI_USER, pid: me, status: 0, addr: 0 });
                 }
                 0
             } else {
@@ -886,7 +1258,7 @@ pub unsafe fn handle(vm: &mut Vm) {
                 ESRCH
             } else {
                 if sig != 0 {
-                    raise_signal(vm, sig as u32);
+                    raise_signal_info(vm, sig as u32, SigInfo { code: SI_TKILL, pid: me, status: 0, addr: 0 });
                 }
                 0
             }
@@ -975,7 +1347,13 @@ pub unsafe fn handle(vm: &mut Vm) {
         }
     };
 
-    vm.x[10] = result as u64;
+    // A parked call (FS_PENDING) gets its result from the host / io_retry;
+    // keep a0 (its first argument) intact so an SA_RESTART restart re-issues
+    // the same call.
+    if vm.status != STATUS_FS_PENDING {
+        vm.x[10] = result as u64;
+    }
+    check_timers(vm);
 }
 
 // --- Direct syscall implementations ---
@@ -2248,10 +2626,19 @@ unsafe fn sys_getrandom(vm: &mut Vm, buf: u64, count: u32) -> i64 {
 }
 
 unsafe fn sys_sigaltstack(vm: &mut Vm, ss: u64, old_ss: u64) -> i64 {
+    // Linux reports the state relative to the current sp: SS_ONSTACK while
+    // running on the stack, SS_DISABLE when there is none (+ SS_AUTODISARM).
+    let sp = vm.x[2];
+    let size = vm.sigaltstack_size;
+    let on = size != 0 && vm.sigaltstack_flags & 2 == 0 && sp > vm.sigaltstack_sp && sp - vm.sigaltstack_sp <= size;
     if old_ss != 0 {
+        let fl = (vm.sigaltstack_flags & (1 << 31)) | if on { 1 } else if size == 0 || vm.sigaltstack_flags & 2 != 0 { 2 } else { 0 };
         mem::write_u64(vm.ram_base, old_ss, vm.sigaltstack_sp);
-        mem::write_u32(vm.ram_base, old_ss + 8, vm.sigaltstack_flags as u32);
+        mem::write_u32(vm.ram_base, old_ss + 8, fl as u32);
         mem::write_u64(vm.ram_base, old_ss + 16, vm.sigaltstack_size);
+    }
+    if ss != 0 && on {
+        return -1; // EPERM: can't change the stack while running on it
     }
     if ss != 0 {
         let sp = mem::read_u64(vm.ram_base, ss);
@@ -3164,8 +3551,31 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
     // A pending signal interrupts the blocked stdin op with EINTR, then the
     // signal is delivered (its handler runs, or a default-fatal signal
     // terminates the VM).
-    if (vm.sig_pending & !vm.sig_mask) != 0 {
-        let nr = vm.fs_request.syscall_nr as u64;
+    check_timers(vm);
+    let nr = vm.fs_request.syscall_nr as u64;
+    // rt_sigtimedwait takes a signal in its set without delivering it.
+    if nr == SYS_RT_SIGTIMEDWAIT {
+        let got = sigwait_take(vm);
+        if got != 0 || host::emscripten_date_now() >= SIGWAIT_UNTIL_MS {
+            vm.x[10] = (if got != 0 { got } else { EAGAIN }) as u64;
+            vm.status = STATUS_OK;
+            return 1;
+        }
+    }
+    // A signal that would be ignored doesn't interrupt (next_signal drops it).
+    let sig = next_signal(vm);
+    if sig != 0 {
+        // SA_RESTART re-issues a restartable call after the handler instead of
+        // failing it with EINTR (sleeps, poll waits and sigsuspend never restart).
+        let restart = SIG_HANDLERS[sig as usize] > 1
+            && SIG_FLAGS[sig as usize] & SA_RESTART != 0
+            && matches!(nr, SYS_READ | SYS_READV | SYS_WRITE | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM);
+        if restart {
+            vm.pc = vm.pc.wrapping_sub(4); // back to the ecall; a0..a7 are intact
+            vm.status = STATUS_OK;
+            deliver_signals(vm);
+            return 1;
+        }
         if (nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP) && SLEEP_REM != 0 {
             let left = (SLEEP_UNTIL_MS - host::emscripten_date_now()).max(0.0);
             mem::write_u64(vm.ram_base, SLEEP_REM, (left / 1000.0) as u64);
@@ -3197,6 +3607,8 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
             vm.status = STATUS_OK;
             1
         }
+        // Still waiting for a signal (the paths above complete these).
+        SYS_RT_SIGSUSPEND | SYS_RT_SIGTIMEDWAIT => 0,
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
             if host::emscripten_date_now() < SLEEP_UNTIL_MS {
                 return 0;
