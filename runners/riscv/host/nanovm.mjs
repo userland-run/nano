@@ -189,6 +189,7 @@ const NET_BUFFER_MAX = 256 * 1024;
 class NanoVM {
   constructor() {
     this._exports = null;
+    this._lazyFiles = new Map(); // path -> { meta, done }: catalog lazy demand-fetch
     this._memory = null;
     this._memfs = null;
     this._vmPtr = 0;
@@ -498,6 +499,61 @@ class NanoVM {
 
   addFile(path, content, mode) {
     this._memfs.createFile(path, content, mode);
+  }
+
+  /**
+   * Register a file that is fetched on first access (catalog `{ lazy: true }`
+   * installs): when a request first touches `path` (open/stat/read), the run
+   * loop awaits `meta.resolve()` and writes the bytes into the VFS before
+   * servicing it. No effect on runs that register nothing.
+   * @param {string} path
+   * @param {{ size:number, mode:string|number, resolve:() => Promise<Uint8Array> }} meta
+   */
+  registerLazyFile(path, meta) {
+    this._lazyFiles.set(path, { meta, done: false });
+  }
+
+  /** Peek the pending FS request's syscall + resolved path without servicing it. */
+  _peekFsRequest() {
+    const X = this._exports;
+    const reqPtr = X.vm_fs_request_ptr(this._vmPtr);
+    const dv = new DataView(this._memory.buffer);
+    const syscallNr = dv.getInt32(reqPtr + FS_REQUEST.syscall_nr, true);
+    const gfd = dv.getInt32(reqPtr + FS_REQUEST.fd, true);
+    // Same path source + dirfd resolution as _processFsRequestInner.
+    const rawPath = X.vm_fs_path_ptr
+      ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap())
+      : this._readPathAt(reqPtr + FS_REQUEST.path, 256);
+    const atCall = syscallNr === SYS_OPENAT || syscallNr === SYS_NEWFSTATAT || syscallNr === SYS_STATX;
+    let path = "";
+    if (rawPath) {
+      try {
+        const r = this._resolvePath(rawPath, atCall ? gfd : AT_FDCWD);
+        if (typeof r === "string") path = r; // a negative errno → no lazy match
+      } catch { path = ""; }
+    }
+    return { syscallNr, path };
+  }
+
+  /** If the pending request touches a not-yet-materialized lazy file, fetch it. */
+  async _maybeMaterializeLazy() {
+    if (this._lazyFiles.size === 0) return;
+    const { syscallNr, path } = this._peekFsRequest();
+    const triggers =
+      syscallNr === SYS_OPENAT || syscallNr === SYS_NEWFSTATAT ||
+      syscallNr === SYS_STATX || syscallNr === SYS_PREAD64 || syscallNr === SYS_READ;
+    if (!triggers) return;
+    const entry = this._lazyFiles.get(path);
+    if (!entry || entry.done) return;
+    entry.done = true;
+    try {
+      const bytes = await entry.meta.resolve();
+      const mode = typeof entry.meta.mode === "string" ? parseInt(entry.meta.mode, 8) : entry.meta.mode;
+      this.addFile(path, bytes, mode);
+    } catch (e) {
+      entry.done = false; // allow a retry on the next access
+      console.error(`[nanovm] lazy materialize failed for ${path}:`, e);
+    }
   }
 
   readFileString(path) {
@@ -1680,6 +1736,9 @@ class NanoVM {
       }
 
       if (status === STATUS_FS_PENDING) {
+        // Catalog lazy demand-fetch: materialize a registered lazy file before
+        // servicing the request that first touches it. No-op when empty.
+        if (this._lazyFiles.size !== 0) await this._maybeMaterializeLazy();
         this._processFsRequest();
         // Snapshot sentinel was hit — return control to caller
         if (this._snapshotRequested) {
@@ -3397,8 +3456,9 @@ class VirtualServer {
       throw new Error("WASM missing vm_inject_connection export");
     }
 
-    // Convert raw HTTP request string to bytes
-    const requestBytes = new TextEncoder().encode(httpRequest);
+    // The raw HTTP request: a string, or bytes (binary-safe bodies from a
+    // service worker).
+    const requestBytes = typeof httpRequest === "string" ? new TextEncoder().encode(httpRequest) : new Uint8Array(httpRequest);
 
     if (!vm._scratchPtr) {
       throw new Error("Scratch buffer not allocated");
