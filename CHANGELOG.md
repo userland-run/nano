@@ -44,6 +44,9 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   its unregister now removes the rule too.
 
 ### Fixed
+- `C.LUI` and `C.SLLI` with rd = x0 raised SIGILL. The RVC spec makes them HINTs, which
+  execute as no-ops. Found by checking all 49,152 compressed encodings against GNU
+  binutils (`test/isa/rvc-golden.bin`).
 - nodert `crypto.randomBytes` / `randomFillSync` over 64 KiB threw: they fill in chunks
   now. `randomInt` uses the CSPRNG without modulo bias, instead of `Math.random`.
 - `zlib` brotli under a Node host failed with "needs the wasm backend": the service took

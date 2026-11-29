@@ -47,8 +47,16 @@ drive `cpu`/`syscall`/`mem`/`elf` natively. Guest memory is addressed as
 4 GiB, which macOS/arm64 cannot do. The wasm-level fuzzers test the
 artifact that ships, with the same invariants a native fuzzer would check;
 behavior is pinned by ISA conformance and the syscall differential. Rust line
-coverage of those modules is therefore not measured (JS coverage is, with
-ratchets in `test/coverage-baseline.json`).
+coverage of those modules is therefore not measured. The host-testable ones
+(`alu`, `decode`, `fpu`, `types`) are: CI's `cargo-unit` job runs
+`cargo llvm-cov --lib` against the `rust.lines` floor in
+`test/coverage-baseline.json`, next to the JS floors.
+
+The RVC expander (`decode.rs`) is checked against GNU binutils for all 49,152
+compressed halfwords: `test/isa/rvc-golden.bin`, from `tools/gen-rvc-golden.py`
+(binutils needed only to regenerate it). HINTs must execute as no-ops, and the
+one encoding binutils decodes but the spec reserves (`C.ADDI16SP` with
+nzimm 0) must stay illegal.
 
 ## Coverage and the status hub
 

@@ -24,6 +24,13 @@ precedence = "closest"
 SPDX-FileCopyrightText = ["2012-2015 The Regents of the University of California", "2026 And The Next GmbH"]
 SPDX-License-Identifier = "BSD-3-Clause AND (AGPL-3.0-only OR LicenseRef-UEL)"
 
+# Every RVC halfword's expansion as GNU binutils decodes it (tools/gen-rvc-golden.py).
+[[annotations]]
+path = "test/isa/rvc-golden.bin"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 And The Next GmbH"
+SPDX-License-Identifier = "AGPL-3.0-only OR LicenseRef-UEL"
+
 [[annotations]]
 path = "test/isa/LICENSE.riscv-tests"
 precedence = "override"

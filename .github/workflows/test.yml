@@ -36,12 +36,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest,cargo-llvm-cov@0.9.1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
       - name: Run cargo unit tests (host)
         run: cargo nextest run --locked --profile ci
+      # Line coverage of the host-testable modules (alu, decode, fpu, types);
+      # the floor is in test/coverage-baseline.json (`rust.lines`).
+      - name: Rust coverage floor
+        run: |
+          rustup component add llvm-tools-preview
+          cargo llvm-cov --lib --locked --summary-only --fail-under-lines "$(node -p 'require("./test/coverage-baseline.json").rust.lines')"
       # The syscall manifest (catalog conformance gate) and docs/syscalls.md
       # must match what syscall.rs actually dispatches.
       - name: Syscall manifest + docs in sync with the code

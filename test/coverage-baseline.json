@@ -5,5 +5,9 @@
     "lines": 86.13,
     "branches": 74.82,
     "functions": 67.15
+  },
+  "rust": {
+    "lines": 88.0,
+    "comment": "cargo llvm-cov --lib over the host-testable modules (alu, decode, fpu, types); measured 89.74 on aarch64-darwin"
   }
 }
