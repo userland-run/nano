@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+//
+// NanoVM's FS_PENDING request dispatcher: the host side of every syscall the
+// emulator forwards (files, pipes, fork/exec/wait, sockets, the sentinel
+// devices). Installed on NanoVM.prototype by nanovm.mjs, so `this` is the VM.
+
+import { vectoredIo, iovTotal } from "./vectored.mjs";
+import { randomFill } from "./random.mjs";
+import { applyUtimens } from "./utimens.mjs";
+import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
+import { ERRNO } from "../../../kernel/index.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG } from "./vm-constants.mjs";
+
+export const fsDispatch = {
+  _processFsRequestInner() {
+    const X = this._exports;
+    this._blockedOnStdin = false; // set true below when a stdin read parks (idle prompt)
+    this._blockedOnNet = false;   // set true below when a net read parks awaiting a stream chunk
+    const reqPtr = X.vm_fs_request_ptr(this._vmPtr);
+    const dv = new DataView(this._memory.buffer);
+    const ramPtr = this._ramPtr;
+    const memfs = this._memfs;
+
+    const syscallNr = dv.getInt32(reqPtr, true);
+    const gfd       = dv.getInt32(reqPtr + FS_REQUEST.fd, true);
+    const arg1      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg1, true));
+    const arg2      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg2, true));
+    const arg3      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg3, true));
+    const bufPtr    = dv.getUint32(reqPtr + FS_REQUEST.buf_ptr, true);
+    const bufLen    = dv.getUint32(reqPtr + FS_REQUEST.buf_len, true);
+
+    // In-VM stdin park: a stdin read()/ppoll() blocked waiting for input.
+    // Re-attempt against the tty ring; if still waiting, leave FS_PENDING so the
+    // run loop re-polls (and yields to the event loop so keystrokes can arrive).
+    // A blocking socket read parked waiting for data (e.g. the next chunk of
+    // a streamed injected request): push queued request bytes, then retry.
+    if (X.vm_io_retry && syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS &&
+        this._fdRead(dv, gfd).fd_type === FD_TYPE_SOCKET) {
+      this._pollConnections();
+      X.vm_io_retry(this._vmPtr);
+      this._blockedOnSocket = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
+      return;
+    }
+    // A parked sleep (nanosleep/clock_nanosleep) or blocking timerfd read:
+    // retry; while still pending, the run loop sleeps a moment.
+    if (X.vm_io_retry && (syscallNr === SYS_NANOSLEEP || syscallNr === SYS_CLOCK_NANOSLEEP ||
+        syscallNr === SYS_RT_SIGSUSPEND || syscallNr === SYS_RT_SIGTIMEDWAIT ||
+        (syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_TIMERFD))) {
+      X.vm_io_retry(this._vmPtr);
+      this._blockedOnTimer = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
+      return;
+    }
+    if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
+      const isStdin = syscallNr === SYS_PPOLL ||
+        (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
+      if (isStdin) {
+        X.vm_io_retry(this._vmPtr); // completes (sets a0 + status) or leaves pending
+        // Still pending → the guest is parked on an idle interactive stdin read.
+        // Let the run loop sleep until input arrives instead of busy-polling.
+        this._blockedOnStdin = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
+        return;
+      }
+    }
+
+    const done = (value) => {
+      this._setA0(dv, value);
+      dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
+    };
+
+    // Paths: the full (PATH_MAX) copies when the wasm exports them, else the
+    // legacy 256-byte FsRequest fields (+40 / +296).
+    const rawPath = X.vm_fs_path_ptr
+      ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap())
+      : this._readPathAt(reqPtr + FS_REQUEST.path, 256);
+    const rawPath2 = () => X.vm_fs_path2_ptr
+      ? this._readPathAt(X.vm_fs_path2_ptr(), X.vm_fs_path_cap())
+      : this._readPathAt(reqPtr + FS_REQUEST.path2, 256);
+
+    // Path-taking *at() syscalls resolve relative paths against their dirfd
+    // (the request's fd field); execve/chdir and the rest use the cwd.
+    const AT_CALLS = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
+      SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE];
+    const path = this._resolvePath(rawPath, AT_CALLS.includes(syscallNr) ? gfd : AT_FDCWD);
+
+    if (syscallNr === SYS_EXECVE) {
+      if (typeof path === "number") return done(path);
+      this._doExecve(dv, path, arg1, arg2);
+      return;
+    }
+
+    if (syscallNr === SYS_CLONE) {
+      // Serialized fork (and vfork): snapshot the parent and run the child
+      // first (clone returns 0 to the child). The parent is restored when the
+      // child exits. The child's fd table is a copy of the parent's, so its
+      // FILE/DIR/PIPE fds share the parent's open-file descriptions.
+      // vm_fork_hold records the parent's fd table in the VM too, so a child
+      // closing an inherited socket/eventfd/timerfd/epoll fd (httpd's
+      // per-connection child closes the listening socket) doesn't free it.
+      const held = this._exports.vm_fork_hold ? this._exports.vm_fork_hold(this._vmPtr) === 0 : false;
+      const parentPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+      const childPid = this._nextPid++;
+      this._forkStack.push({ snap: this._forkSnapshot(), childPid, held });
+      // The child (running now) is its own process: getpid() = childPid,
+      // getppid() = the parent. The parent's identity is in the snapshot.
+      if (this._exports.vm_set_pid) this._exports.vm_set_pid(this._vmPtr, childPid, parentPid);
+      // A caller-supplied child stack (posix_spawn's CLONE_VM|CLONE_VFORK) is
+      // installed only now, after the parent's sp went into the snapshot.
+      if (arg3) dv.setBigUint64(this._vmPtr + REG(2), BigInt(arg3), true);
+      return done(0);
+    }
+
+    if (syscallNr === SYS_KILL) {
+      // kill(pid, sig) for a pid other than the caller's own: a zombie child
+      // accepts (and ignores) it; a fork parent suspended on _forkStack gets it
+      // queued, raised when it resumes; anything else doesn't exist.
+      const target = Math.abs(arg1 | 0), sig = arg2 | 0;
+      if (this._zombies.some((z) => z.pid === target)) return done(0);
+      for (const frame of this._forkStack || []) {
+        const t = frame.snap.vmStruct;
+        const pid = new DataView(t.buffer, t.byteOffset).getInt32(VM_PID_OFF, true) || 1;
+        if (pid === target) {
+          const from = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+          if (sig) (frame.pendingSignals ||= []).push({ sig, from });
+          return done(0);
+        }
+      }
+      return done(-ERRNO.ESRCH);
+    }
+
+    if (syscallNr === SYS_WAIT4) {
+      const wpid = arg1 | 0; // -1 / 0 = any child
+      const statusPtr = arg2 >>> 0;
+      let zi = -1;
+      for (let i = 0; i < this._zombies.length; i++) {
+        if (wpid <= 0 || this._zombies[i].pid === wpid) { zi = i; break; }
+      }
+      if (zi < 0) return done(-ERRNO.ECHILD);
+      if (statusPtr && !this._guestOk(statusPtr, 4)) return done(-ERRNO.EFAULT);
+      const z = this._zombies.splice(zi, 1)[0];
+      // wait status: WEXITSTATUS = (status >> 8) & 0xff.
+      if (statusPtr) {
+        // Linux wait status: WIFSIGNALED → the signal number in the low 7
+        // bits; WIFEXITED → the exit code in bits 8..15.
+        dv.setInt32(this._ramPtr + statusPtr, z.signal ? z.signal & 0x7f : (z.exitCode & 0xff) << 8, true);
+        this._noteWrite(statusPtr, 4);
+      }
+      return done(z.pid);
+    }
+
+    if (syscallNr === SYS_CHDIR) {
+      if (typeof path === "number") return done(path);
+      if (!rawPath) return done(-ERRNO.ENOENT);
+      const node = memfs.resolve(path, true);
+      if (!node) return done(-ERRNO.ENOENT);
+      if (!node.isDir) return done(-ERRNO.ENOTDIR);
+      // Store the canonical (physical) path, like the kernel's getcwd().
+      const canon = new TextEncoder().encode(memfs._pathOf(node));
+      if (canon.length >= 256) return done(-ERRNO.ENAMETOOLONG); // vm.cwd is 256 bytes
+      const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
+      cwd.fill(0);
+      cwd.set(canon);
+      return done(0);
+    }
+
+    if (syscallNr === SYS_DUP3) {
+      // dup3/dup2 replaced fd `gfd`, which held (arg1 = type, arg2 = host_fd):
+      // the table already has the new entry, so release the old object now.
+      this._releaseHost(arg1, arg2);
+      return done(gfd);
+    }
+
+    // Snapshot sentinel: detect openat for /dev/__snapshot__
+    // writeFileSync will open, write, then close. We intercept the open
+    // to assign SNAPSHOT_SENTINEL_FD as its host_fd, and intercept the write to that
+    // fd to trigger the snapshot.
+    if (syscallNr === SYS_OPENAT && path === "/dev/__snapshot__") {
+      const newGfd = this._fdAlloc(dv);
+      if (newGfd >= 0) {
+        this._fdWrite(dv, newGfd, FD_TYPE_FILE, SNAPSHOT_SENTINEL_FD, 0, 0);
+      }
+      return done(newGfd >= 0 ? newGfd : -ERRNO.ENOSPC);
+    }
+
+    // Network sentinel: openat /dev/__net__ assigns NET_SENTINEL_FD. The guest writes
+    // a request ("METHOD URL\nHeader: v\n\nbody") then reads back an HTTP-like
+    // response; the actual host fetch runs in the (async) run loop after close.
+    if (syscallNr === SYS_OPENAT && path === "/dev/__net__") {
+      if (this._netDisabled) return done(-ERRNO.EACCES);
+      // A fully-consumed previous response (guest saw EOF/EIO) is stale — drop
+      // it so this open can start a fresh request/response cycle.
+      if (this._netStream && this._netStream.eofDelivered) this._netStream = null;
+      const newGfd = this._fdAlloc(dv);
+      if (newGfd >= 0) this._fdWrite(dv, newGfd, FD_TYPE_FILE, NET_SENTINEL_FD, 0, 0);
+      return done(newGfd >= 0 ? newGfd : -ERRNO.ENOSPC);
+    }
+    // Handle sentinel fd operations (host_fd === SNAPSHOT_SENTINEL_FD)
+    if (gfd >= 0 && gfd < MAX_FDS && syscallNr !== SYS_MMAP) {
+      const fe = this._fdRead(dv, gfd);
+      if (fe.host_fd === SNAPSHOT_SENTINEL_FD) {
+        if (syscallNr === SYS_WRITE) {
+          // Pretend write succeeded
+          return done(bufLen || arg1);
+        }
+        if (syscallNr === SYS_FSTAT) {
+          // Return fake regular file stat
+          if (!this._guestOk(arg1 >>> 0, 128)) return done(-ERRNO.EFAULT);
+          const statBufPhys = ramPtr + (arg1 >>> 0);
+          new Uint8Array(this._memory.buffer, statBufPhys, 128).fill(0);
+          const sdv = new DataView(this._memory.buffer, statBufPhys, 128);
+          sdv.setUint32(16, 0o100644, true); // st_mode = regular file
+          sdv.setUint32(20, 1, true);        // st_nlink
+          sdv.setInt32(56, 4096, true);      // st_blksize
+          this._noteWrite(arg1 >>> 0, 128);
+          return done(0);
+        }
+        if (syscallNr === SYS_CLOSE) {
+          // Close triggers the snapshot — writeFileSync is complete
+          this._fdClear(dv, gfd);
+          this._snapshotRequested = true;
+          return done(0);
+        }
+      }
+      // Network sentinel fd (host_fd === NET_SENTINEL_FD): accumulate the request on write,
+      // serve the streamed response on read; close after a write triggers fetch.
+      if (fe.host_fd === NET_SENTINEL_FD) {
+        if (syscallNr === SYS_WRITE) {
+          const count = bufLen || arg1;
+          if (!this._guestOk(bufPtr, count)) return done(-ERRNO.EFAULT);
+          (this._netReq = this._netReq || []).push(
+            new Uint8Array(this._memory.buffer, ramPtr + bufPtr, count).slice());
+          return done(count);
+        }
+        if (syscallNr === SYS_READ) {
+          if (!this._guestOk(bufPtr, bufLen)) return done(-ERRNO.EFAULT);
+          // First read after a written request (single-fd RDWR shim): fetch first,
+          // then serve — the run loop awaits and calls _serveNetRead.
+          if (this._netReq && this._netReq.length && !this._netStream) {
+            this._asyncNet = { read: true, bufPtr, bufLen };
+            return; // leave FS_PENDING; the run loop completes this read
+          }
+          this._serveNetRead(bufPtr, bufLen);
+          return;
+        }
+        if (syscallNr === SYS_FSTAT) {
+          if (!this._guestOk(arg1 >>> 0, 128)) return done(-ERRNO.EFAULT);
+          const statBufPhys = ramPtr + (arg1 >>> 0);
+          new Uint8Array(this._memory.buffer, statBufPhys, 128).fill(0);
+          const sdv = new DataView(this._memory.buffer, statBufPhys, 128);
+          sdv.setUint32(16, 0o100644, true); sdv.setUint32(20, 1, true); sdv.setInt32(56, 4096, true);
+          this._noteWrite(arg1 >>> 0, 128);
+          return done(0);
+        }
+        if (syscallNr === SYS_CLOSE) {
+          this._fdClear(dv, gfd);
+          this._netOnClose();
+          // A request written then closed without reading (printf>; cat pattern):
+          // fetch now so the next open+read serves it.
+          if (this._netReq && this._netReq.length && !this._netStream) this._asyncNet = { read: false };
+          return done(0);
+        }
+      }
+    }
+
+    // Any path error (bad dirfd, …) for the remaining path syscalls.
+    if (AT_CALLS.includes(syscallNr) && typeof path === "number") return done(path);
+
+    let result = 0;
+
+    switch (syscallNr) {
+
+      case SYS_OPENAT: {
+        if (!rawPath) { result = -ERRNO.ENOENT; break; }
+        const flags = arg1;
+        const mode = arg2;
+        const hostFd = memfs.open(path, flags, mode);
+        if (hostFd < 0) {
+          result = hostFd;
+        } else {
+          const newGfd = this._fdAlloc(dv);
+          if (newGfd < 0) {
+            memfs.close(hostFd);
+            result = newGfd;
+          } else {
+            const entry = memfs.openFiles.get(hostFd);
+            const fdType = (entry && entry.node.isDir) ? FD_TYPE_DIR : FD_TYPE_FILE;
+            this._fdWrite(dv, newGfd, fdType, hostFd, 0, flags);
+            result = newGfd;
+          }
+        }
+        break;
+      }
+
+      case SYS_CLOSE: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (fe.fd_type === FD_TYPE_NONE) { result = -ERRNO.EBADF; break; }
+        // Drop this fd, then release the description / pipe only if it was the
+        // last reference (dups, and fork parents' tables, keep it alive).
+        this._fdClear(dv, gfd);
+        this._releaseHost(fe.fd_type, fe.host_fd);
+        result = 0;
+        break;
+      }
+
+      case SYS_FCNTL: {
+        // F_SETFL on a FILE/DIR fd: the status flags live on the shared
+        // description (Rust already updated this process's fd copies).
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(this._fdRead(dv, gfd));
+        if (desc && arg1 === 4) desc.flags = (desc.flags & ~SETFL_MASK) | (arg2 & SETFL_MASK);
+        result = 0;
+        break;
+      }
+
+      case SYS_LSEEK: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (fe.fd_type === FD_TYPE_NONE) { result = -ERRNO.EBADF; break; }
+        if (fe.fd_type === FD_TYPE_PIPE) { result = -ERRNO.ESPIPE; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.ESPIPE; break; }
+        const offset = arg1;
+        const whence = arg2;
+        let newOff;
+        if (whence === 0) newOff = offset;                                     // SEEK_SET
+        else if (whence === 1) newOff = desc.offset + offset;                  // SEEK_CUR
+        else if (whence === 2) {                                               // SEEK_END
+          const sz = memfs.lseekSize(fe.host_fd);
+          newOff = (sz < 0 ? 0 : sz) + offset;
+        } else { result = -ERRNO.EINVAL; break; }
+        if (newOff < 0) { result = -ERRNO.EINVAL; break; }
+        desc.offset = newOff;
+        result = newOff;
+        break;
+      }
+
+      case SYS_READ: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        const count = bufLen || arg1;
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
+        if (fe.fd_type === FD_TYPE_STDIN) {
+          const avail = this._stdinAvailable();
+          if (avail > 0) {
+            result = this._stdinDrain(ramPtr + bufPtr, Math.min(count, avail));
+            this._noteWrite(bufPtr, result);
+            break;
+          }
+          // No queued input. In interactive mode park the read (leave the VM
+          // FS_PENDING so _runLoop re-polls) until writeStdin() supplies data;
+          // otherwise preserve legacy EOF-on-empty semantics for batch runs.
+          if (this._stdinInteractive && !this._stdinEof) return;
+          result = 0;
+          break;
+        }
+        if (fe.fd_type === FD_TYPE_PIPE) {
+          result = this._pipeRead(fe.host_fd, ramPtr + bufPtr, count);
+          // Empty: EOF once no writer is left. With a writer still open a
+          // blocking read would wait — under serialized fork that writer can
+          // only be this process or a suspended parent, so EOF stands in
+          // (WS-4 makes pipes block); O_NONBLOCK gets the honest EAGAIN.
+          if (result === 0 && count > 0 && (fe.flags & O_NONBLOCK) && this._pipeEnds(fe.host_fd, true) > 0) result = -ERRNO.EAGAIN;
+          if (result > 0) this._noteWrite(bufPtr, result);
+          break;
+        }
+        if (fe.fd_type !== FD_TYPE_FILE && fe.fd_type !== FD_TYPE_DIR) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.EBADF; break; }
+        if (this._isDevNull(desc.node)) { result = 0; break; } // /dev/null: always EOF
+        if (this._isDevRandom(desc.node)) { // /dev/(u)random: CSPRNG bytes, never EOF
+          randomFill(this._memory.buffer, ramPtr + bufPtr, count);
+          this._noteWrite(bufPtr, count);
+          result = count;
+          break;
+        }
+        const n = memfs.pread(fe.host_fd, this._memory, ramPtr + bufPtr, count, desc.offset);
+        if (n > 0) { desc.offset += n; this._noteWrite(bufPtr, n); }
+        result = n;
+        break;
+      }
+
+      // Vectored I/O: the emulator hands over the whole iovec array (bufPtr,
+      // arg1 = iovcnt, arg2 = offset; the cursor for readv/writev), so every
+      // buffer is transferred — not just the first, as before.
+      case SYS_READV:
+      case SYS_PREADV:
+      case SYS_WRITEV:
+      case SYS_PWRITEV: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
+        const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
+        if (fe.fd_type === FD_TYPE_PIPE && write && !positional) {
+          result = this._pipeBroken(fe.host_fd) ? -32
+            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
+          break;
+        }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.EBADF; break; }
+        if (this._isDevNull(desc.node)) { result = write ? iovTotal(dv, ramPtr, bufPtr, arg1) : 0; break; }
+        if (this._isDevRandom(desc.node)) {
+          result = write ? iovTotal(dv, ramPtr, bufPtr, arg1)
+            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len, o, guest) => { randomFill(this._memory.buffer, p, len); this._noteWrite(guest, len); return len; });
+          break;
+        }
+        let off = positional ? arg2 : desc.offset;
+        if (write && !positional && (desc.flags & O_APPEND)) {
+          const sz = memfs.lseekSize(fe.host_fd);
+          if (sz >= 0) off = sz;
+        }
+        result = vectoredIo(dv, ramPtr, bufPtr, arg1, off, write
+          ? (p, len, o) => memfs.pwrite(fe.host_fd, this._memory, p, len, o)
+          : (p, len, o, guest) => { const n = memfs.pread(fe.host_fd, this._memory, p, len, o); if (n > 0) this._noteWrite(guest, n); return n; });
+        if (result > 0 && !positional) desc.offset = off + result;
+        break;
+      }
+
+      case SYS_PREAD64: {
+        // Read at an explicit offset (arg2) without moving the fd cursor.
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
+        const count = bufLen || arg1;
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
+        if (arg2 < 0) { result = -ERRNO.EINVAL; break; }
+        result = memfs.pread(fe.host_fd, this._memory, ramPtr + bufPtr, count, arg2);
+        if (result > 0) this._noteWrite(bufPtr, result);
+        break;
+      }
+
+      // Positioned writes: write at an explicit offset WITHOUT moving the fd
+      // cursor (mirror of pread64/preadv). SQLite's unix VFS uses pwrite for all
+      // DB-file writes, so without these opencode's migrations fail with
+      // "SQL logic error" / "Failed to execute statement". (pwritev delegates the
+      // first non-empty iovec from Rust, exactly like preadv.)
+      case SYS_PWRITE64: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
+        const count = bufLen || arg1;
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
+        result = memfs.pwrite(fe.host_fd, this._memory, ramPtr + bufPtr, count, arg2);
+        break;
+      }
+
+      case SYS_WRITE: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        const count = bufLen || arg1;
+        if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
+        if (fe.fd_type === FD_TYPE_PIPE) {
+          result = this._pipeBroken(fe.host_fd) ? -ERRNO.EPIPE : this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count);
+          break;
+        }
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.EBADF; break; }
+        if (this._isDevNull(desc.node) || this._isDevRandom(desc.node)) { result = count; break; } // discard
+        // O_APPEND is a property of the description: every write lands at EOF.
+        let writeOff = desc.offset;
+        if (desc.flags & O_APPEND) {
+          const sz = memfs.lseekSize(fe.host_fd);
+          if (sz >= 0) writeOff = sz;
+        }
+        const n = memfs.pwrite(fe.host_fd, this._memory, ramPtr + bufPtr, count, writeOff);
+        if (n > 0) desc.offset = writeOff + n;
+        result = n;
+        break;
+      }
+
+      case SYS_GETDENTS64: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (fe.fd_type !== FD_TYPE_DIR) { result = -ERRNO.ENOTDIR; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.EBADF; break; }
+        const bufGuestAddr = arg1;
+        const bufSize = arg2;
+        if (!this._guestOk(bufGuestAddr, bufSize)) { result = -ERRNO.EFAULT; break; }
+        // The directory cursor is the description's offset (lseek/rewinddir reset it).
+        const r = memfs.getdents(fe.host_fd, this._memory, ramPtr + bufGuestAddr, bufSize, desc.offset);
+        if (typeof r === "object") {
+          result = r.bytes;
+          desc.offset = r.nextCookie;
+          this._noteWrite(bufGuestAddr, r.bytes);
+        } else {
+          result = r;
+        }
+        break;
+      }
+
+      case SYS_FSTAT: {
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
+        const fe = this._fdRead(dv, gfd);
+        if (!this._guestOk(arg1 >>> 0, 128)) { result = -ERRNO.EFAULT; break; }
+        const statBufPhys = ramPtr + (arg1 >>> 0);
+        if (fe.fd_type >= FD_TYPE_STDIN && fe.fd_type <= FD_TYPE_STDERR) {
+          result = memfs._writeCharDevStat(this._memory, statBufPhys);
+        } else if (fe.fd_type === FD_TYPE_FILE || fe.fd_type === FD_TYPE_DIR) {
+          result = memfs.fstat(fe.host_fd, this._memory, statBufPhys);
+        } else {
+          result = -ERRNO.EBADF;
+        }
+        if (result === 0) this._noteWrite(arg1 >>> 0, 128);
+        break;
+      }
+
+      case SYS_NEWFSTATAT:
+      case SYS_STATX: {
+        const isStatx = syscallNr === SYS_STATX;
+        const bufG = (isStatx ? arg2 : arg1) >>> 0;
+        const flags = isStatx ? arg1 : arg2;
+        const size = isStatx ? 256 : 128;
+        if (!this._guestOk(bufG, size)) { result = -ERRNO.EFAULT; break; }
+        const bufPhys = ramPtr + bufG;
+        if (!rawPath) {
+          // fstatat(fd, "", AT_EMPTY_PATH) / statx(fd, "", AT_EMPTY_PATH, …) —
+          // libuv's fstat — stats the fd's own node (AT_FDCWD → the cwd).
+          if (!(flags & AT_EMPTY_PATH)) { result = -ERRNO.ENOENT; break; }
+          let node;
+          if (gfd === AT_FDCWD) node = memfs.resolve(this._readCwd());
+          else if (gfd >= 0 && gfd < MAX_FDS) {
+            const fe = this._fdRead(dv, gfd);
+            if (fe.fd_type >= FD_TYPE_STDIN && fe.fd_type <= FD_TYPE_STDERR) {
+              // std streams are character devices (matches SYS_FSTAT).
+              result = isStatx ? memfs._writeCharDevStatx(this._memory, bufPhys)
+                               : memfs._writeCharDevStat(this._memory, bufPhys);
+              this._noteWrite(bufG, size);
+              break;
+            }
+            const desc = this._desc(fe);
+            node = desc && desc.node;
+          }
+          if (!node) { result = -ERRNO.EBADF; break; }
+          result = isStatx ? memfs._writeStatx(node, this._memory, bufPhys)
+                           : memfs._writeStat(node, this._memory, bufPhys);
+        } else {
+          result = isStatx ? memfs.statx(path, this._memory, bufPhys, flags)
+                           : memfs.stat(path, this._memory, bufPhys, flags);
+        }
+        if (result === 0) this._noteWrite(bufG, size);
+        break;
+      }
+
+      case SYS_READLINKAT: {
+        const rBufG = arg1 >>> 0;
+        const rCount = arg2;
+        if (!this._guestOk(rBufG, rCount)) { result = -ERRNO.EFAULT; break; }
+        result = memfs.readlink(path, this._memory, ramPtr + rBufG, rCount);
+        if (result > 0) this._noteWrite(rBufG, result);
+        break;
+      }
+
+      case SYS_MKDIRAT: {
+        result = rawPath ? memfs.mkdir(path, arg1) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_UNLINKAT: {
+        result = rawPath ? memfs.unlink(path, arg1) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_FACCESSAT: {
+        result = rawPath ? memfs.access(path) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_FCHMODAT: {
+        result = rawPath ? memfs.chmod(path, arg1) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_RENAMEAT2: {
+        // fd = olddirfd, arg1 = newdirfd, arg2 = flags (RENAME_NOREPLACE = 1).
+        const raw2 = rawPath2();
+        const path2 = this._resolvePath(raw2, arg1);
+        if (typeof path2 === "number") { result = path2; break; }
+        if (!rawPath || !raw2) { result = -ERRNO.ENOENT; break; }
+        if ((arg2 & 1) && memfs.resolve(path2, false)) { result = -ERRNO.EEXIST; break; }
+        result = memfs.rename(path, path2);
+        break;
+      }
+
+      case SYS_UTIMENSAT: {
+        // arg1 = struct timespec times[2] (0 = now), arg2 = flags. An empty
+        // path with a dirfd is futimens(fd).
+        const AT_SYMLINK_NOFOLLOW = 0x100;
+        if (arg2 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { result = -ERRNO.EINVAL; break; }
+        let node;
+        if (!rawPath) {
+          if (gfd === AT_FDCWD) { result = -ERRNO.ENOENT; break; } // "" relative to the cwd (NULL is EFAULT in Rust)
+          const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+          const desc = fe && this._desc(fe);
+          if (!desc) { result = -ERRNO.EBADF; break; }
+          node = desc.node;
+        } else {
+          node = memfs.resolve(path, !(arg2 & AT_SYMLINK_NOFOLLOW));
+          if (!node) { result = -ERRNO.ENOENT; break; }
+        }
+        const timesG = arg1 >>> 0;
+        if (timesG && !this._guestOk(timesG, 32)) { result = -ERRNO.EFAULT; break; }
+        result = applyUtimens(dv, timesG ? ramPtr + timesG : -1, node);
+        break;
+      }
+
+      case SYS_TRUNCATE: {
+        result = rawPath ? memfs.truncate(path, arg1) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_FTRUNCATE: {
+        // Linux: EINVAL unless a regular file open for writing.
+        const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+        if (!fe || fe.fd_type === 0) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(fe);
+        if (!desc || !desc.node.isFile || (desc.flags & 3) === 0) { result = -ERRNO.EINVAL; break; }
+        result = memfs.ftruncate(fe.host_fd, arg1);
+        break;
+      }
+
+      case SYS_FCHMOD: {
+        const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+        if (!fe || fe.fd_type === 0) { result = -ERRNO.EBADF; break; }
+        const desc = this._desc(fe);
+        if (!desc) { result = 0; break; } // pipes/sockets/ttys: nothing to record
+        desc.node.mode = (desc.node.mode & ~0o7777) | (arg1 & 0o7777);
+        result = 0;
+        break;
+      }
+
+      case SYS_LINKAT: {
+        // fd = olddirfd, arg1 = newdirfd, arg2 = flags (AT_SYMLINK_FOLLOW 0x400).
+        const path2 = this._resolvePath(rawPath2(), arg1);
+        if (typeof path2 === "number") { result = path2; break; }
+        if (!rawPath || !rawPath2()) { result = -ERRNO.ENOENT; break; }
+        let src = path;
+        if (arg2 & 0x400) { const real = memfs.realpath(path); if (typeof real === "number") { result = real; break; } src = real; }
+        result = memfs.link(src, path2);
+        break;
+      }
+
+      case SYS_SYMLINKAT: {
+        // path = the link (resolved against newdirfd); path2 = the target, verbatim.
+        const target = rawPath2();
+        if (!target || !rawPath) { result = -ERRNO.ENOENT; break; }
+        result = memfs.symlink(path, target);
+        break;
+      }
+
+      case SYS_MMAP: {
+        // Populate a file-backed mapping Rust already reserved + zeroed:
+        // copy up to bufLen bytes of the file at offset arg2 to guest arg1.
+        const fe = gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+        const desc = fe && this._desc(fe);
+        if (!desc || !desc.node.isFile) { result = -ERRNO.ENODEV; break; }
+        const gaddr = arg1;
+        if (!this._guestOk(gaddr, bufLen)) { result = -ERRNO.EFAULT; break; }
+        const n = memfs.pread(fe.host_fd, this._memory, ramPtr + gaddr, bufLen, arg2);
+        if (n < 0) { result = n; break; }
+        this._noteWrite(gaddr, n);
+        result = gaddr;
+        break;
+      }
+
+      default: {
+        console.warn(`[NanoVM] unhandled FS syscall ${syscallNr}`);
+        result = -ERRNO.ENOSYS;
+        break;
+      }
+    }
+
+    // Write result to a0 register and reset status
+    done(result);
+  }
+};

@@ -135,6 +135,13 @@ Two source files implement the in-VM half of the terminal's model/render split:
 | `runners/riscv/src/host.rs` | Host import declarations |
 | `runners/riscv/src/lib.rs` | Crate root, panic handler |
 
-The JS host wrapper is at `runners/riscv/host/nanovm.mjs` (imports the WASM, provides the
-high-level API, registers the `vm` delegate with the kernel router) and
-`runners/riscv/host/memfs.mjs` (re-exports the kernel MemFS at `kernel/vfs/memfs.mjs`).
+The JS host lives in `runners/riscv/host/`:
+
+| File | Role |
+|---|---|
+| `nanovm.mjs` | the `NanoVM` class: imports the WASM, the run loop, fork/exec, tty, network, snapshots; registers the `vm` delegate with the kernel router |
+| `fs-dispatch.mjs` | the FS_PENDING dispatcher (every syscall the emulator forwards), mixed into `NanoVM.prototype` |
+| `vm-constants.mjs` | Vm offsets (from `vm-layout.generated.mjs`), fd types, syscall numbers, status codes, the ABI handshake |
+| `virtual-server.mjs` | injects HTTP requests into guest sockets ([Virtual Server](virtual-server.md)) |
+| `snapshot-format.mjs` | snapshot (de)serialization |
+| `memfs.mjs` | re-exports the kernel MemFS (`kernel/vfs/memfs.mjs`) |

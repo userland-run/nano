@@ -68,7 +68,7 @@ node test/test_nanovm_host.mjs
 
 **Test phases**: MemFS unit tests (the shipped kernel MemFS, via the `test/memfs.mjs` re-export) → net bridge + kernel + nodert tiers → ELF execution (hello, test_suite, test_rvc, test_memory, test_syscalls, test_float) → BusyBox smoke tests (17 applets, `test/run.mjs` harness) → shipped-host tests (`test/test_nanovm_host.mjs`: fork/exec, pipes, shared fd offsets, path resolution, mmap) → Devenv tool tests (node, tsc, npm, eslint, prettier).
 
-`test/run.mjs` is a single-process CLI harness with its own FS-request handler (no fork/pipes); `runners/riscv/host/nanovm.mjs` is the host that actually ships. Keep both in sync when the FS protocol changes.
+`test/run.mjs` is a single-process CLI harness with its own FS-request handler (no fork/pipes); the shipped host's handler is `runners/riscv/host/fs-dispatch.mjs` (installed on `NanoVM`). Keep both in sync when the FS protocol changes.
 
 ## Build Configuration
 
@@ -140,7 +140,10 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
 
 ### Browser host (`runners/riscv/host/`)
 
-- `runners/riscv/host/nanovm.mjs` — Browser NanoVM wrapper (imports WASM, provides high-level API)
+- `runners/riscv/host/nanovm.mjs` — the `NanoVM` class: wasm setup, run loop, fork/exec, tty, net, snapshots (the package's main entry)
+- `runners/riscv/host/fs-dispatch.mjs` — the FS_PENDING request dispatcher (every forwarded syscall), mixed into `NanoVM.prototype`
+- `runners/riscv/host/vm-constants.mjs` — Vm offsets (from `vm-layout.generated.mjs`), fd types, syscall numbers, status codes, the ABI handshake
+- `runners/riscv/host/virtual-server.mjs` / `snapshot-format.mjs` — the HTTP injection bridge; snapshot (de)serialization
 - `runners/riscv/host/memfs.mjs` — In-memory POSIX filesystem (re-exports the kernel MemFS)
 
 The `@container` alias in the terminal resolves to `runners/riscv/host/`. (The old
