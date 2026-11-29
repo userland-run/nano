@@ -40,6 +40,10 @@ Syscalls are handled in two ways:
 | 48 | faccessat | Access check |
 | 53 | fchmodat | Change file permissions |
 | 88 | utimensat | Update timestamps |
+| 81 | sync | Returns 0 (MemFS is always consistent) |
+| 82 | fsync | Returns 0 |
+| 83 | fdatasync | Returns 0 |
+| 267 | syncfs | Returns 0 |
 | 17 | getcwd | Get working directory |
 | 49 | chdir | Change working directory |
 
@@ -67,6 +71,13 @@ Syscalls are handled in two ways:
 | 96 | set_tid_address | Sets clear_child_tid pointer |
 | 98 | futex | FUTEX_WAIT, FUTEX_WAKE — cooperative thread switching |
 | 124 | sched_yield | Yields to another runnable thread |
+| 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers) |
+| 260 | wait4 | Reaps a serialized-fork child (exit status; WIFSIGNALED for signal deaths) |
+| 153 | times | Process times |
+| 99 | set_robust_list | Accepted (returns 0) |
+| 293 | rseq | Not supported (glibc falls back) |
+| 116 | syslog | Returns 0 |
+| 139 | rt_sigreturn | Returns from a signal handler |
 | 123 | sched_getaffinity | Reports 1 CPU |
 
 ### Signals (stubs)

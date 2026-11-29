@@ -1,53 +1,54 @@
 #!/usr/bin/env node
-// Generate nano-syscalls.json — the authoritative set of syscall numbers nano
-// implements — by parsing the markdown tables in docs/syscalls.md. Every table
-// row whose first column is an integer is an implemented syscall; the "Virtual
-// Server Exports" table uses `vm_*` names in its first column and is skipped
-// naturally (no integer there).
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
 //
-// Usage:  node tools/gen-syscalls-json.mjs [docs/syscalls.md] [Cargo.toml] > nano-syscalls.json
+// Generate nano-syscalls.json — the authoritative set of syscalls nano
+// implements — from the CODE: every SYS_* constant with an arm in syscall.rs's
+// dispatcher (tools/lib/syscalls.mjs). Version from Cargo.toml.
 //
-// The conformance gate (catalog/tools/gate.mjs) consumes this file: a submission
-// passes only if every syscall it invokes appears in `supported`.
+//   node tools/gen-syscalls-json.mjs > wasm/nano-syscalls.json
+//   node tools/gen-syscalls-json.mjs --check   (CI) fail unless docs/syscalls.md
+//                                              and wasm/nano-syscalls.json agree
+//
+// The conformance gate (catalog/tools/gate.mjs) consumes this file: a
+// submission passes only if every syscall it invokes appears in `supported`.
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseSyscalls } from "./lib/syscalls.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, '..');
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const version = readFileSync(resolve(repoRoot, "Cargo.toml"), "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+if (!version) throw new Error("no version in Cargo.toml");
 
-const docsPath = process.argv[2] ?? resolve(repoRoot, 'docs/syscalls.md');
-const cargoPath = process.argv[3] ?? resolve(repoRoot, 'Cargo.toml');
+const { names, implemented } = parseSyscalls();
+const manifest = {
+  nano_version: version,
+  source: "runners/riscv/src/syscall.rs",
+  supported: implemented,
+  names: Object.fromEntries(implemented.map((n) => [n, names.get(n)])),
+};
+const json = JSON.stringify(manifest, null, 2) + "\n";
 
-function readVersion(path) {
-  const txt = readFileSync(path, 'utf8');
-  // First `version = "x.y.z"` under [package].
-  const m = txt.match(/^\s*version\s*=\s*"([^"]+)"/m);
-  if (!m) throw new Error(`could not find version in ${path}`);
-  return m[1];
+if (!process.argv.includes("--check")) {
+  process.stdout.write(json);
+  process.exit(0);
 }
 
-function parseSyscalls(md) {
-  const nums = new Set();
-  for (const line of md.split('\n')) {
-    // Markdown table data row: | <nr> | <name> | <notes> |
-    const m = line.match(/^\s*\|\s*(\d+)\s*\|\s*([A-Za-z0-9_]+)\s*\|/);
-    if (m) nums.add(Number(m[1]));
-  }
-  return [...nums].sort((a, b) => a - b);
+const problems = [];
+const docRows = new Map();
+for (const line of readFileSync(resolve(repoRoot, "docs/syscalls.md"), "utf8").split("\n")) {
+  const m = line.match(/^\s*\|\s*(\d+)\s*\|\s*([A-Za-z0-9_]+)\s*\|/);
+  if (m) docRows.set(Number(m[1]), m[2]);
 }
-
-const supported = parseSyscalls(readFileSync(docsPath, 'utf8'));
-if (supported.length === 0) {
-  console.error(`error: no syscall rows parsed from ${docsPath}`);
+const impl = new Set(implemented);
+for (const n of implemented) if (!docRows.has(n)) problems.push(`docs/syscalls.md lacks ${n} (${names.get(n)}), which syscall.rs implements`);
+for (const [n, name] of docRows) if (!impl.has(n)) problems.push(`docs/syscalls.md lists ${n} (${name}), which syscall.rs does not implement`);
+const committed = readFileSync(resolve(repoRoot, "wasm/nano-syscalls.json"), "utf8");
+if (committed !== json) problems.push("wasm/nano-syscalls.json is stale: run `node tools/gen-syscalls-json.mjs > wasm/nano-syscalls.json`");
+if (problems.length) {
+  for (const p of problems) console.error(`  FAIL: ${p}`);
   process.exit(1);
 }
-
-const out = {
-  nano_version: readVersion(cargoPath),
-  source: 'docs/syscalls.md',
-  supported,
-};
-
-process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+console.log(`syscall manifest OK: ${implemented.length} syscalls, v${version}, docs + manifest in sync`);
