@@ -1107,8 +1107,9 @@ class MemFS {
   }
 
   /**
-   * Extract a tar archive into the tree: regular files (keeping only the executable bit
-   * of their mode), directories and symlinks, with GNU long names.
+   * Extract a tar archive (ustar, GNU, pax) into the tree: regular files, directories,
+   * symlinks and hardlinks, with their permission bits and mtimes; pax and GNU long names.
+   * Device and FIFO entries are skipped. Entry paths are normalized under the root.
    */
   loadTar(tarBuffer) {
     this._parseTar(tarBuffer instanceof Uint8Array ? tarBuffer : new Uint8Array(tarBuffer));
@@ -1117,6 +1118,49 @@ class MemFS {
   _parseTar(tar) {
     let offset = 0;
     const decoder = new TextDecoder();
+    const field = (h, a, b) => decoder.decode(h.subarray(a, b)).replace(/\0.*/s, "");
+    // A numeric field: octal text, or GNU base-256 (high bit set) for big values.
+    const number = (h, a, b, what) => {
+      if (h[a] & 0x80) {
+        let v = 0;
+        for (let k = a + 1; k < b; k++) v = v * 256 + h[k];
+        return v;
+      }
+      const t = field(h, a, b).trim();
+      // A size that isn't plain octal (negative, garbage) is a corrupt header —
+      // and a negative one would walk `offset` backwards into an endless loop.
+      if (!/^[0-7]*$/.test(t)) throw new Error(`corrupt tar: bad ${what} field ${JSON.stringify(t)} at offset ${offset}`);
+      return t ? parseInt(t, 8) : 0;
+    };
+    // pax records: "<len> <key>=<value>\n".
+    const paxRecords = (bytes) => {
+      const out = {};
+      const text = decoder.decode(bytes);
+      let k = 0;
+      while (k < text.length) {
+        const sp = text.indexOf(" ", k);
+        const len = parseInt(text.slice(k, sp), 10);
+        if (!(len > 0) || sp < 0) break;
+        const rec = text.slice(sp + 1, k + len - 1);
+        const eq = rec.indexOf("=");
+        if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
+        k += len;
+      }
+      return out;
+    };
+    // The archive's paths, made absolute and lexically normal ("." dropped,
+    // ".." clamped at the root), so an entry can't land outside the tree or
+    // create a directory literally named "..".
+    const normalize = (name) => {
+      const parts = [];
+      for (const seg of name.split("/")) {
+        if (!seg || seg === ".") continue;
+        if (seg === "..") parts.pop(); else parts.push(seg);
+      }
+      return "/" + parts.join("/");
+    };
+    let globalPax = {};
+    let pax = {};
     let gnuLongName = "";
     let gnuLongLink = "";
 
@@ -1124,69 +1168,76 @@ class MemFS {
       const header = tar.subarray(offset, offset + 512);
       if (header.every(b => b === 0)) break;
 
-      const nameRaw = decoder.decode(header.subarray(0, 100)).replace(/\0.*/, "");
-      const sizeOctal = decoder.decode(header.subarray(124, 136)).replace(/\0.*/, "").trim();
       const typeFlag = String.fromCharCode(header[156]);
-      const linkName = decoder.decode(header.subarray(157, 257)).replace(/\0.*/, "");
-      const prefix = decoder.decode(header.subarray(345, 500)).replace(/\0.*/, "");
-
-      // A size that isn't plain octal (negative, garbage, base-256) is a
-      // corrupt header — and a negative one would walk `offset` backwards
-      // into an endless loop.
-      if (!/^[0-7]*$/.test(sizeOctal)) throw new Error(`corrupt tar: bad size field ${JSON.stringify(sizeOctal)} at offset ${offset}`);
-      const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+      let size = number(header, 124, 136, "size");
       offset += 512;
+      const body = () => tar.subarray(offset, offset + size);
+      const skip = () => { offset += Math.ceil(size / 512) * 512; };
 
-      // GNU long name extension (type 'L')
-      if (typeFlag === "L") {
-        gnuLongName = decoder.decode(tar.subarray(offset, offset + size)).replace(/\0.*/, "");
-        offset += Math.ceil(size / 512) * 512;
-        continue;
-      }
+      // Metadata entries for the next entry (or all of them, for 'g').
+      if (typeFlag === "L") { gnuLongName = decoder.decode(body()).replace(/\0.*/s, ""); skip(); continue; }
+      if (typeFlag === "K") { gnuLongLink = decoder.decode(body()).replace(/\0.*/s, ""); skip(); continue; }
+      if (typeFlag === "x") { pax = paxRecords(body()); skip(); continue; }
+      if (typeFlag === "g") { globalPax = { ...globalPax, ...paxRecords(body()) }; skip(); continue; }
 
-      // GNU long link extension (type 'K')
-      if (typeFlag === "K") {
-        gnuLongLink = decoder.decode(tar.subarray(offset, offset + size)).replace(/\0.*/, "");
-        offset += Math.ceil(size / 512) * 512;
-        continue;
-      }
-
-      const fullName = gnuLongName || (prefix ? prefix + "/" + nameRaw : nameRaw);
-      const effectiveLinkName = gnuLongLink || linkName;
+      const meta = { ...globalPax, ...pax };
+      const prefix = field(header, 345, 500);
+      const nameRaw = field(header, 0, 100);
+      const name = meta.path ?? (gnuLongName || (prefix ? prefix + "/" + nameRaw : nameRaw));
+      const linkName = meta.linkpath ?? (gnuLongLink || field(header, 157, 257));
+      if (meta.size !== undefined && /^\d+$/.test(meta.size)) size = parseInt(meta.size, 10);
+      pax = {};
       gnuLongName = "";
       gnuLongLink = "";
 
-      const path = "/" + fullName.replace(/^\.\//, "").replace(/\/$/, "");
-
-      if (path === "/" || path === "/.") {
-        offset += Math.ceil(size / 512) * 512;
-        continue;
+      const path = normalize(name);
+      const perm = number(header, 100, 108, "mode") & 0o7777;
+      let mtime = number(header, 136, 148, "mtime");
+      let mtimeNsec = 0;
+      if (meta.mtime !== undefined && /^\d+(\.\d+)?$/.test(meta.mtime)) {
+        const [secs, frac = ""] = meta.mtime.split(".");
+        mtime = parseInt(secs, 10);
+        mtimeNsec = parseInt((frac + "000000000").slice(0, 9), 10);
       }
+      const stamp = (node) => { if (node) { node.mtime = mtime; node.mtimeNsec = mtimeNsec; } };
+
+      if (path === "/") { skip(); continue; }
 
       switch (typeFlag) {
-        case "5":
+        case "5": {
           this.createDir(path);
+          const node = this.resolve(path, false);
+          if (node && node.isDir) { node.mode = 0o040000 | perm; stamp(node); }
           break;
+        }
         case "2":
-          this.createSymlink(path, effectiveLinkName);
+          this.createSymlink(path, linkName);
+          stamp(this.resolve(path, false));
           break;
-        case "0":
-        case "\0":
+        case "1": {
+          // A hard link to an earlier entry: one inode, two names.
+          const target = normalize(linkName);
+          const slash = path.lastIndexOf("/");
+          if (slash > 0) this.createDir(path.slice(0, slash));
+          if (this.resolve(path, false)) this.unlink(path, 0);
+          this.link(target, path);
+          break;
+        }
+        case "3": case "4": case "6":
+          // Character / block devices and FIFOs: MemFS has no such nodes.
+          break;
+        case "0": case "\0": case "7":
         default: {
-          const data = tar.subarray(offset, offset + size);
-          const node = this.createFile(path, data);
-          const modeOctal = decoder.decode(header.subarray(100, 108)).replace(/\0.*/, "").trim();
-          if (modeOctal) {
-            const mode = parseInt(modeOctal, 8);
-            if (mode & 0o111) node.mode = 0o100755;
-          }
+          const node = this.createFile(path, body(), perm);
+          stamp(node);
           break;
         }
       }
 
-      offset += Math.ceil(size / 512) * 512;
+      skip();
     }
   }
+
 
   // --- Seed helpers ---
 

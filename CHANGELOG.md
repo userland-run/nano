@@ -54,6 +54,15 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   its unregister now removes the rule too.
 
 ### Fixed
+- `loadTar` / `loadTarGz` (MemFS, `vm.loadTarGz`):
+  - they kept only a file's executable bit and no mtimes; permission bits and mtimes
+    now come from the archive, for directories too
+  - a hardlink entry became an empty regular file; it's a hard link now
+  - pax headers were ignored (long paths, linkpaths, sub-second mtimes, sizes); they're
+    read now, and GNU base-256 sizes too
+  - device and FIFO entries became regular files; they're skipped
+  - a `../` entry created a directory literally named `..`; paths are normalized under
+    the root
 - `C.LUI` and `C.SLLI` with rd = x0 raised SIGILL. The RVC spec makes them HINTs, which
   execute as no-ops. Found by checking all 49,152 compressed encodings against GNU
   binutils (`test/isa/rvc-golden.bin`).
