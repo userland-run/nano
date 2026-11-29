@@ -154,14 +154,141 @@ pub unsafe fn ea_guest(base: u32, addr: u64) -> u32 {
     if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN { base.wrapping_add(addr as u32) } else { FAULT_ADDR }
 }
 
+// ---- Page permissions (v1.0 WS-3c) ----
+// One byte per 4 KiB guest page: the access the page DENIES. 0, the default,
+// allows everything, so a page no mapping call described stays accessible as
+// it always was; pages are restricted only by mprotect, munmap, a shrinking
+// brk, ELF segment flags and the range below the image. A denied load, store
+// or fetch maps to FAULT_ADDR like an out-of-range one, so it traps and the
+// host delivers SIGSEGV. Only the first byte's page is checked (an access
+// straddling into a denied page goes through). Syscall-side copies (mem::ea)
+// don't consult it.
+pub const DENY_R: u8 = 1;
+pub const DENY_W: u8 = 2;
+pub const DENY_X: u8 = 4;
+pub const DENY_ALL: u8 = DENY_R | DENY_W | DENY_X;
+static mut PAGE_DENY: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
+/// Whether any page is restricted since the last reset (fork snapshots skip
+/// the table otherwise).
+static mut PROT_USED: bool = false;
+
 #[inline(always)]
-pub unsafe fn g_read_u8(base: u32, addr: u64) -> u8 { *(ea_guest(base, addr) as *const u8) }
+fn page_of(addr: u64) -> usize {
+    (addr >> 12) as usize & (NUM_CODE_PAGES - 1)
+}
+
+/// The access Linux PROT_* bits (1 read, 2 write, 4 exec) deny.
 #[inline(always)]
-pub unsafe fn g_read_u16(base: u32, addr: u64) -> u16 { (ea_guest(base, addr) as *const u16).read_unaligned() }
+pub fn deny_of_prot(prot: u64) -> u8 {
+    (if prot & 1 == 0 { DENY_R } else { 0 }) | (if prot & 2 == 0 { DENY_W } else { 0 }) | (if prot & 4 == 0 { DENY_X } else { 0 })
+}
+
+/// Set what every page overlapping [addr, addr + len) denies. Pages losing
+/// execute permission drop their decoded blocks, so running them faults.
+pub unsafe fn prot_set(addr: u64, len: u64, deny: u8) {
+    // Only guest RAM has pages (past it everything faults anyway); a guest's
+    // wild munmap length must not turn into a walk over 2^52 pages.
+    let end = addr.saturating_add(len).min(RAM_LIMIT);
+    if addr >= end {
+        return;
+    }
+    let len = end - addr;
+    let first = addr >> 12;
+    let last = (end - 1) >> 12;
+    let mut p = first;
+    while p <= last {
+        PAGE_DENY[p as usize & (NUM_CODE_PAGES - 1)] = deny;
+        p += 1;
+    }
+    if deny != 0 {
+        PROT_USED = true;
+    }
+    if deny & DENY_X != 0 {
+        note_store_range(addr, len);
+    }
+}
+
+/// Lift `allow` (DENY_* bits) on every page overlapping [addr, addr + len):
+/// the union of permissions when ELF segments share a page.
+pub unsafe fn prot_allow(addr: u64, len: u64, allow: u8) {
+    let end = addr.saturating_add(len).min(RAM_LIMIT);
+    if addr >= end {
+        return;
+    }
+    let first = addr >> 12;
+    let last = (end - 1) >> 12;
+    let mut p = first;
+    while p <= last {
+        PAGE_DENY[p as usize & (NUM_CODE_PAGES - 1)] &= !allow;
+        p += 1;
+    }
+}
+
+/// Everything accessible again (a new image).
+pub unsafe fn prot_reset() {
+    if PROT_USED {
+        let pages = ((RAM_LIMIT >> 12) as usize).min(NUM_CODE_PAGES);
+        let mut i = 0;
+        while i < pages {
+            PAGE_DENY[i] = 0;
+            i += 1;
+        }
+        PROT_USED = false;
+    }
+}
+
+/// What the page at `addr` denies.
 #[inline(always)]
-pub unsafe fn g_read_u32(base: u32, addr: u64) -> u32 { (ea_guest(base, addr) as *const u32).read_unaligned() }
+pub unsafe fn page_deny(addr: u64) -> u8 {
+    PAGE_DENY[page_of(addr)]
+}
+
+/// The table and how many bytes of it are in use (0: nothing is restricted),
+/// for the host's fork snapshot.
+pub unsafe fn prot_table() -> (u32, u32) {
+    let used = if PROT_USED { ((RAM_LIMIT >> 12) as usize).min(NUM_CODE_PAGES) as u32 } else { 0 };
+    (core::ptr::addr_of!(PAGE_DENY) as u32, used)
+}
+
+/// After the host restored `len` bytes of the table (0: none were saved).
+pub unsafe fn prot_restored(len: u32) {
+    if len == 0 {
+        prot_reset();
+    } else {
+        PROT_USED = true;
+    }
+}
+
 #[inline(always)]
-pub unsafe fn g_read_u64(base: u32, addr: u64) -> u64 { (ea_guest(base, addr) as *const u64).read_unaligned() }
+unsafe fn ea_checked(base: u32, addr: u64, deny: u8) -> u32 {
+    if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_DENY[page_of(addr)] & deny == 0 {
+        base.wrapping_add(addr as u32)
+    } else {
+        FAULT_ADDR
+    }
+}
+
+/// An instruction fetch: traps on a page without execute permission.
+#[inline(always)]
+pub unsafe fn ea_guest_x(base: u32, addr: u64) -> u32 {
+    ea_checked(base, addr, DENY_X)
+}
+
+/// Whether the page at `addr` may be executed (the block builder stops before
+/// one that may not, so only an instruction actually reached faults).
+#[inline(always)]
+pub unsafe fn exec_ok(addr: u64) -> bool {
+    PAGE_DENY[page_of(addr)] & DENY_X == 0
+}
+
+#[inline(always)]
+pub unsafe fn g_read_u8(base: u32, addr: u64) -> u8 { *(ea_checked(base, addr, DENY_R) as *const u8) }
+#[inline(always)]
+pub unsafe fn g_read_u16(base: u32, addr: u64) -> u16 { (ea_checked(base, addr, DENY_R) as *const u16).read_unaligned() }
+#[inline(always)]
+pub unsafe fn g_read_u32(base: u32, addr: u64) -> u32 { (ea_checked(base, addr, DENY_R) as *const u32).read_unaligned() }
+#[inline(always)]
+pub unsafe fn g_read_u64(base: u32, addr: u64) -> u64 { (ea_checked(base, addr, DENY_R) as *const u64).read_unaligned() }
 #[inline(always)]
 pub unsafe fn g_read_i8(base: u32, addr: u64) -> i8 { g_read_u8(base, addr) as i8 }
 #[inline(always)]
@@ -171,22 +298,22 @@ pub unsafe fn g_read_i32(base: u32, addr: u64) -> i32 { g_read_u32(base, addr) a
 #[inline(always)]
 pub unsafe fn g_write_u8(base: u32, addr: u64, val: u8) {
     note_store(addr);
-    *(ea_guest(base, addr) as *mut u8) = val;
+    *(ea_checked(base, addr, DENY_W) as *mut u8) = val;
 }
 #[inline(always)]
 pub unsafe fn g_write_u16(base: u32, addr: u64, val: u16) {
     note_store(addr);
-    (ea_guest(base, addr) as *mut u16).write_unaligned(val);
+    (ea_checked(base, addr, DENY_W) as *mut u16).write_unaligned(val);
 }
 #[inline(always)]
 pub unsafe fn g_write_u32(base: u32, addr: u64, val: u32) {
     note_store(addr);
-    (ea_guest(base, addr) as *mut u32).write_unaligned(val);
+    (ea_checked(base, addr, DENY_W) as *mut u32).write_unaligned(val);
 }
 #[inline(always)]
 pub unsafe fn g_write_u64(base: u32, addr: u64, val: u64) {
     note_store(addr);
-    (ea_guest(base, addr) as *mut u64).write_unaligned(val);
+    (ea_checked(base, addr, DENY_W) as *mut u64).write_unaligned(val);
 }
 
 /// True when [addr, addr+len) lies entirely inside guest RAM.

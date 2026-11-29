@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-84 exports, from `runners/riscv/src/*.rs`.
+87 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -78,6 +78,9 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_mmap_free_set_size` | `(size: u32)` | — |
 | `vm_mmap_free_size` | `() -> u32` | — |
 | `vm_note_host_write` | `(guest_addr: u32, len: u32)` | The host wrote [guest_addr, guest_addr+len) of guest RAM directly (a file read(), stat buffer, getdents, mmap populate, …). Flags the self-modifying- code check if that range overlaps a page cached blocks were decoded from, so the next exec() drops them instead of running stale code. |
+| `vm_prot_len` | `() -> u32` | — |
+| `vm_prot_ptr` | `() -> u32` | The page-permission table (WS-3c, one byte per page: the access it denies) and how many bytes of it are in use, 0 while nothing is restricted. The host saves it with the parent at a serialized fork, since the child's execve resets it. |
+| `vm_prot_restored` | `(len: u32)` | After the host wrote `len` saved bytes back to vm_prot_ptr() (0: the parent had nothing restricted, so the table is cleared). |
 | `vm_raise_signal` | `(vm_ptr: u32, sig: u32)` | Queue signal `sig` (1..=64) for the guest, delivered at its next syscall boundary — the host raises SIGPIPE this way on a write to a reader-less pipe. |
 | `vm_raise_signal_info` | `(vm_ptr: u32, sig: u32, code: i32, pid: i32, status: i32)` | Queue signal `sig` with the siginfo its handler sees: si_code, si_pid and (SIGCHLD) si_status — the host's SIGCHLD on a child exit, and signals another process sent to this one while it was suspended. |
 | `vm_ram_ptr` | `(vm_ptr: u32) -> u32` | — |

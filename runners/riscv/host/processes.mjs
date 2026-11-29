@@ -343,6 +343,9 @@ class ProcessMethods {
     const mmapFree = mmapFreeSize
       ? new Uint8Array(this._memory.buffer, X.vm_mmap_free_ptr(), mmapFreeSize).slice()
       : null;
+    // Page permissions live in a Rust static too, and the child's execve resets them.
+    const protLen = X.vm_prot_len?.() ?? 0;
+    const prot = protLen ? new Uint8Array(this._memory.buffer, X.vm_prot_ptr(), protLen).slice() : null;
     return {
       vmStruct: new Uint8Array(this._memory.buffer, v, VM_STRUCT_SIZE).slice(),
       lowRAM: new Uint8Array(this._memory.buffer, this._ramPtr, lowEnd).slice(),
@@ -352,6 +355,7 @@ class ProcessMethods {
       sigState,
       sigAddr,
       mmapFree,
+      prot,
     };
   }
 
@@ -379,6 +383,10 @@ class ProcessMethods {
     const X = this._exports;
     if (snap.mmapFree) mem.set(snap.mmapFree, X.vm_mmap_free_ptr());
     X.vm_mmap_free_set_size?.(snap.mmapFree?.length ?? 0);
+    if (X.vm_prot_restored) {
+      if (snap.prot) mem.set(snap.prot, X.vm_prot_ptr());
+      X.vm_prot_restored(snap.prot?.length ?? 0);
+    }
     // Restore the parent's signal handler tables (see _forkSnapshot) so the child's
     // execve() reset can't leave the shell with a default (fatal) SIGINT.
     if (snap.sigState && X.vm_signals_load) {

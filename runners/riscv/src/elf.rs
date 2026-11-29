@@ -117,6 +117,7 @@ unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Opt
 
     // Max 8 PT_LOAD segments (typical ELFs have 2-4)
     let mut loads: [(u64, u64, u64, u64); 8] = [(0, 0, 0, 0); 8]; // (p_offset, p_vaddr, p_filesz, p_memsz)
+    let mut load_flags = [0u32; 8]; // p_flags: PF_X 1, PF_W 2, PF_R 4
     let mut n_loads: usize = 0;
 
     // Pass 1: Scan headers
@@ -125,7 +126,7 @@ unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Opt
         let ph_off = elf_addr + e_phoff + i * e_phentsize;
 
         let p_type = mem::read_u32(vm.ram_base, ph_off);
-        let _p_flags = mem::read_u32(vm.ram_base, ph_off + 4);
+        let p_flags = mem::read_u32(vm.ram_base, ph_off + 4);
         let p_offset = mem::read_u64(vm.ram_base, ph_off + 8);
         let p_vaddr = mem::read_u64(vm.ram_base, ph_off + 16).wrapping_add(bias);
         let p_filesz = mem::read_u64(vm.ram_base, ph_off + 32);
@@ -138,6 +139,7 @@ unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Opt
             }
             if n_loads < 8 {
                 loads[n_loads] = (p_offset, p_vaddr, p_filesz, p_memsz);
+                load_flags[n_loads] = p_flags;
                 n_loads += 1;
             }
 
@@ -212,6 +214,34 @@ unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Opt
         }
 
         pass += 1;
+    }
+
+    // Page permissions (WS-3c): each segment's pages get its p_flags, the
+    // union where segments share a page. A new program starts from a clean
+    // table, and the pages below its first segment are unmapped.
+    if is_main {
+        mem::prot_reset();
+    }
+    let mut lowest = u64::MAX;
+    let mut k = 0;
+    while k < n_loads {
+        let (_, v, _, msz) = loads[k];
+        mem::prot_set(v, msz, mem::DENY_ALL);
+        if msz > 0 && v < lowest {
+            lowest = v;
+        }
+        k += 1;
+    }
+    k = 0;
+    while k < n_loads {
+        let (_, v, _, msz) = loads[k];
+        let f = load_flags[k];
+        let allow = (if f & 4 != 0 { mem::DENY_R } else { 0 }) | (if f & 2 != 0 { mem::DENY_W } else { 0 }) | (if f & 1 != 0 { mem::DENY_X } else { 0 });
+        mem::prot_allow(v, msz, allow);
+        k += 1;
+    }
+    if is_main && lowest != u64::MAX && lowest >= PAGE_SIZE {
+        mem::prot_set(0, lowest & PAGE_MASK, mem::DENY_ALL);
     }
 
     // Set up brk at page-aligned boundary above highest segment

@@ -56,11 +56,11 @@ Syscalls are handled in two ways:
 
 | Nr | Name | Notes |
 |----|------|-------|
-| 214 | brk | Page-aligned bump within guest RAM (zeroes growth) |
-| 222 | mmap | Anonymous + fixed mappings in guest VA space |
+| 214 | brk | Page-aligned bump within guest RAM (zeroes growth); shrinking unmaps the pages it gives back |
+| 222 | mmap | Anonymous, file-backed and fixed mappings in guest VA space, with their PROT_* permissions (PROT_NONE reservations included) |
 | 216 | mremap | Grows in place at the bump frontier, or moves with MREMAP_MAYMOVE (used by V8 heap growth) |
-| 215 | munmap | Stub (no-op; bump allocator never frees) |
-| 226 | mprotect | Validates (alignment, prot bits, range) but doesn't enforce: pages stay accessible. Guest accesses to page 0 (when the image leaves it unmapped) or past RAM raise SIGSEGV |
+| 215 | munmap | Frees the range for reuse by later mappings; its pages fault until mapped again |
+| 226 | mprotect | Validates (alignment, prot bits, range) and sets the pages' permissions: a guest load, store or instruction fetch the page denies raises SIGSEGV, as do page 0 (when the image leaves it unmapped), pages below the image, unmapped pages and addresses past RAM. A SIGSEGV handler can't run yet (the process is killed) |
 | 233 | madvise | MADV_DONTNEED zeroes anonymous pages (file-backed pages are kept); other known advice accepted, unknown EINVAL |
 
 ### Process & Thread (internal)

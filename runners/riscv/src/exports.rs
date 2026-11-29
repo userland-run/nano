@@ -629,6 +629,27 @@ pub unsafe extern "C" fn vm_mmap_free_set_size(size: u32) {
     crate::syscall::mmap_free_set_size(size);
 }
 
+/// The page-permission table (WS-3c, one byte per page: the access it denies)
+/// and how many bytes of it are in use, 0 while nothing is restricted. The
+/// host saves it with the parent at a serialized fork, since the child's
+/// execve resets it.
+#[no_mangle]
+pub unsafe extern "C" fn vm_prot_ptr() -> u32 {
+    crate::mem::prot_table().0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vm_prot_len() -> u32 {
+    crate::mem::prot_table().1
+}
+
+/// After the host wrote `len` saved bytes back to vm_prot_ptr() (0: the
+/// parent had nothing restricted, so the table is cleared).
+#[no_mangle]
+pub unsafe extern "C" fn vm_prot_restored(len: u32) {
+    crate::mem::prot_restored(len);
+}
+
 /// Serialized fork: record the parent's fd table so a child closing an
 /// inherited socket / eventfd / timerfd / epoll fd doesn't free the parent's
 /// object. Called by the host when it snapshots the parent at clone(). Returns

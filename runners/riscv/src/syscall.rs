@@ -1066,8 +1066,8 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_MUNMAP => sys_munmap(vm, a0, a1),
         SYS_MREMAP => sys_mremap(vm, a0, a1, a2, a3),
         // mprotect validates like Linux (page-aligned start, known prot bits,
-        // inside the address space) but doesn't enforce: pages stay accessible
-        // (only page 0 and addresses past RAM fault — mem::ea_guest).
+        // inside the address space) and sets the pages' permissions, which
+        // guest loads, stores and fetches obey (mem::prot_set).
         SYS_MPROTECT => {
             let len = a1.checked_add(PAGE_SIZE - 1).map(|l| l & PAGE_MASK);
             if a0 & (PAGE_SIZE - 1) != 0 || a2 & !(7 | 0x0100_0000 | 0x0200_0000) != 0 {
@@ -1076,7 +1076,10 @@ pub unsafe fn handle(vm: &mut Vm) {
                 match len {
                     None => EINVAL,
                     Some(l) if a0.checked_add(l).map_or(true, |e| e > vm.ram_size as u64) => -12, // ENOMEM
-                    _ => 0,
+                    Some(l) => {
+                        mem::prot_set(a0, l, mem::deny_of_prot(a2));
+                        0
+                    }
                 }
             }
         }
@@ -1433,6 +1436,13 @@ unsafe fn sys_brk(vm: &mut Vm, addr: u64) -> i64 {
         return old_brk as i64;
     }
 
+    // A shrinking break unmaps the pages it gives back; growth maps them.
+    if new_brk < old_brk {
+        mem::prot_set(new_brk, old_brk - new_brk, mem::DENY_ALL);
+    } else if new_brk > old_brk {
+        mem::prot_set(old_brk, new_brk - old_brk, 0);
+    }
+
     // Zero new memory if expanding — but only the part below the brk
     // high-water mark; memory above it is virgin (engine-zero) already.
     if new_brk > old_brk {
@@ -1458,7 +1468,6 @@ unsafe fn sys_mmap(
     fd: i32,
     offset: u64,
 ) -> i64 {
-    let _ = prot;
     if length == 0 || offset & (PAGE_SIZE - 1) != 0 {
         return EINVAL;
     }
@@ -1576,6 +1585,8 @@ unsafe fn sys_mmap(
     } else {
         file_map_add(guest_addr, guest_addr + len);
     }
+    // The new mapping's permissions (PROT_NONE reservations included).
+    mem::prot_set(guest_addr, len, mem::deny_of_prot(prot));
     if !is_anon {
         // Populate the mapping from the file: the host preads up to `length`
         // bytes at `offset` into [guest_addr, …) and returns guest_addr in a0
@@ -1672,6 +1683,8 @@ unsafe fn sys_munmap(vm: &mut Vm, addr: u64, length: u64) -> i64 {
     if addr & (PAGE_SIZE - 1) != 0 || length == 0 {
         return EINVAL;
     }
+    // Unmapped pages fault until something maps them again.
+    mem::prot_set(addr, length.saturating_add(PAGE_SIZE - 1) & PAGE_MASK, mem::DENY_ALL);
     file_map_remove(addr, addr.saturating_add((length + PAGE_SIZE - 1) & PAGE_MASK));
     // Frontier reclaim: the mmap bump allocator normally never shrinks, so a
     // long-running guest (e.g. `opencode serve`, whose V8 GC churns tens of
@@ -1853,9 +1866,12 @@ unsafe fn sys_mremap(vm: &mut Vm, old_addr: u64, old_size: u64, new_size: u64, f
 
     // Grow in place only at the bump frontier (nothing can sit after it). The
     // growth may cover memory freed earlier, so it is zeroed like mmap.
+    // The mapping keeps its permissions (those of its first page) as it grows or moves.
+    let deny = mem::page_deny(old_addr);
     if old_end == vm.mmap_next_addr && new_end <= mmap_limit(vm) {
         zero_mmap_growth(vm, old_end, new_end);
         vm.mmap_next_addr = new_end;
+        mem::prot_set(old_end, new_end - old_end, deny);
         return old_addr as i64;
     }
 
@@ -1883,6 +1899,7 @@ unsafe fn sys_mremap(vm: &mut Vm, old_addr: u64, old_size: u64, new_size: u64, f
         zero_mmap_growth(vm, new_addr + old_len, new_addr + new_len);
     }
     sys_munmap(vm, old_addr, old_len);
+    mem::prot_set(new_addr, new_len, deny);
     new_addr as i64
 }
 

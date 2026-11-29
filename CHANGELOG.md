@@ -11,6 +11,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 ## [Unreleased]
 
 ### Added
+- Page permissions (WS-3c): guest loads, stores and instruction fetches obey
+  `mmap`/`mprotect` `PROT_*` and the ELF segment flags. Unmapped pages (after `munmap`, a
+  shrinking `brk`, below the image) fault too. A violation raises SIGSEGV, like
+  Linux; a guest SIGSEGV handler can't run yet, so the process is killed (SD-memprot-03).
+  The cost is within noise (guest MIPS within ±1.5%). New exports `vm_prot_ptr` /
+  `vm_prot_len` / `vm_prot_restored` let a serialized fork save the table.
 - Persistence: `vm.persist(path)` / `kernel.vfs.persist(path)` keeps a directory across
   reloads in the Origin Private File System (or any `FileSystemDirectoryHandle`). The
   saved copy loads into the shared VFS, so every tier sees it, and changes are written

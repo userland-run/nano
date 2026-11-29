@@ -356,7 +356,13 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
     let mut total = 0u16;
 
     while (count as usize) < MAX_BLOCK_OPS {
-        let raw = (mem::ea_guest(base, pc) as *const u32).read_unaligned();
+        // The block's first instruction is about to run: a page without execute
+        // permission faults (SIGSEGV). Decoding ahead stops before one instead,
+        // since execution may never get there.
+        if total > 0 && !mem::exec_ok(pc) {
+            break;
+        }
+        let raw = (mem::ea_guest_x(base, pc) as *const u32).read_unaligned();
         let (insn, step): (u32, u8) = if raw & 3 != 3 {
             let expanded = decode::expand_compressed(raw as u16);
             if expanded == 0 { break; }
@@ -848,8 +854,9 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         remaining -= 1;
         BASELINE_INSNS += 1; // C1: instructions executed in the baseline loop
 
-        // Single 32-bit fetch (1 WASM i32.load instruction)
-        let raw = (mem::ea_guest(base, pc) as *const u32).read_unaligned();
+        // Single 32-bit fetch (1 WASM i32.load instruction); a page without
+        // execute permission faults.
+        let raw = (mem::ea_guest_x(base, pc) as *const u32).read_unaligned();
 
         let (insn, step): (u32, u64);
 
