@@ -7,7 +7,6 @@
 // devices). Installed on NanoVM.prototype by nanovm.mjs, so `this` is the VM.
 
 import { vectoredIo, iovTotal } from "./vectored.mjs";
-import { randomFill } from "./random.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
@@ -369,8 +368,7 @@ export const fsDispatch = {
         const desc = this._desc(fe);
         if (!desc) { result = -ERRNO.EBADF; break; }
         if (this._isDevNull(desc.node)) { result = 0; break; } // /dev/null: always EOF
-        if (this._isDevRandom(desc.node)) { // /dev/(u)random: CSPRNG bytes, never EOF
-          randomFill(this._memory.buffer, ramPtr + bufPtr, count);
+        if (this._devFill(desc.node, ramPtr + bufPtr, count)) { // /dev/zero, /dev/(u)random: never EOF
           this._noteWrite(bufPtr, count);
           result = count;
           break;
@@ -401,9 +399,9 @@ export const fsDispatch = {
         const desc = this._desc(fe);
         if (!desc) { result = -ERRNO.EBADF; break; }
         if (this._isDevNull(desc.node)) { result = write ? iovTotal(dv, ramPtr, bufPtr, arg1) : 0; break; }
-        if (this._isDevRandom(desc.node)) {
+        if (this._isDevRandom(desc.node) || this._isDevZero(desc.node)) {
           result = write ? iovTotal(dv, ramPtr, bufPtr, arg1)
-            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len, o, guest) => { randomFill(this._memory.buffer, p, len); this._noteWrite(guest, len); return len; });
+            : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len, o, guest) => { this._devFill(desc.node, p, len); this._noteWrite(guest, len); return len; });
           break;
         }
         let off = positional ? arg2 : desc.offset;
@@ -426,6 +424,9 @@ export const fsDispatch = {
         const count = bufLen || arg1;
         if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         if (arg2 < 0) { result = -ERRNO.EINVAL; break; }
+        const pdesc = this._desc(fe);
+        if (pdesc && this._isDevNull(pdesc.node)) { result = 0; break; }
+        if (pdesc && this._devFill(pdesc.node, ramPtr + bufPtr, count)) { this._noteWrite(bufPtr, count); result = count; break; }
         result = memfs.pread(fe.host_fd, this._memory, ramPtr + bufPtr, count, arg2);
         if (result > 0) this._noteWrite(bufPtr, result);
         break;
@@ -458,7 +459,7 @@ export const fsDispatch = {
         if (fe.fd_type !== FD_TYPE_FILE) { result = -ERRNO.EBADF; break; }
         const desc = this._desc(fe);
         if (!desc) { result = -ERRNO.EBADF; break; }
-        if (this._isDevNull(desc.node) || this._isDevRandom(desc.node)) { result = count; break; } // discard
+        if (this._isDevNull(desc.node) || this._isDevRandom(desc.node) || this._isDevZero(desc.node)) { result = count; break; } // discard
         // O_APPEND is a property of the description: every write lands at EOF.
         let writeOff = desc.offset;
         if (desc.flags & O_APPEND) {

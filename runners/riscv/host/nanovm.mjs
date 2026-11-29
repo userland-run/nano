@@ -239,6 +239,7 @@ class NanoVM {
     m.createFile("/dev/null", "");
     m.createFile("/dev/urandom", "");
     m.createFile("/dev/random", "");
+    m.createFile("/dev/zero", "");
     m.createDir("/etc");
     m.createFile("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n");
     m.createFile("/etc/group", "root:x:0:\n");
@@ -2083,6 +2084,23 @@ class NanoVM {
   _isDevRandom(node) {
     return !!node && (node.name === "urandom" || node.name === "random") && !!node.parent &&
       node.parent.name === "dev" && node.parent.parent === this._memfs.root;
+  }
+
+  /** /dev/zero: reads return zero bytes, writes are discarded. */
+  _isDevZero(node) {
+    return !!node && node.name === "zero" && !!node.parent && node.parent.name === "dev" &&
+      node.parent.parent === this._memfs.root;
+  }
+
+  /**
+   * Fill `len` guest bytes at wasm address `p` for a read from a fill device
+   * (/dev/zero, /dev/urandom, /dev/random), or return false for other nodes.
+   */
+  _devFill(node, p, len) {
+    if (this._isDevRandom(node)) randomFill(this._memory.buffer, p, len);
+    else if (this._isDevZero(node)) new Uint8Array(this._memory.buffer).fill(0, p, p + len);
+    else return false;
+    return true;
   }
 
   /** The seeded /dev/null node (a MemFS file): reads are EOF, writes are discarded. */

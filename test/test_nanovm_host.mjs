@@ -597,5 +597,21 @@ await test("corrupt gzip input rejects _gunzip / loadTarGz, never an unhandled r
   }
 });
 
+await test("/dev/zero reads zeros (read, pread, a pipe) and discards writes", async () => {
+  const { code, out } = await sh([
+    "head -c 1048576 /dev/zero | wc -c",
+    "dd if=/dev/zero bs=4096 count=3 2>/dev/null | wc -c",
+    "od -An -tx1 -N8 /dev/zero",
+    "echo junk > /dev/zero && echo written",
+  ].join("; "));
+  assertEqual(code, 0, "exit code");
+  const lines = out.trim().split("\n").map((l) => l.trim());
+  assertEqual(lines[0], "1048576", "1 MiB through a pipe");
+  assertEqual(lines[1], "12288", "dd 3 x 4 KiB");
+  assertEqual(lines[2].replace(/\s+/g, " "), "00 00 00 00 00 00 00 00", "zero bytes");
+  assertEqual(lines[3], "written", "writes are discarded");
+  assertEqual(vm.readFileString("/dev/zero"), "", "/dev/zero stays empty");
+});
+
 console.log(`\n=== shipped host: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);
