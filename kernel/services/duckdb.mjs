@@ -71,9 +71,18 @@ async function loadDuckDbWasmBackend(loader) {
   return {
     async connect() {
       const c = await db.connect();
+      // AsyncDuckDBConnection.query takes SQL only: bound parameters need a
+      // prepared statement (they used to be dropped silently).
+      const exec = async (sql, params) => {
+        const list = Array.isArray(params) ? params : params && typeof params === "object" ? Object.values(params) : [];
+        if (!list.length) return c.query(sql);
+        const stmt = await c.prepare(sql);
+        try { return await stmt.query(...list.map((v) => (v === undefined ? null : v))); }
+        finally { await stmt.close(); }
+      };
       return {
-        async query(sql, params) { const r = await c.query(sql, params); return r.toArray().map((row) => row.toJSON()); },
-        async run(sql) { await c.query(sql); },
+        async query(sql, params) { const r = await exec(sql, params); return r.toArray().map((row) => row.toJSON()); },
+        async run(sql, params) { await exec(sql, params); },
         async close() { await c.close(); },
       };
     },
@@ -117,9 +126,15 @@ function nodeSqliteBackend() {
       return {
         async query(sql, params) {
           const stmt = db.prepare(sql);
+          // A statement all() can't run may still run(); if that fails too the
+          // ORIGINAL error is the answer — it used to be swallowed (a
+          // constraint violation looked like an empty result).
           try { return bind(stmt, "all", params); }
-          catch { try { bind(stmt, "run", params); } catch {} return []; }
+          catch (e) { try { bind(stmt, "run", params); } catch { throw e; } return []; }
         },
+        // Transaction-control errors are tolerated: every connection to a path
+        // shares one database here, so a second connection's BEGIN would fail
+        // where real SQLite files give each connection its own transaction.
         async run(sql, params) { try { bind(db.prepare(sql), "run", params); } catch (e) { if (!/^(PRAGMA|BEGIN|COMMIT|END|ROLLBACK)/i.test(String(sql).trim())) throw e; } },
         async close() { /* shared by path — kept open for the backend's lifetime */ },
       };

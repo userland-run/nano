@@ -13,9 +13,9 @@ Format: `id | area | nodert behavior | reference behavior | rationale | spec | t
 | DIV-CONSOLE-M0 | `console` | lean formatter, no color | upstream `lib/internal/console/*` | M0; upgraded when Writable streams land (M1) | §8.6 |
 | DIV-FS-M0 | `fs` | nodert bus-backed fs module | upstream `lib/fs.js` | M0 covers sync+promises+callbacks; upstream fs.js + streams in M1 | §8.5 |
 | DIV-INSPECT-PROMISE | `util.inspect` of promises/proxies | shows `[object]`/degraded | full introspection | `getPromiseDetails`/`getProxyDetails` are not implementable on the host engine | §8.4 |
-| DIV-SQLITE-DUCKDB | `node:sqlite` | backed by DuckDB-wasm + sqlite core extension | real embedded SQLite | User decision; dialect/error-code differences vs embedded SQLite | §8.8 |
+| DIV-SQLITE-DUCKDB | `node:sqlite` | the kernel `duckdb` service: on a Node host, the host's real `node:sqlite` (in-memory, one database per guest path); in the browser, DuckDB-wasm + its sqlite extension when wired, else a mini-SQL smoke evaluator | real embedded SQLite file | User decision; DuckDB dialect/error-code differences in the browser; databases are not persisted to the VFS; transaction-control errors are tolerated because connections to a path share one database | §8.8 |
 | DIV-URL-M0 | `require("url")` | host WHATWG URL/URLSearchParams + lean helpers | upstream `lib/url.js` | upstream url needs the ada `url` binding (M2); host URL is WHATWG-standard | §8.4 |
-| DIV-RSPACK | `rspack` service | ERR_NODERT_UNSUPPORTED | native bundler | No browser-wasm build of Rspack exists; use the VM or esbuild-wasm | §13 |
+| DIV-RSPACK | `rspack` service | ERR_NODE_HOST_UNSUPPORTED | native bundler | No browser-wasm build of Rspack exists; use the VM or esbuild-wasm | §13 |
 | DIV-NET-M0 | `net` | nodert loopback sockets (Kernel pipes) | upstream lib/net.js (tcp_wrap) | M1; loopback-only, upstream net.js needs tcp_wrap/LibuvStreamWrap | §11 |
 | DIV-HTTP-M0 | `http` | lean HTTP/1.1 over net | upstream lib/http.js (llhttp) | M1; Content-Length bodies, no chunked-request parsing yet | §11 |
 | DIV-CRYPTO-M0 | `crypto` | sha256/sha1 + hmac + random | full node:crypto (BoringSSL) | M1 subset; legacy ciphers/DH/scrypt need BoringSSL-wasm | §8.8 |

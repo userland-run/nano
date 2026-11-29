@@ -13,6 +13,7 @@
 import { Kernel, KernelError, ERRNO, registerBuiltinServices, stripTypes } from "../index.mjs";
 import { BusClient } from "../bus/client.mjs";
 import { normalizeCaps } from "../caps/caps.mjs";
+import { createDuckDbService, loadDuckDbWasmBackend } from "../services/duckdb.mjs";
 
 let passed = 0, failed = 0, current = "";
 function assert(c, m) { if (!c) { console.error(`  FAIL: ${current} - ${m}`); failed++; return false; } return true; }
@@ -153,6 +154,38 @@ await test("session cleanup on process release", async () => {
   kernel.releaseChannel(proc.pid);
   assertEqual(kernel.services._sessions.size, 0, "released on exit");
   client.close();
+});
+
+await test("duckdb: a failing statement's error surfaces (it used to read as an empty result)", async () => {
+  const svc = createDuckDbService();
+  const h = svc.openSession({ path: "/errors.db" });
+  await svc.call(h, "exec", { sql: "CREATE TABLE t (v TEXT UNIQUE)" });
+  await svc.call(h, "exec", { sql: "INSERT INTO t (v) VALUES (?)", params: ["a"] });
+  let err = null;
+  try { await svc.call(h, "query", { sql: "INSERT INTO t (v) VALUES (?) RETURNING v", params: ["a"] }); } catch (e) { err = String(e.message); }
+  assert(/UNIQUE/.test(err ?? ""), `constraint violation reported (${err})`);
+  const { rows } = await svc.call(h, "query", { sql: "SELECT v FROM t WHERE v = ?", params: ["a"] });
+  assertEqual(rows.length, 1, "bound parameter selects the row");
+});
+
+await test("duckdb-wasm backend: bound parameters go through a prepared statement", async () => {
+  const calls = [];
+  const result = { toArray: () => [{ toJSON: () => ({ x: 1 }) }] };
+  const fakeDb = { connect: async () => ({
+    query: async (sql, extra) => { calls.push(["query", sql, extra]); return result; },
+    prepare: async (sql) => { calls.push(["prepare", sql]); return { query: async (...args) => { calls.push(["stmt.query", args]); return result; }, close: async () => calls.push(["stmt.close"]) }; },
+    close: async () => {},
+  }) };
+  const backend = await loadDuckDbWasmBackend(async () => fakeDb);
+  const conn = await backend.connect();
+  await conn.query("SELECT ? AS x", [1]);
+  await conn.run("INSERT INTO t VALUES (?)", [undefined]);
+  await conn.query("SELECT 1");
+  assertEqual(JSON.stringify(calls), JSON.stringify([
+    ["prepare", "SELECT ? AS x"], ["stmt.query", [1]], ["stmt.close"],
+    ["prepare", "INSERT INTO t VALUES (?)"], ["stmt.query", [null]], ["stmt.close"],
+    ["query", "SELECT 1", null],
+  ]), "params → prepare/query/close; none → plain query");
 });
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);
