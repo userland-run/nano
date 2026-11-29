@@ -353,6 +353,11 @@
       "emulator.process.execve",
       "emulator.ipc.pipe",
       "busybox.shell.ash"
+    ],
+    "browser: concurrent processes (fork: instances)": [
+      "emulator.process.fork",
+      "emulator.ipc.pipe",
+      "busybox.shell.ash"
     ]
   },
   "unmapped": {
