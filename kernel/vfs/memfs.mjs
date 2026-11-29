@@ -761,6 +761,10 @@ class MemFS {
       const linkName = decoder.decode(header.subarray(157, 257)).replace(/\0.*/, "");
       const prefix = decoder.decode(header.subarray(345, 500)).replace(/\0.*/, "");
 
+      // A size that isn't plain octal (negative, garbage, base-256) is a
+      // corrupt header — and a negative one would walk `offset` backwards
+      // into an endless loop.
+      if (!/^[0-7]*$/.test(sizeOctal)) throw new Error(`corrupt tar: bad size field ${JSON.stringify(sizeOctal)} at offset ${offset}`);
       const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
       offset += 512;
 

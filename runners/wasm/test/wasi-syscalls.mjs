@@ -296,5 +296,24 @@ await test("wasm-app delegate (wait): stdin/env/PWD/bytes options + 15-min defau
   assertEqual(WASM_APP_DEFAULT_TIMEOUT_MS, 15 * 60 * 1000, "default timeout");
 });
 
+// Found by test/fuzz/fuzz-smoke.mjs (WS-2f).
+await test("random_get fills buffers > 64 KiB completely (kernel answers 64 KiB per call)", async () => {
+  const { shim, u8 } = await setup();
+  const len = 100 * 1024;
+  u8().fill(0, 0, len);
+  assertEqual(shim.random_get(0, len), 0, "rc");
+  // 4 KiB of zeros in random bytes is (2^-8)^4096 — the tail was never filled.
+  const tail = u8().subarray(len - 4096, len);
+  assert(tail.some((b) => b !== 0), "tail beyond 64 KiB is random, not left zeroed");
+});
+await test("out-of-bounds guest pointers are EFAULT, never a trap", async () => {
+  const { shim } = await setup();
+  const end = 2 * 65536;
+  assertEqual(shim.random_get(end - 8, 64), 21, "random_get past the end");
+  assertEqual(shim.environ_sizes_get(end, end), 21, "environ_sizes_get result pointer past the end");
+  assertEqual(shim.args_get(-8, -8), 21, "args_get with wrapped pointers");
+  assertEqual(shim.fd_write(1, end - 4, 4, 0), 21, "fd_write iovec past the end");
+});
+
 console.log(`\n=== WASI shim syscalls + wasm-app semantics: ${passed} passed, ${failed} failed ===`);
 process.exit(failed > 0 ? 1 : 0);

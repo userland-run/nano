@@ -15,6 +15,7 @@ let passed = 0, failed = 0;
 async function run(name, src, expect, expectExit = 0) {
   const kernel = new Kernel();
   await registerBuiltinServices(kernel);
+  const t0 = Date.now();
   const r = await runNode(kernel, { argv: ["node", "-e", src], source: src, cwd: "/", env: {}, timeoutMs: 20000 });
   const ok = typeof expect === "function" ? expect(r.stdout) : r.stdout === expect;
   if (ok && r.exitCode === expectExit) { passed++; console.log(`  PASS: ${name}`); }
@@ -23,14 +24,17 @@ async function run(name, src, expect, expectExit = 0) {
     console.error(`  FAIL: ${name}`);
     console.error(`    exit ${r.exitCode} (want ${expectExit}) stdout ${JSON.stringify(r.stdout)}`);
     if (r.stderr) console.error(`    stderr ${r.stderr.split("\n").slice(0, 3).join(" | ")}`);
+    console.error(`    took ${Date.now() - t0} ms`);
   }
 }
 
+// Stage timestamps go to stderr (printed only on failure): this test flaked
+// once on CI (Node 24) with the echo arriving after the 15 s timeout.
 await run("net: loopback echo",
-  `const net=require("net");
-   const s=net.createServer(sock=>{sock.setEncoding("utf8");sock.on("data",d=>sock.write("echo:"+d));});
-   s.listen(3000,()=>{const c=net.connect(3000,()=>c.write("ping"));c.setEncoding("utf8");c.on("data",d=>{console.log(d);process.exit(0);});});
-   setTimeout(()=>process.exit(1),15000);`,
+  `const net=require("net"); const t0=Date.now(); const st=(m)=>process.stderr.write(m+"@"+(Date.now()-t0)+"ms ");
+   const s=net.createServer(sock=>{st("accept");sock.setEncoding("utf8");sock.on("data",d=>{st("srv-data");sock.write("echo:"+d);});});
+   s.listen(3000,()=>{st("listening");const c=net.connect(3000,()=>{st("connected");c.write("ping");});c.setEncoding("utf8");c.on("data",d=>{st("cli-data");console.log(d);process.exit(0);});});
+   setTimeout(()=>{st("timeout");process.exit(1);},15000);`,
   "echo:ping\n");
 
 await run("net: multiple writes",

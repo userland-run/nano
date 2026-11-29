@@ -249,6 +249,20 @@ test("ftruncate works on open fds", () => {
 }
 
 // ============================================================
+// Corrupt tar headers (found by test/fuzz/fuzz-smoke.mjs, WS-2f)
+// ============================================================
+
+test("loadTar rejects a negative size field instead of looping forever", () => {
+  const h = new Uint8Array(1536);
+  h.set(text("f.txt"), 0);
+  h.set(text("-1000\0"), 124); // walks the parse offset backwards
+  h[156] = 0x30;
+  let err = null;
+  try { new MemFS().loadTar(h); } catch (e) { err = e; }
+  assertEqual(err instanceof Error && /bad size/.test(err.message), true, "throws a corrupt-tar error");
+});
+
+// ============================================================
 // Summary
 // ============================================================
 

@@ -208,6 +208,8 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "wasm-app runner (rg)" node "$PROJECT_ROOT/runners/wasm/test/wasm-app.mjs"
     # WASI p1 surface: pread/pwrite/rename/rmdir/readlink/…, open flags, "/" + cwd preopens
     run_suite "WASI shim syscalls" node "$PROJECT_ROOT/runners/wasm/test/wasi-syscalls.mjs"
+    # Seeded fuzz smoke of the untrusted-input parsers (nightly CI: 50x, new seed).
+    run_suite "fuzz smoke (JS parsers)" node "$PROJECT_ROOT/test/fuzz/fuzz-smoke.mjs"
     # Real BusyBox sh exec()s a wasm-app: blocking, bridged stdio (pipes/redirects), exit status
     run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs"
     # apps/core image + metadata tools on wasm32-wasip1 (catalog wasm-apps)

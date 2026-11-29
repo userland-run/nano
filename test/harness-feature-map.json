@@ -313,6 +313,10 @@
       "wasm.wasip1.run",
       "wasm.spawn",
       "wasm.stdio"
+    ],
+    "fuzz smoke (JS parsers)": [
+      "kernel.bus.sync",
+      "wasm.wasi.shim"
     ]
   },
   "unmapped": {

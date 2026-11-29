@@ -15,7 +15,7 @@
 // Rust std instantiate without a LinkError.
 
 // WASI errno values (wasi_snapshot_preview1 `errno` enum).
-const WASI_ENOTSOCK = 57;
+const WASI_ENOTSOCK = 57, WASI_EFAULT = 21;
 const WASI_ESUCCESS = 0, WASI_E2BIG = 1, WASI_EACCES = 2, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EEXIST = 20,
   WASI_EFBIG = 22, WASI_EINVAL = 28, WASI_EIO = 29, WASI_EISDIR = 31, WASI_ELOOP = 32, WASI_EMLINK = 34,
   WASI_ENAMETOOLONG = 37, WASI_ENOENT = 44, WASI_ENOMEM = 48, WASI_ENOSPC = 51, WASI_ENOSYS = 52,
@@ -428,8 +428,17 @@ function createWasiShim(ctx) {
     },
     clock_res_get: (id, resPtr) => { view().setBigUint64(resPtr, 1000n, true); return WASI_ESUCCESS; },
     random_get: (bufPtr, bufLen) => {
-      const r = sync("sys.random", { len: bufLen });
-      bytes().set(new Uint8Array(r.data), bufPtr);
+      const ptr = bufPtr >>> 0, len = bufLen >>> 0;
+      if (ptr + len > getMemory().buffer.byteLength) return WASI_EFAULT;
+      // sys.random answers at most 64 KiB per call: loop until the buffer is
+      // full (a short fill would leave the tail non-random but report success).
+      for (let off = 0; off < len;) {
+        const r = sync("sys.random", { len: Math.min(len - off, 65536) });
+        const chunk = new Uint8Array(r.data);
+        if (!chunk.length) return WASI_EIO;
+        bytes().set(chunk.subarray(0, len - off), ptr + off);
+        off += chunk.length;
+      }
       return WASI_ESUCCESS;
     },
     fd_write: fdWrite,
@@ -658,6 +667,21 @@ function createWasiShim(ctx) {
       return WASI_ESUCCESS;
     },
   };
+
+  // A guest pointer/length outside linear memory makes a DataView or typed
+  // array access throw RangeError — which would escape the import and trap
+  // the whole app. WASI's answer is EFAULT (the call fails, the app lives).
+  for (const [name, fn] of Object.entries(shim)) {
+    if (typeof fn !== "function" || name === "proc_exit") continue;
+    shim[name] = function (...args) {
+      try { return fn.apply(this, args); } catch (e) {
+        if (e instanceof RangeError) return WASI_EFAULT;
+        // A kernel error is an errno for the app, not a trap.
+        if (typeof e?.errno === "number") return toWasiErrno(e);
+        throw e;
+      }
+    };
+  }
 
   return { shim, WasiExit };
 }
