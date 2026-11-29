@@ -1,34 +1,303 @@
 {
-  "comment": "Maps node-harness assertion names (from run_tests.sh ok/fail/skip) to registry feature ids. Matched by longest-prefix against the ledger name (so 'busybox echo (exit 1)' still maps to busybox.echo). Unmapped names (e.g. MemFS unit tests) are skipped by the emitter.",
+  "comment": "Maps node-harness assertion names (run_tests.sh suite names) to status-hub registry feature ids, longest prefix first ('busybox echo (exit 1)' still maps to busybox.echo). tools/harness-ledger-to-results.mjs FAILS on a ledger name that is neither mapped nor listed in `unmapped`, so a new suite can't silently go unreported.",
   "contract": 1,
   "map": {
-    "hello": ["emulator.elf.load"],
-    "test_suite": ["emulator.cpu.decode-rv64"],
-    "test_rvc": ["emulator.cpu.decode-rvc"],
-    "test_memory": ["emulator.mem.bounds"],
-    "test_syscalls": ["emulator.process.exit"],
-    "test_float": ["emulator.cpu.fpu"],
-    "busybox echo": ["busybox.echo"],
-    "busybox true": ["busybox.true"],
-    "busybox false": ["busybox.false"],
-    "busybox uname": ["busybox.uname", "emulator.syscall.uname"],
-    "busybox basename": ["busybox.basename"],
-    "busybox dirname": ["busybox.dirname"],
-    "busybox cat": ["busybox.cat"],
-    "busybox head": ["busybox.head"],
-    "busybox tail": ["busybox.tail"],
-    "busybox sort": ["busybox.sort"],
-    "busybox id": ["busybox.id"],
-    "busybox pwd": ["busybox.pwd", "emulator.syscall.getcwd"],
-    "busybox env": ["busybox.env"],
-    "busybox whoami": ["busybox.whoami"],
-    "busybox hostname": ["busybox.hostname"],
-    "busybox printf": ["busybox.printf"],
-    "busybox seq": ["busybox.seq"],
-    "devenv node": ["devenv.node"],
-    "devenv npm": ["devenv.npm"],
-    "devenv tsc": ["devenv.tsc"],
-    "devenv eslint": ["devenv.eslint"],
-    "devenv prettier": ["devenv.prettier"]
+    "hello": [
+      "emulator.elf.load"
+    ],
+    "test_suite": [
+      "emulator.cpu.decode-rv64"
+    ],
+    "test_rvc": [
+      "emulator.cpu.decode-rvc"
+    ],
+    "test_memory": [
+      "emulator.mem.bounds"
+    ],
+    "test_syscalls": [
+      "emulator.process.exit"
+    ],
+    "test_float": [
+      "emulator.cpu.fpu"
+    ],
+    "busybox echo": [
+      "busybox.echo"
+    ],
+    "busybox true": [
+      "busybox.true"
+    ],
+    "busybox false": [
+      "busybox.false"
+    ],
+    "busybox uname": [
+      "busybox.uname",
+      "emulator.syscall.uname"
+    ],
+    "busybox basename": [
+      "busybox.basename"
+    ],
+    "busybox dirname": [
+      "busybox.dirname"
+    ],
+    "busybox cat": [
+      "busybox.cat"
+    ],
+    "busybox head": [
+      "busybox.head"
+    ],
+    "busybox tail": [
+      "busybox.tail"
+    ],
+    "busybox sort": [
+      "busybox.sort"
+    ],
+    "busybox id": [
+      "busybox.id"
+    ],
+    "busybox pwd": [
+      "busybox.pwd",
+      "emulator.syscall.getcwd"
+    ],
+    "busybox env": [
+      "busybox.env"
+    ],
+    "busybox whoami": [
+      "busybox.whoami"
+    ],
+    "busybox hostname": [
+      "busybox.hostname"
+    ],
+    "busybox printf": [
+      "busybox.printf"
+    ],
+    "busybox seq": [
+      "busybox.seq"
+    ],
+    "devenv node": [
+      "devenv.node"
+    ],
+    "devenv npm": [
+      "devenv.npm"
+    ],
+    "devenv tsc": [
+      "devenv.tsc"
+    ],
+    "devenv eslint": [
+      "devenv.eslint"
+    ],
+    "devenv prettier": [
+      "devenv.prettier"
+    ],
+    "MemFS unit tests": [
+      "kernel.vfs.link"
+    ],
+    "Net bridge streaming unit tests": [
+      "kernel.net.ports",
+      "nodert.net.llm"
+    ],
+    "kernel/test_bus": [
+      "kernel.bus.async",
+      "kernel.bus.sync"
+    ],
+    "kernel/test_caps_bypass": [
+      "kernel.caps.engine",
+      "wasm.preopen.escape"
+    ],
+    "kernel/test_cas": [
+      "nodert.cas"
+    ],
+    "kernel/test_kernel": [
+      "kernel.proc.table",
+      "kernel.svc.registry"
+    ],
+    "kernel/test_net_ports": [
+      "kernel.net.ports"
+    ],
+    "kernel/test_proc_caps": [
+      "kernel.caps.engine",
+      "kernel.proc.spawn"
+    ],
+    "kernel/test_proc_plumbing": [
+      "kernel.proc.signals",
+      "kernel.proc.spawn"
+    ],
+    "kernel/test_sab": [
+      "kernel.bus.sync"
+    ],
+    "kernel/test_services": [
+      "kernel.svc.registry",
+      "kernel.svc.zlib",
+      "kernel.svc.swc"
+    ],
+    "kernel/test_vfs_kernel": [
+      "kernel.vfs.mounts",
+      "kernel.vfs.watch"
+    ],
+    "kernel/test_vfs_memfs": [
+      "kernel.vfs.link"
+    ],
+    "nodert smoke": [
+      "nodert.boot",
+      "nodert.core.identity",
+      "nodert.cjs"
+    ],
+    "nodert differential": [
+      "nodert.differential",
+      "nodert.fs",
+      "nodert.crypto",
+      "nodert.streams"
+    ],
+    "nodert ordering harness": [
+      "nodert.ordering",
+      "nodert.uv.loop"
+    ],
+    "nodert engine selector": [
+      "nodert.engine.select"
+    ],
+    "nodert lib-loader": [
+      "nodert.boot",
+      "nodert.perf.sab-bundle"
+    ],
+    "nodert cross-tier spawn": [
+      "nodert.child"
+    ],
+    "nodert real-tool: tsc": [
+      "nodert.tools"
+    ],
+    "nodert real-app: opencode": [
+      "nodert.realapp.opencode"
+    ],
+    "nodert upstream-verbatim": [
+      "nodert.upstream",
+      "nodert.streams"
+    ],
+    "nodert net+http": [
+      "nodert.net",
+      "nodert.http"
+    ],
+    "nodert LLM bridge": [
+      "nodert.net.llm"
+    ],
+    "nodert ESM loader": [
+      "nodert.esm"
+    ],
+    "nodert worker_threads + fs.watch": [
+      "nodert.workers",
+      "kernel.vfs.watch"
+    ],
+    "nodert cross-tier chain": [
+      "nodert.crosstier",
+      "nodert.fork"
+    ],
+    "wasm tier": [
+      "wasm.wasip1.run",
+      "wasm.spawn",
+      "wasm.stdio",
+      "wasm.caps.preopens",
+      "wasm.preopen.escape",
+      "wasm.inspect",
+      "wasm.cache",
+      "wasm.threads"
+    ],
+    "WASI service runner": [
+      "wasm.service.runner",
+      "wasm.service.warm"
+    ],
+    "wasm-app runner (rg)": [
+      "wasm.wasip1.run"
+    ],
+    "wasm-app: photon": [
+      "wasm.wasip1.run"
+    ],
+    "wasm-app: exifstrip": [
+      "wasm.wasip1.run"
+    ],
+    "WASI shim syscalls": [
+      "wasm.wasi.shim"
+    ],
+    "shell → wasm-app execve bridge": [
+      "kernel.proc.spawn",
+      "wasm.stdio",
+      "emulator.process.execve"
+    ],
+    "nodert ↔ real BusyBox cross-tier": [
+      "applets.crosstier",
+      "applets.pipeline",
+      "applets.vm.warm"
+    ],
+    "kernel-native applets difftest": [
+      "applets.difftest",
+      "applets.native",
+      "applets.fallback"
+    ],
+    "test_fp_ieee": [
+      "emulator.cpu.fpu"
+    ],
+    "test_bitmanip": [
+      "emulator.cpu.decode-rv64"
+    ],
+    "ISA conformance (riscv-tests)": [
+      "emulator.cpu.decode-rv64",
+      "emulator.cpu.decode-rvc",
+      "emulator.cpu.fpu"
+    ],
+    "shipped host": [
+      "emulator.process.fork",
+      "emulator.process.execve",
+      "emulator.ipc.pipe",
+      "emulator.syscall.mmap",
+      "emulator.syscall.munmap",
+      "emulator.syscall.dup",
+      "emulator.syscall.fcntl",
+      "busybox.shell.ash",
+      "emulator.net.bind-listen-accept",
+      "emulator.syscall.getrandom"
+    ],
+    "syscall differential vs Linux": [
+      "emulator.syscall.openat",
+      "emulator.syscall.close",
+      "emulator.syscall.read",
+      "emulator.syscall.write",
+      "emulator.syscall.readv",
+      "emulator.syscall.writev",
+      "emulator.syscall.pread64",
+      "emulator.syscall.preadv",
+      "emulator.syscall.lseek",
+      "emulator.syscall.fstat",
+      "emulator.syscall.newfstatat",
+      "emulator.syscall.statx",
+      "emulator.syscall.mkdirat",
+      "emulator.syscall.unlinkat",
+      "emulator.syscall.faccessat",
+      "emulator.syscall.brk",
+      "emulator.syscall.mmap",
+      "emulator.syscall.mremap",
+      "emulator.syscall.munmap",
+      "emulator.syscall.eventfd2",
+      "emulator.syscall.fcntl",
+      "emulator.syscall.dup",
+      "emulator.syscall.uname",
+      "emulator.syscall.getrandom",
+      "emulator.syscall.clock-gettime",
+      "emulator.syscall.prlimit64",
+      "emulator.thread.sched-yield",
+      "emulator.process.exit",
+      "emulator.process.fork",
+      "emulator.net.socket",
+      "emulator.net.bind-listen-accept",
+      "emulator.net.connect",
+      "emulator.net.sendto-recvfrom",
+      "emulator.ipc.pipe"
+    ]
+  },
+  "unmapped": {
+    "snapshot/restore": "no registry feature yet",
+    "scripting": "Boa features live in the sdk area of the registry",
+    "scripting ↔ VM": "Boa features live in the sdk area of the registry",
+    "trace feature gate (min vs trace)": "build-artifact check, not a feature",
+    "real-VM cross-tier + applet difftest": "SKIP placeholder name",
+    "nodert tier": "SKIP placeholder name",
+    "BusyBox smoke tests": "SKIP placeholder name",
+    "Devenv tool tests": "SKIP placeholder name (devenv runs need --devenv)"
   }
 }

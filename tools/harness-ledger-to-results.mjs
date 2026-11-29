@@ -26,7 +26,11 @@ if (!ledgerPath || !existsSync(ledgerPath)) {
   console.error(`harness-ledger-to-results: ledger not found: ${ledgerPath}`);
   process.exit(1);
 }
-const map = JSON.parse(readFileSync(mapPath, "utf8")).map ?? {};
+const mapFile = JSON.parse(readFileSync(mapPath, "utf8"));
+const map = mapFile.map ?? {};
+// Names deliberately without a feature (skip placeholders, artifact checks).
+const unmappedOk = mapFile.unmapped ?? {};
+const unknown = [];
 // longest key first so "busybox sort" wins over any shorter prefix
 const keys = Object.keys(map).sort((a, b) => b.length - a.length);
 
@@ -49,7 +53,7 @@ for (const line of readFileSync(ledgerPath, "utf8").split("\n")) {
   }
   const features = featuresFor(entry.name);
   if (!features) {
-    console.error(`⚠ no feature mapping for "${entry.name}" — skipping`);
+    if (!(entry.name in unmappedOk)) unknown.push(entry.name);
     continue;
   }
   // de-dupe repeated names (keep the first/most-severe seen)
@@ -76,3 +80,8 @@ const out = {
 };
 process.stdout.write(JSON.stringify(out, null, 2) + "\n");
 console.error(`✓ ${results.length} results → ${source}/${suite}`);
+if (unknown.length) {
+  // A suite nobody mapped would silently drop out of the status hub.
+  for (const n of [...new Set(unknown)]) console.error(`✗ no feature mapping for "${n}" — add it to ${mapPath} (map or unmapped)`);
+  process.exit(1);
+}
