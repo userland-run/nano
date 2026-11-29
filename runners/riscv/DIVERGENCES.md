@@ -14,6 +14,6 @@ of `*` matches any differing value (outputs that vary run to run).
 
 | id | program | check | nano | linux | rationale |
 |---|---|---|---|---|---|
-
-_No open divergences: every check in the corpus matches Linux (2026-11-29).
-New programs or checks that expose a gap add a row here._
+| SD-memprot-01 | memprot | `load from an unmapped page below the image` | `*` | `sig 11` | WS-3c: only page 0 and addresses past RAM fault; other unmapped pages are readable (and may hold an earlier image's bytes) |
+| SD-memprot-02 | memprot | `load from a PROT_NONE page` | `exit 7` | `sig 11` | WS-3c: mprotect validates its arguments but doesn't enforce permissions; PROT_NONE / read-only pages stay accessible |
+| SD-memprot-03 | memprot | `SIGSEGV handler runs` | `sig 11` | `exit 42` | WS-3c: a memory fault is a wasm trap — imprecise, so SIGSEGV can't reach a handler; the process is killed (the default action) |

@@ -194,7 +194,7 @@ pub struct Vm {
     /// Terminating signal (0 = exited normally). Set with exit_code = 128+sig
     /// when a fault (SIGILL/SIGTRAP/…) or a default-action signal ends the guest.
     pub term_sig: i32,           // 3944..3948 (init: 0)
-    pub _term_pad: i32,          // 3948..3952
+    pub page0_unmapped: i32,     // 3948..3952: 1 = the image leaves page 0 unmapped (null derefs fault)
     pub run_status: i32,         // 3952..3956 (init: STATUS_RUNNING = 18)
     pub _run_pad: i32,           // 3956..3960
 

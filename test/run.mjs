@@ -861,6 +861,13 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
   try {
     left = X.vm_step(vmPtr, BUDGET);
   } catch (e) {
+    // A guest access to page 0 / past RAM traps by design (mem::ea_guest):
+    // that's the guest's SIGSEGV, reported like the shipped host does.
+    if (e instanceof WebAssembly.RuntimeError && /out of bounds/i.test(e.message)) {
+      console.error(`  [SIGNAL 11] guest memory fault near PC=0x${BigInt(X.debug_pc(vmPtr)).toString(16)}`);
+      console.error(`--- execution end ---\nExit code 139  (SIGSEGV)`);
+      process.exit(139);
+    }
     console.error(`\nCRASH: ${e.message}`);
     console.error(`  PC=0x${X.debug_pc(vmPtr).toString(16)}  fault_pc=0x${X.debug_fault_pc(vmPtr).toString(16)}`);
     console.error(`  fault_addr=0x${X.debug_fault_addr(vmPtr).toString(16)}  status=${X.debug_status(vmPtr)}`);

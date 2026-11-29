@@ -60,7 +60,7 @@ Syscalls are handled in two ways:
 | 222 | mmap | Anonymous + fixed mappings in guest VA space |
 | 216 | mremap | Grows in place at the bump frontier, or moves with MREMAP_MAYMOVE (used by V8 heap growth) |
 | 215 | munmap | Stub (no-op; bump allocator never frees) |
-| 226 | mprotect | Stub (returns 0) |
+| 226 | mprotect | Validates (alignment, prot bits, range) but doesn't enforce: pages stay accessible. Guest accesses to page 0 (when the image leaves it unmapped) or past RAM raise SIGSEGV |
 | 233 | madvise | MADV_DONTNEED zeroes anonymous pages (file-backed pages are kept); other known advice accepted, unknown EINVAL |
 
 ### Process & Thread (internal)

@@ -78,6 +78,7 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
     // When the ELF file is at guest offset 0, loading segment 0 to a higher VA
     // can overwrite the source data needed for later segments.
     //
+    let mut maps_page0 = false;
     // Pass 1: Collect PT_LOAD info and metadata (TLS, phdr addr, highest_addr).
     // Pass 2: Load segments from highest file offset to lowest, so later segments'
     //         source data is read before being overwritten by earlier segments.
@@ -100,6 +101,9 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
         let _p_align = mem::read_u64(vm.ram_base, ph_off + 48);
 
         if p_type == PT_LOAD {
+            if p_vaddr < 4096 && p_memsz > 0 {
+                maps_page0 = true;
+            }
             if n_loads < 8 {
                 loads[n_loads] = (p_offset, p_vaddr, p_filesz, p_memsz);
                 n_loads += 1;
@@ -126,6 +130,10 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
 
     // Pass 2: Load segments from highest file offset to lowest
     // Simple selection sort by p_offset descending
+    // Page 0 faults (SIGSEGV on a null deref) unless the image maps it —
+    // a binary linked at address 0 (e.g. this busybox) runs code there.
+    vm.page0_unmapped = if maps_page0 { 0 } else { 1 };
+
     let mut loaded = [false; 8];
     let mut pass: usize = 0;
     while pass < n_loads {

@@ -64,6 +64,11 @@ const SC_LEDGER = (() => {
   return (nr) => { if (!seen.has(nr)) { seen.add(nr); fs.appendFileSync(path, nr + "\n"); } };
 })();
 
+/** A wasm trap from a guest access to an unmapped address (see mem::ea_guest). */
+function isGuestFault(e) {
+  return e instanceof WebAssembly.RuntimeError && /out of bounds/i.test(String(e.message));
+}
+
 // Injected requests are fed in chunks that fit the 32 KB scratch buffer and
 // the guest socket's 16 KB receive ring.
 const CONN_CHUNK = 16384;
@@ -1534,8 +1539,17 @@ class NanoVM {
       try {
         X.vm_step(this._vmPtr, BUDGET);
       } catch (e) {
-        console.error("[nanovm] vm_step threw:", e);
-        return { exitCode: -1, stdout: this._stdout };
+        // A guest load/store/fetch outside its address space (page 0, or past
+        // RAM) traps by design (mem::ea_guest): the guest process gets SIGSEGV
+        // — default action, it terminates; a forked child's parent resumes.
+        if (!isGuestFault(e)) {
+          console.error("[nanovm] vm_step threw:", e);
+          return { exitCode: -1, stdout: this._stdout };
+        }
+        const fdv = new DataView(this._memory.buffer);
+        fdv.setInt32(this._vmPtr + 532, 128 + 11, true); // exit_code
+        fdv.setInt32(this._vmPtr + 3944, 11, true);      // term_sig = SIGSEGV
+        fdv.setInt32(this._vmPtr + 528, STATUS_FAULT, true);
       }
 
       stepCounter++;

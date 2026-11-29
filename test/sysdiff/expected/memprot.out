@@ -1,0 +1,14 @@
+null load: sig 11
+null store: sig 11
+call through a null pointer: sig 11
+store far outside the address space: sig 11
+mmap: yes
+mprotect unaligned: -EINVAL
+mprotect bad prot: -EINVAL
+mprotect read-only: 0
+mprotect back to rw: 0
+mprotect len 0: 0
+load from an unmapped page below the image: sig 11
+load from a PROT_NONE page: sig 11
+SIGSEGV handler runs: exit 42
+parent alive: yes

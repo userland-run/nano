@@ -84,6 +84,77 @@ static mut SINK: Sink = Sink([0; 64]);
 /// Set the guest address limit (called whenever ram_size is established).
 pub unsafe fn set_ram_limit(ram_size: u32) {
     RAM_LIMIT = ram_size as u64;
+    GUEST_SPAN = (ram_size as u64).saturating_sub(GUEST_FLOOR);
+}
+
+/// Whether page 0 is unmapped for the running image (Vm.page0_unmapped;
+/// applied by exec() at the start of every step, so a fork parent resuming
+/// over its child's different image gets its own setting back).
+#[inline(always)]
+pub unsafe fn set_page0_unmapped(unmapped: bool) {
+    let floor = if unmapped { PAGE0 } else { 0 };
+    if floor != GUEST_FLOOR {
+        GUEST_FLOOR = floor;
+        GUEST_SPAN = RAM_LIMIT.saturating_sub(floor);
+    }
+}
+
+// =====================================================================
+// Guest-instruction accesses (v1.0 WS-3c): loads, stores, AMOs and fetches
+// executed by the guest use ea_guest(). Page 0 and anything outside RAM map to
+// FAULT_ADDR, past wasm's 2 GiB memory maximum, so the access TRAPS; the host
+// turns that trap into SIGSEGV for the guest process (a null-pointer deref or
+// wild pointer crashes like on Linux instead of silently reading zeros).
+// Still one compare + select. Syscall-side copies keep ea()'s silent sink —
+// a bad pointer handed to a syscall is EFAULT there, never a signal.
+// =====================================================================
+
+const PAGE0: u64 = 4096;
+/// First guest address that may be accessed: PAGE0, or 0 when the image maps page 0.
+static mut GUEST_FLOOR: u64 = 0;
+/// RAM_LIMIT - GUEST_FLOOR: the size of the accessible guest range.
+static mut GUEST_SPAN: u64 = 0;
+/// Outside every possible linear memory (max 2 GiB): accessing it traps.
+const FAULT_ADDR: u32 = 0xFFFF_FF00;
+
+#[inline(always)]
+pub unsafe fn ea_guest(base: u32, addr: u64) -> u32 {
+    if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN { base.wrapping_add(addr as u32) } else { FAULT_ADDR }
+}
+
+#[inline(always)]
+pub unsafe fn g_read_u8(base: u32, addr: u64) -> u8 { *(ea_guest(base, addr) as *const u8) }
+#[inline(always)]
+pub unsafe fn g_read_u16(base: u32, addr: u64) -> u16 { (ea_guest(base, addr) as *const u16).read_unaligned() }
+#[inline(always)]
+pub unsafe fn g_read_u32(base: u32, addr: u64) -> u32 { (ea_guest(base, addr) as *const u32).read_unaligned() }
+#[inline(always)]
+pub unsafe fn g_read_u64(base: u32, addr: u64) -> u64 { (ea_guest(base, addr) as *const u64).read_unaligned() }
+#[inline(always)]
+pub unsafe fn g_read_i8(base: u32, addr: u64) -> i8 { g_read_u8(base, addr) as i8 }
+#[inline(always)]
+pub unsafe fn g_read_i16(base: u32, addr: u64) -> i16 { g_read_u16(base, addr) as i16 }
+#[inline(always)]
+pub unsafe fn g_read_i32(base: u32, addr: u64) -> i32 { g_read_u32(base, addr) as i32 }
+#[inline(always)]
+pub unsafe fn g_write_u8(base: u32, addr: u64, val: u8) {
+    note_store(addr);
+    *(ea_guest(base, addr) as *mut u8) = val;
+}
+#[inline(always)]
+pub unsafe fn g_write_u16(base: u32, addr: u64, val: u16) {
+    note_store(addr);
+    (ea_guest(base, addr) as *mut u16).write_unaligned(val);
+}
+#[inline(always)]
+pub unsafe fn g_write_u32(base: u32, addr: u64, val: u32) {
+    note_store(addr);
+    (ea_guest(base, addr) as *mut u32).write_unaligned(val);
+}
+#[inline(always)]
+pub unsafe fn g_write_u64(base: u32, addr: u64, val: u64) {
+    note_store(addr);
+    (ea_guest(base, addr) as *mut u64).write_unaligned(val);
 }
 
 /// True when [addr, addr+len) lies entirely inside guest RAM.

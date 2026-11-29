@@ -297,7 +297,7 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
     let mut total = 0u16;
 
     while (count as usize) < MAX_BLOCK_OPS {
-        let raw = (mem::ea(base, pc) as *const u32).read_unaligned();
+        let raw = (mem::ea_guest(base, pc) as *const u32).read_unaligned();
         let (insn, step): (u32, u8) = if raw & 3 != 3 {
             let expanded = decode::expand_compressed(raw as u16);
             if expanded == 0 { break; }
@@ -416,27 +416,27 @@ unsafe fn exec_block(
             match op_id {
                 OP_LD => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::read_u64(base, addr); }
+                    if rd != 0 { x[rd] = mem::g_read_u64(base, addr); }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LW => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::read_i32(base, addr) as i64 as u64; }
+                    if rd != 0 { x[rd] = mem::g_read_i32(base, addr) as i64 as u64; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LWU => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    if rd != 0 { x[rd] = mem::read_u32(base, addr) as u64; }
+                    if rd != 0 { x[rd] = mem::g_read_u32(base, addr) as u64; }
                     pc = pc.wrapping_add(step);
                 }
                 OP_LOAD_OTHER => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
                     if rd != 0 {
                         x[rd] = match f3 {
-                            0 => mem::read_i8(base, addr) as i64 as u64,
-                            1 => mem::read_i16(base, addr) as i64 as u64,
-                            4 => mem::read_u8(base, addr) as u64,
-                            5 => mem::read_u16(base, addr) as u64,
+                            0 => mem::g_read_i8(base, addr) as i64 as u64,
+                            1 => mem::g_read_i16(base, addr) as i64 as u64,
+                            4 => mem::g_read_u8(base, addr) as u64,
+                            5 => mem::g_read_u16(base, addr) as u64,
                             _ => 0,
                         };
                     }
@@ -444,19 +444,19 @@ unsafe fn exec_block(
                 }
                 OP_SD => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    mem::write_u64(base, addr, x[rs2]);
+                    mem::g_write_u64(base, addr, x[rs2]);
                     pc = pc.wrapping_add(step);
                 }
                 OP_SW => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
-                    mem::write_u32(base, addr, x[rs2] as u32);
+                    mem::g_write_u32(base, addr, x[rs2] as u32);
                     pc = pc.wrapping_add(step);
                 }
                 OP_STORE_OTHER => {
                     let addr = x[rs1].wrapping_add(imm as i64 as u64);
                     match f3 {
-                        0 => mem::write_u8(base, addr, x[rs2] as u8),
-                        1 => mem::write_u16(base, addr, x[rs2] as u16),
+                        0 => mem::g_write_u8(base, addr, x[rs2] as u8),
+                        1 => mem::g_write_u16(base, addr, x[rs2] as u16),
                         _ => {}
                     }
                     pc = pc.wrapping_add(step);
@@ -888,7 +888,7 @@ unsafe fn try_exec_rvc(
             let rd = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_ld_off(i));
-            f[rd] = (mem::ea(base, addr) as *const u64).read_unaligned();
+            f[rd] = (mem::ea_guest(base, addr) as *const u64).read_unaligned();
             *pc = pc.wrapping_add(2);
             true
         }
@@ -897,7 +897,7 @@ unsafe fn try_exec_rvc(
             let rd = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_lw_off(i));
-            x[rd] = (mem::ea(base, addr) as *const u32).read_unaligned() as i32 as i64 as u64;
+            x[rd] = (mem::ea_guest(base, addr) as *const u32).read_unaligned() as i32 as i64 as u64;
             *pc = pc.wrapping_add(2);
             true
         }
@@ -906,7 +906,7 @@ unsafe fn try_exec_rvc(
             let rd = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_ld_off(i));
-            x[rd] = (mem::ea(base, addr) as *const u64).read_unaligned();
+            x[rd] = (mem::ea_guest(base, addr) as *const u64).read_unaligned();
             *pc = pc.wrapping_add(2);
             true
         }
@@ -917,7 +917,7 @@ unsafe fn try_exec_rvc(
             let rs2 = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_ld_off(i));
-            mem::write_u64(base, addr, f[rs2]);
+            mem::g_write_u64(base, addr, f[rs2]);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -926,7 +926,7 @@ unsafe fn try_exec_rvc(
             let rs2 = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_lw_off(i));
-            mem::write_u32(base, addr, x[rs2] as u32);
+            mem::g_write_u32(base, addr, x[rs2] as u32);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -935,7 +935,7 @@ unsafe fn try_exec_rvc(
             let rs2 = (((i >> 2) & 0x7) + 8) as usize;
             let rs1 = (((i >> 7) & 0x7) + 8) as usize;
             let addr = x[rs1].wrapping_add(c_ld_off(i));
-            mem::write_u64(base, addr, x[rs2]);
+            mem::g_write_u64(base, addr, x[rs2]);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1092,7 +1092,7 @@ unsafe fn try_exec_rvc(
         17 => {
             let rd = ((i >> 7) & 0x1f) as usize;
             let addr = x[2].wrapping_add(c_ldsp_off(i));
-            f[rd] = (mem::ea(base, addr) as *const u64).read_unaligned();
+            f[rd] = (mem::ea_guest(base, addr) as *const u64).read_unaligned();
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1101,7 +1101,7 @@ unsafe fn try_exec_rvc(
             let rd = ((i >> 7) & 0x1f) as usize;
             if rd == 0 { return false; }
             let addr = x[2].wrapping_add(c_lwsp_off(i));
-            x[rd] = (mem::ea(base, addr) as *const u32).read_unaligned() as i32 as i64 as u64;
+            x[rd] = (mem::ea_guest(base, addr) as *const u32).read_unaligned() as i32 as i64 as u64;
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1110,7 +1110,7 @@ unsafe fn try_exec_rvc(
             let rd = ((i >> 7) & 0x1f) as usize;
             if rd == 0 { return false; }
             let addr = x[2].wrapping_add(c_ldsp_off(i));
-            x[rd] = (mem::ea(base, addr) as *const u64).read_unaligned();
+            x[rd] = (mem::ea_guest(base, addr) as *const u64).read_unaligned();
             // Fusion: C.LDSP + C.JR (load + indirect jump pattern)
             let next_hw = raw >> 16;
             if next_hw & 0xF07F == 0x8002 {
@@ -1159,7 +1159,7 @@ unsafe fn try_exec_rvc(
         21 => {
             let rs2 = ((i >> 2) & 0x1f) as usize;
             let addr = x[2].wrapping_add(c_sdsp_off(i));
-            mem::write_u64(base, addr, f[rs2]);
+            mem::g_write_u64(base, addr, f[rs2]);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1167,7 +1167,7 @@ unsafe fn try_exec_rvc(
         22 => {
             let rs2 = ((i >> 2) & 0x1f) as usize;
             let addr = x[2].wrapping_add(c_swsp_off(i));
-            mem::write_u32(base, addr, x[rs2] as u32);
+            mem::g_write_u32(base, addr, x[rs2] as u32);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1175,7 +1175,7 @@ unsafe fn try_exec_rvc(
         23 => {
             let rs2 = ((i >> 2) & 0x1f) as usize;
             let addr = x[2].wrapping_add(c_sdsp_off(i));
-            mem::write_u64(base, addr, x[rs2]);
+            mem::g_write_u64(base, addr, x[rs2]);
             *pc = pc.wrapping_add(2);
             true
         }
@@ -1192,6 +1192,7 @@ unsafe fn try_exec_rvc(
 /// Hot CPU state (registers, PC) kept in locals for performance.
 /// Compiles to a single large WASM function via #[inline(always)] + fat LTO.
 pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
+    mem::set_page0_unmapped(vm.page0_unmapped != 0);
     let mut pc = vm.pc;
     let mut remaining = budget;
 
@@ -1236,7 +1237,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         BASELINE_INSNS += 1; // C1: instructions executed in the baseline loop
 
         // Single 32-bit fetch (1 WASM i32.load instruction)
-        let raw = (mem::ea(base, pc) as *const u32).read_unaligned();
+        let raw = (mem::ea_guest(base, pc) as *const u32).read_unaligned();
 
         let (insn, step): (u32, u64);
 
@@ -1524,13 +1525,13 @@ unsafe fn exec_load(
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
 
     let val: u64 = match funct3 {
-        0 => mem::read_i8(base, addr) as i64 as u64,    // LB
-        1 => mem::read_i16(base, addr) as i64 as u64,   // LH
-        2 => mem::read_i32(base, addr) as i64 as u64,   // LW
-        3 => mem::read_u64(base, addr),                  // LD
-        4 => mem::read_u8(base, addr) as u64,            // LBU
-        5 => mem::read_u16(base, addr) as u64,           // LHU
-        6 => mem::read_u32(base, addr) as u64,           // LWU
+        0 => mem::g_read_i8(base, addr) as i64 as u64,    // LB
+        1 => mem::g_read_i16(base, addr) as i64 as u64,   // LH
+        2 => mem::g_read_i32(base, addr) as i64 as u64,   // LW
+        3 => mem::g_read_u64(base, addr),                  // LD
+        4 => mem::g_read_u8(base, addr) as u64,            // LBU
+        5 => mem::g_read_u16(base, addr) as u64,           // LHU
+        6 => mem::g_read_u32(base, addr) as u64,           // LWU
         _ => 0,
     };
 
@@ -1559,12 +1560,12 @@ unsafe fn exec_load_fp(
     match funct3 {
         2 => {
             // FLW - load 32-bit float, NaN-box it
-            let bits = mem::read_u32(base, addr);
+            let bits = mem::g_read_u32(base, addr);
             f[rd] = 0xFFFFFFFF00000000 | bits as u64;
         }
         3 => {
             // FLD - load 64-bit double
-            f[rd] = mem::read_u64(base, addr);
+            f[rd] = mem::g_read_u64(base, addr);
         }
         _ => {}
     }
@@ -1588,10 +1589,10 @@ unsafe fn exec_store(
     let val = x[rs2];
 
     match funct3 {
-        0 => mem::write_u8(base, addr, val as u8),       // SB
-        1 => mem::write_u16(base, addr, val as u16),     // SH
-        2 => mem::write_u32(base, addr, val as u32),     // SW
-        3 => mem::write_u64(base, addr, val),            // SD
+        0 => mem::g_write_u8(base, addr, val as u8),       // SB
+        1 => mem::g_write_u16(base, addr, val as u16),     // SH
+        2 => mem::g_write_u32(base, addr, val as u32),     // SW
+        3 => mem::g_write_u64(base, addr, val),            // SD
         _ => {}
     }
     *pc = pc.wrapping_add(step);
@@ -1614,8 +1615,8 @@ unsafe fn exec_store_fp(
     let addr = x[rs1].wrapping_add(imm as i64 as u64);
 
     match funct3 {
-        2 => mem::write_u32(base, addr, f[rs2] as u32), // FSW
-        3 => mem::write_u64(base, addr, f[rs2]),         // FSD
+        2 => mem::g_write_u32(base, addr, f[rs2] as u32), // FSW
+        3 => mem::g_write_u64(base, addr, f[rs2]),         // FSD
         _ => {}
     }
     *pc = pc.wrapping_add(step);
@@ -1703,18 +1704,18 @@ unsafe fn exec_amo(
         2 => {
             match amo_op {
                 0x02 => {
-                    let val = mem::read_i32(base, addr) as i64 as u64;
+                    let val = mem::g_read_i32(base, addr) as i64 as u64;
                     if rd != 0 { x[rd] = val; }
                 }
                 0x03 => {
-                    mem::write_u32(base, addr, x[rs2] as u32);
+                    mem::g_write_u32(base, addr, x[rs2] as u32);
                     if rd != 0 { x[rd] = 0; }
                 }
                 _ => {
-                    let old = mem::read_i32(base, addr);
+                    let old = mem::g_read_i32(base, addr);
                     let src = x[rs2] as i32;
                     let new_val = amo_op_32(amo_op, old, src);
-                    mem::write_u32(base, addr, new_val as u32);
+                    mem::g_write_u32(base, addr, new_val as u32);
                     if rd != 0 { x[rd] = old as i64 as u64; }
                 }
             }
@@ -1722,18 +1723,18 @@ unsafe fn exec_amo(
         3 => {
             match amo_op {
                 0x02 => {
-                    let val = mem::read_u64(base, addr);
+                    let val = mem::g_read_u64(base, addr);
                     if rd != 0 { x[rd] = val; }
                 }
                 0x03 => {
-                    mem::write_u64(base, addr, x[rs2]);
+                    mem::g_write_u64(base, addr, x[rs2]);
                     if rd != 0 { x[rd] = 0; }
                 }
                 _ => {
-                    let old = mem::read_u64(base, addr);
+                    let old = mem::g_read_u64(base, addr);
                     let src = x[rs2];
                     let new_val = amo_op_64(amo_op, old, src);
-                    mem::write_u64(base, addr, new_val);
+                    mem::g_write_u64(base, addr, new_val);
                     if rd != 0 { x[rd] = old; }
                 }
             }

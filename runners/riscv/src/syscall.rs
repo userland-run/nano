@@ -1065,7 +1065,21 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_MMAP => sys_mmap(vm, a0, a1, a2, a3, a4 as i32, a5),
         SYS_MUNMAP => sys_munmap(vm, a0, a1),
         SYS_MREMAP => sys_mremap(vm, a0, a1, a2, a3),
-        SYS_MPROTECT => 0, // stub: always succeed
+        // mprotect validates like Linux (page-aligned start, known prot bits,
+        // inside the address space) but doesn't enforce: pages stay accessible
+        // (only page 0 and addresses past RAM fault — mem::ea_guest).
+        SYS_MPROTECT => {
+            let len = a1.checked_add(PAGE_SIZE - 1).map(|l| l & PAGE_MASK);
+            if a0 & (PAGE_SIZE - 1) != 0 || a2 & !(7 | 0x0100_0000 | 0x0200_0000) != 0 {
+                EINVAL
+            } else {
+                match len {
+                    None => EINVAL,
+                    Some(l) if a0.checked_add(l).map_or(true, |e| e > vm.ram_size as u64) => -12, // ENOMEM
+                    _ => 0,
+                }
+            }
+        }
         SYS_MADVISE => sys_madvise(vm, a0, a1, a2 as i32),
 
         SYS_WRITE => sys_write(vm, a0 as i32, a1, a2 as u32),
@@ -1520,6 +1534,9 @@ unsafe fn sys_mmap(
         return ENOMEM;
     }
 
+    if is_fixed && guest_addr < 4096 {
+        vm.page0_unmapped = 0; // MAP_FIXED over page 0 maps it
+    }
     if is_fixed && addr != 0 {
         // A fixed mapping now owns [addr, end): it must never be handed out
         // again by the free list, and if it overlaps the bump frontier the
