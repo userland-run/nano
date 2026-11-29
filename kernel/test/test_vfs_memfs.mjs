@@ -178,6 +178,30 @@ test("utimes sets mtime and stat reports it", () => {
   assertEqual(Number(dv.getBigInt64(88, true)), 1234567890, "st_mtime honored");
 });
 
+test("utimens: ns times, UTIME_OMIT, lutimes, creation stamp, snapshot round trip", () => {
+  const fs = new MemFS();
+  const t0 = Math.floor(Date.now() / 1000);
+  fs.open("/f", 0x40 | 1, 0o644); // O_CREAT|O_WRONLY
+  const created = fs.statObj("/f");
+  assert(created.mtime >= t0 && created.mtime <= t0 + 2, `a created file is stamped with its creation time (${created.mtime})`);
+  assertEqual(fs.utimens("/f", null, { sec: 1000, nsec: 123456789 }), 0, "set mtime only");
+  let st = fs.statObj("/f");
+  assertEqual(`${st.mtime}.${st.mtimeNsec}`, "1000.123456789", "mtime with ns");
+  assertEqual(`${st.atime}.${st.atimeNsec}`, `${created.mtime}.${created.mtimeNsec}`, "an omitted atime keeps its value");
+  assertEqual(fs.utimens("/f", { sec: 5, nsec: 6 }, null), 0, "set atime only");
+  st = fs.statObj("/f");
+  assertEqual(`${st.atime}.${st.atimeNsec}/${st.mtime}.${st.mtimeNsec}`, "5.6/1000.123456789", "atime set, mtime kept");
+  const back = MemFS.deserialize(fs.serialize()).statObj("/f");
+  assertEqual(`${back.atime}.${back.atimeNsec}/${back.mtime}.${back.mtimeNsec}`, "5.6/1000.123456789", "times survive serialize/deserialize");
+  fs.resolve("/f").mtime = 77; // a whole-second writer (the RISC-V host's utimensat)
+  assertEqual(fs.statObj("/f").mtimeNsec, 0, "assigning mtime clears the ns part");
+  fs.symlink("/l", "f");
+  assertEqual(fs.utimens("/l", null, { sec: 42, nsec: 1 }, false), 0, "lutimes");
+  assertEqual(fs.statObj("/l", false).mtime, 42, "the link's own mtime changed");
+  assertEqual(fs.statObj("/l").mtime, 77, "the target's did not");
+  assertEqual(fs.utimens("/missing", null, 1), -2, "ENOENT");
+});
+
 // ============================================================
 // truncate / ftruncate
 // ============================================================

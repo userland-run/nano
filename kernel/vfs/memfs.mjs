@@ -25,7 +25,18 @@ class FSNode {
     this.nlink = 1;
     this.size = 0;           // logical file length
     this.mtime = null;       // seconds since epoch; null = report "now" in stat
+    this.mtimeNsec = 0;      // sub-second part of mtime (0..999999999)
+    this.atime = null;       // seconds since epoch; null = not tracked, reads as mtime
+    this.atimeNsec = 0;      // sub-second part of atime
   }
+
+  /**
+   * mtime in seconds — the field every stat writer reads. Assigning it (the
+   * whole-second writers: the RISC-V host's utimensat, legacy callers) clears
+   * the sub-second part, so `mtime` + `mtimeNsec` never mix two timestamps.
+   */
+  get mtime() { return this._mtime; }
+  set mtime(v) { this._mtime = v; this.mtimeNsec = 0; }
 
   /**
    * File contents as a Uint8Array of exactly `size` bytes (a view onto the
@@ -80,6 +91,28 @@ const ENOTEMPTY = -39;
 // Largest file MemFS will grow (a JS typed array must fit it, and a guest
 // pwrite at a huge offset must fail cleanly instead of throwing RangeError).
 const MAX_FILE_SIZE = 2 ** 31;
+
+/** Set node's mtime to the current time (millisecond resolution). */
+function stampNow(node) {
+  const ms = Date.now();
+  node.mtime = Math.floor(ms / 1000);
+  node.mtimeNsec = (ms % 1000) * 1e6;
+}
+
+/** A time given as seconds (possibly fractional) or { sec, nsec } → { sec, nsec }. */
+function timeParts(t, nsec = 0) {
+  if (typeof t === "object") return { sec: t.sec, nsec: t.nsec ?? 0 };
+  if (Number.isInteger(t)) return { sec: t, nsec };
+  const sec = Math.floor(t);
+  return { sec, nsec: Math.min(999_999_999, Math.round((t - sec) * 1e9)) };
+}
+
+/** node's times as { sec, nsec }: an unset mtime reads as now, an unset atime as the mtime. */
+function nodeTimes(node) {
+  const mtime = node.mtime != null ? timeParts(node.mtime, node.mtimeNsec) : { sec: Math.floor(Date.now() / 1000), nsec: 0 };
+  const atime = node.atime != null ? timeParts(node.atime, node.atimeNsec) : mtime;
+  return { mtime, atime };
+}
 
 /** Grow node's backing store to hold `end` bytes (geometric, zero-filled). */
 function ensureCapacity(node, end) {
@@ -241,6 +274,7 @@ class MemFS {
       node = new FSNode(L.name, dir, 0o100000 | ((mode & 0o7777) || 0o644), this);
       node.data = new Uint8Array(0);
       node.size = 0;
+      stampNow(node); // a created file's mtime is its creation time
       dir.children.set(L.name, node);
       this._notify(this._pathOf(node), "rename");
     }
@@ -261,7 +295,7 @@ class MemFS {
     if ((flags & O_TRUNC) && node.isFile) {
       node.data = new Uint8Array(0);
       node.size = 0;
-      node.mtime = Math.floor(Date.now() / 1000);
+      stampNow(node);
       this._notify(this._pathOf(node), "change");
     }
 
@@ -302,7 +336,7 @@ class MemFS {
     ensureCapacity(e.node, end);
     e.node._buf.set(src, offset);
     e.node.size = Math.max(e.node.size, end);
-    e.node.mtime = Math.floor(Date.now() / 1000);
+    stampNow(e.node);
     this._notify(this._pathOf(e.node), "change");
     return count;
   }
@@ -483,6 +517,7 @@ class MemFS {
     const newDir = new FSNode(L.name, dir, 0o040000 | ((mode & 0o7777) || 0o755), this);
     newDir.children = new Map();
     newDir.nlink = 2;
+    stampNow(newDir);
     dir.children.set(L.name, newDir);
     this._notify(this._pathOf(newDir), "rename");
     return 0;
@@ -577,18 +612,26 @@ class MemFS {
   // The wasmMem-writing methods above are the frozen VM contract; bus
   // clients (nodert) marshal through plain objects/Uint8Arrays instead.
 
-  /** Plain stat object, or negative errno. */
+  /**
+   * Plain stat object, or negative errno. `mtime` / `atime` are seconds,
+   * `mtimeNsec` / `atimeNsec` their sub-second parts; an atime never set
+   * reads as the mtime.
+   */
   statObj(path, followSymlinks = true) {
     const L = this.lookup(path, followSymlinks);
     if (typeof L === "number") return L;
     const node = L.node;
     if (!node) return ENOENT;
+    const t = nodeTimes(node);
     return {
       ino: node.ino,
       mode: node.mode,
       nlink: node.nlink,
       size: node.size,
-      mtime: node.mtime != null ? node.mtime : Math.floor(Date.now() / 1000),
+      mtime: node.mtime != null ? node.mtime : t.mtime.sec,
+      mtimeNsec: t.mtime.nsec,
+      atime: t.atime.sec,
+      atimeNsec: t.atime.nsec,
       isDir: node.isDir,
       isFile: node.isFile,
       isSymlink: node.isSymlink,
@@ -623,7 +666,7 @@ class MemFS {
     ensureCapacity(e.node, end);
     e.node._buf.set(src, pos);
     e.node.size = Math.max(e.node.size, end);
-    e.node.mtime = Math.floor(Date.now() / 1000);
+    stampNow(e.node);
     this._notify(this._pathOf(e.node), "change");
     return src.length;
   }
@@ -672,6 +715,7 @@ class MemFS {
     const node = new FSNode(L.name, dir, 0o120777, this);
     node.target = target;
     node.size = new TextEncoder().encode(target).length;
+    stampNow(node);
     dir.children.set(L.name, node);
     this._notify(this._childPath(dir, L.name), "rename");
     return 0;
@@ -697,12 +741,44 @@ class MemFS {
     return 0;
   }
 
-  /** Set mtime (seconds since epoch). atime is not stored. */
+  /** Set mtime (seconds since epoch); an atime never set keeps reading as it. */
   utimes(path, mtimeSec) {
     const L = this.lookup(path, true);
     if (typeof L === "number") return L;
     if (!L.node) return ENOENT;
     L.node.mtime = mtimeSec;
+    this._notify(path, "change");
+    return 0;
+  }
+
+  /**
+   * utimensat(2): set the access and/or modification time of `path` — of a
+   * final symlink itself when !follow. Each time is null (UTIME_OMIT: left
+   * as is), seconds (a number), or { sec, nsec }. An atime that was never set
+   * reads as the mtime, so changing only the mtime first pins the atime at
+   * its current value. Returns 0 or a negative errno.
+   */
+  utimens(path, atime, mtime, follow = true) {
+    const L = this.lookup(path, follow);
+    if (typeof L === "number") return L;
+    const node = L.node;
+    if (!node) return ENOENT;
+    if (atime == null && mtime == null) return 0;
+    if (atime == null && node.atime == null) {
+      const cur = nodeTimes(node).atime;
+      node.atime = cur.sec;
+      node.atimeNsec = cur.nsec;
+    }
+    if (atime != null) {
+      const t = timeParts(atime);
+      node.atime = t.sec;
+      node.atimeNsec = t.nsec;
+    }
+    if (typeof mtime === "number") node.mtime = mtime; // as utimes() stores it
+    else if (mtime != null) {
+      node.mtime = mtime.sec;
+      node.mtimeNsec = mtime.nsec ?? 0;
+    }
     this._notify(path, "change");
     return 0;
   }
@@ -719,7 +795,7 @@ class MemFS {
       ensureCapacity(node, length);
     }
     node.size = length;
-    node.mtime = Math.floor(Date.now() / 1000);
+    stampNow(node);
     this._notify(this._pathOf(node), "change");
     return 0;
   }
@@ -757,6 +833,11 @@ class MemFS {
         size: node.size,
       };
       if (node.mtime != null) entry.mtime = node.mtime;
+      if (node.mtimeNsec) entry.mtimeNsec = node.mtimeNsec;
+      if (node.atime != null) {
+        entry.atime = node.atime;
+        if (node.atimeNsec) entry.atimeNsec = node.atimeNsec;
+      }
       if (first && node.data) entry.data = node.data.slice();
       if (node.target !== null) entry.target = node.target;
       nodes.push(entry);
@@ -784,6 +865,11 @@ class MemFS {
       node.nlink = entry.nlink;
       node.size = entry.size;
       if (entry.mtime !== undefined) node.mtime = entry.mtime;
+      if (entry.mtimeNsec) node.mtimeNsec = entry.mtimeNsec; // after mtime: assigning it clears this
+      if (entry.atime !== undefined) {
+        node.atime = entry.atime;
+        node.atimeNsec = entry.atimeNsec ?? 0;
+      }
       if (entry.data) node.data = new Uint8Array(entry.data);
       if (entry.target !== undefined) node.target = entry.target;
       if (node.isDir) node.children = new Map();

@@ -170,7 +170,12 @@ await test("mutations can't reach outside the scope through links", async () => 
     "rename into an escaped dir"
   );
   await assertDenied(() => call(k, p, "fs.truncate", { path: "/proj/keylink", length: 0 }), "fs.scopes", "truncate via link");
+  await assertDenied(() => call(k, p, "fs.utimes", { path: "/proj/keylink", mtime: 1 }), "fs.scopes", "utimes via link");
   assertEqual(k.vfs.stat("/secret/key").size, 10, "secret intact");
+  // lutimes (nofollow) touches the link entry itself, which lives in the scope.
+  await assertOk(() => call(k, p, "fs.utimes", { path: "/proj/keylink", atime: null, mtime: 7, nofollow: true }), "lutimes a link in scope");
+  assertEqual(k.vfs.stat("/proj/keylink", false).mtime, 7, "the link's mtime changed");
+  assert(k.vfs.stat("/secret/key").mtime !== 7, "its target's did not");
   // The link entries themselves can still be managed in place.
   await assertOk(() => call(k, p, "fs.rename", { path: "/proj/dangle", path2: "/proj/dangle2" }), "rename a link in scope");
   await assertOk(() => call(k, p, "fs.unlink", { path: "/proj/keylink" }), "unlink a link in scope");

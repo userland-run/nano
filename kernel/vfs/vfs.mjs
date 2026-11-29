@@ -294,6 +294,14 @@ class KernelVfs {
   }
   chmod(path, mode) { this._num(path, (b, rel) => b.chmod(rel, mode)); }
   utimes(path, mtimeSec) { this._num(path, (b, rel) => b.utimes(rel, mtimeSec)); }
+  /**
+   * utimensat(2) semantics: `atime` / `mtime` are null (leave unchanged),
+   * seconds, or { sec, nsec }; `follow` false acts on a final symlink itself.
+   */
+  utimens(path, atime, mtime, follow = true) {
+    this._num(path, (b, rel) => (typeof b.utimens === "function" ? b.utimens(rel, atime, mtime, follow)
+      : mtime == null ? 0 : b.utimes(rel, typeof mtime === "number" ? mtime : mtime.sec)));
+  }
   truncate(path, length) { this._num(path, (b, rel) => b.truncate(rel, length)); }
 
   _num(path, fn) {

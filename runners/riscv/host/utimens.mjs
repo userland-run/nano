@@ -4,8 +4,8 @@
 //
 // utimensat(2) timestamp semantics, shared by the shipped host and the test
 // harness: `times` NULL = now; per entry tv_nsec UTIME_NOW = now, UTIME_OMIT =
-// leave unchanged, otherwise 0..999999999 (else EINVAL). MemFS stores mtime in
-// whole seconds and no atime, so only the mtime entry has an effect.
+// leave unchanged, otherwise 0..999999999 (else EINVAL). Only the mtime entry
+// is applied, in whole seconds (MemFS.utimens has the ns + atime form).
 
 const UTIME_NOW = 0x3fffffff;
 const UTIME_OMIT = 0x3ffffffe;

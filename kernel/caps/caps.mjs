@@ -206,7 +206,8 @@ function checkFsScopes(opcode, args, scopes, vfs) {
   const allowed = [...roots];
   // null = the resolver could not pin the path down: fail closed.
   const inside = (p) => p !== null && inScopes(allowed, p);
-  const follow = !FS_NOFOLLOW_OPS.has(opcode);
+  // fs.utimes with `nofollow` (lutimes) touches a final symlink itself.
+  const follow = !FS_NOFOLLOW_OPS.has(opcode) && !(opcode === OP["fs.utimes"] && args?.nofollow);
   // A missing path is checked too: the handler would act on "/undefined".
   const paths = FS_TWO_PATH_OPS.has(opcode) ? [args?.path, args?.path2] : [args?.path];
   for (const p of paths) {

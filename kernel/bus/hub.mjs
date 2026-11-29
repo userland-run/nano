@@ -132,7 +132,18 @@ function buildHandlers(hub) {
   h.set(OP["fs.realpath"], (p, a) => ({ path: vfs().realpath(a.path) }));
   h.set(OP["fs.truncate"], (p, a) => (vfs().truncate(a.path, a.length ?? 0), {}));
   h.set(OP["fs.chmod"], (p, a) => (vfs().chmod(a.path, a.mode), {}));
-  h.set(OP["fs.utimes"], (p, a) => (vfs().utimes(a.path, a.mtime), {}));
+  // { path, mtime } (seconds) sets the mtime. utimensat semantics when the
+  // request names more: `atime` / `mtime` null = leave unchanged, `atimeNsec` /
+  // `mtimeNsec` the sub-second parts, `nofollow` acts on a final symlink itself.
+  h.set(OP["fs.utimes"], (p, a) => {
+    if (a.atime === undefined && a.mtimeNsec === undefined && a.atimeNsec === undefined && !a.nofollow) {
+      vfs().utimes(a.path, a.mtime);
+      return {};
+    }
+    const t = (sec, nsec) => (sec == null ? null : nsec === undefined ? sec : { sec, nsec });
+    vfs().utimens(a.path, t(a.atime, a.atimeNsec), t(a.mtime, a.mtimeNsec), !a.nofollow);
+    return {};
+  });
   h.set(OP["fs.access"], (p, a) => {
     vfs().stat(a.path, true); // throws ENOENT if absent
     return {};
