@@ -153,13 +153,26 @@ await test("fd_filestat_set_size / fd_filestat_set_times / path_filestat_set_tim
   assertEqual(k.vfs.stat("/work/a.txt").size, 5, "size 5");
   assertEqual(shim.fd_filestat_set_size(f.fd, 8n), E.SUCCESS, "extend to 8");
   assertEqual(k.vfs.stat("/work/a.txt").size, 8, "size 8");
-  assertEqual(shim.fd_filestat_set_times(f.fd, 0n, 1_000_000_000n * 1234n, 4), E.SUCCESS, "set mtime");
+  assertEqual(shim.fd_filestat_get(f.fd, 256), E.SUCCESS, "fstat before");
+  const atimBefore = dv().getBigUint64(256 + 40, true);
+  assertEqual(shim.fd_filestat_set_times(f.fd, 0n, 1_000_000_000n * 1234n + 5n, 4), E.SUCCESS, "set mtime (ns)");
   assertEqual(k.vfs.stat("/work/a.txt").mtime, 1234, "mtime = 1234s");
   assertEqual(shim.fd_filestat_get(f.fd, 256), E.SUCCESS, "fstat");
-  assertEqual(dv().getBigUint64(256 + 40, true), 1234n * 1_000_000_000n, "filestat atim/mtim reflect it");
+  assertEqual(dv().getBigUint64(256 + 48, true), 1234n * 1_000_000_000n + 5n, "filestat mtim has ns precision");
+  assertEqual(dv().getBigUint64(256 + 40, true), atimBefore, "atim untouched by an mtime-only set");
+  assertEqual(shim.fd_filestat_set_times(f.fd, 7n, 0n, 1), E.SUCCESS, "set atime only");
+  shim.fd_filestat_get(f.fd, 256);
+  assertEqual(`${dv().getBigUint64(256 + 40, true)}/${dv().getBigUint64(256 + 48, true)}`, `7/${1234n * 1_000_000_000n + 5n}`, "atim set, mtim kept");
+  assertEqual(shim.fd_filestat_set_times(f.fd, 0n, 0n, 4 | 8), E.INVAL, "MTIM with MTIM_NOW → EINVAL");
   const [p, l] = str("sub");
   assertEqual(shim.path_filestat_set_times(CWD, 1, p, l, 0n, 99n * 1_000_000_000n, 4), E.SUCCESS, "path set times");
   assertEqual(k.vfs.stat("/work/sub").mtime, 99, "dir mtime");
+  // Without LOOKUP_SYMLINK_FOLLOW the link's own times change (lutimes).
+  k.vfs.rootMem.createSymlink("/work/ln", "a.txt");
+  const [lp, ll] = str("ln");
+  assertEqual(shim.path_filestat_set_times(CWD, 0, lp, ll, 0n, 42n * 1_000_000_000n, 4), E.SUCCESS, "lutimes");
+  assertEqual(k.vfs.stat("/work/ln", false).mtime, 42, "link mtime");
+  assertEqual(k.vfs.stat("/work/a.txt").mtime, 1234, "target untouched");
 });
 
 await test("path_rename / path_remove_directory / path_unlink_file / path_create_directory", async () => {
@@ -237,6 +250,73 @@ await test("fd_readdir: one typed listing, cookies resume", async () => {
   shim.fd_readdir(d.fd, 16384, 4096, ents[2].next, 40);
   const rest = parse(16384, dv().getUint32(40, true));
   assertEqual(rest.length, ents.length - 3, "resume after cookie");
+});
+
+await test("rights: masked on open, reported, drop-only; read/write and path rights enforced", async () => {
+  const { shim, open, read, dv, str, CWD } = await setup();
+  const R_SEEK = 1n << 2n, R_PATH_CREATE_FILE = 1n << 10n, R_PATH_OPEN = 1n << 13n, R_READDIR = 1n << 14n, R_SET_SIZE = 1n << 22n;
+  const rights = (fd) => (shim.fd_fdstat_get(fd, 128), [dv().getBigUint64(136, true), dv().getBigUint64(144, true)]);
+  const [pBase, pInh] = rights(CWD);
+  assertEqual(pBase & (R_READ | R_WRITE | R_SEEK | R_SET_SIZE), 0n, "a preopen holds directory rights only");
+  assert((pBase & R_PATH_OPEN) && (pInh & (R_READ | R_WRITE | R_SET_SIZE)) === (R_READ | R_WRITE | R_SET_SIZE), "… and passes file rights on");
+  const f = open(CWD, "a.txt", { rights: R_READ | R_SEEK | R_PATH_OPEN });
+  assertEqual(rights(f.fd)[0], R_READ | R_SEEK, "a file gets what it asked for, minus path rights");
+  const d = open(CWD, "sub", { oflags: O_DIRECTORY, rights: R_READ | R_SEEK | R_READDIR | R_PATH_OPEN });
+  assertEqual(rights(d.fd)[0], R_READDIR | R_PATH_OPEN, "a directory never gets read/seek");
+  assertEqual(open(CWD, "sub", { rights: R_READ | R_WRITE }).rc, E.ISDIR, "write access to a directory → EISDIR");
+  assertEqual(shim.fd_fdstat_set_rights(f.fd, R_SEEK, 0n), E.SUCCESS, "drop FD_READ");
+  assertEqual(read(f.fd).rc, E.BADF, "fd_read without FD_READ → EBADF");
+  assertEqual(shim.fd_fdstat_set_rights(f.fd, R_SEEK | R_READ, 0n), E.NOTCAPABLE, "rights can't be regained");
+  const [p, l] = str("new.txt");
+  assertEqual(shim.path_open(d.fd, 1, p, l, O_CREAT, R_WRITE, 0n, 0, 0), E.NOTCAPABLE, "O_CREAT without PATH_CREATE_FILE");
+  assertEqual(shim.fd_fdstat_set_rights(d.fd, R_READDIR, 0n), E.SUCCESS, "drop PATH_OPEN");
+  const [p2, l2] = str("x");
+  assertEqual(shim.path_open(d.fd, 1, p2, l2, 0, 0n, 0n, 0, 0), E.NOTCAPABLE, "path_open without PATH_OPEN");
+  const ro = await setup({ preopens: [{ guestPath: "/work", hostPath: "/work", readonly: true }] });
+  ro.shim.fd_fdstat_get(3, 128);
+  assertEqual(ro.dv().getBigUint64(136, true) & (R_PATH_CREATE_FILE | R_WRITE), 0n, "a readonly preopen holds no mutating rights");
+  // Its inheriting rights still name FD_WRITE, so a libc that asks for
+  // (wanted ∩ inheriting) still asks — and the open itself is refused.
+  assertEqual(ro.dv().getBigUint64(144, true) & R_WRITE, R_WRITE, "inheriting keeps FD_WRITE");
+  assertEqual(ro.open(3, "a.txt", { rights: R_WRITE }).rc, E.ACCES, "write-intent open under a readonly preopen → EACCES");
+});
+
+await test("paths: absolute refused, trailing slash needs a dir, final '.' / '..', NUL, a file as dir fd", async () => {
+  const { shim, open, str, k, CWD } = await setup();
+  assertEqual(open(CWD, "/work/a.txt").rc, E.NOTCAPABLE, "an absolute path → ENOTCAPABLE");
+  assertEqual(open(CWD, "a.txt/").rc, E.NOTDIR, "file/ → ENOTDIR");
+  assertEqual(open(CWD, "sub/", { oflags: O_DIRECTORY }).rc, E.SUCCESS, "dir/ opens");
+  assertEqual(open(CWD, "a.txt\0").rc, E.INVAL, "NUL in a path → EINVAL");
+  assertEqual(open(open(CWD, "a.txt").fd, "x").rc, E.NOTDIR, "a file as the directory fd → ENOTDIR");
+  const call = (fn, path) => { const [p, l] = str(path); return shim[fn](CWD, p, l); };
+  assertEqual(call("path_remove_directory", "sub/."), E.INVAL, "rmdir x/. → EINVAL");
+  assertEqual(call("path_remove_directory", "sub/.."), E.NOTEMPTY, "rmdir x/.. → ENOTEMPTY");
+  assert(k.vfs.rootMem.resolve("/work/sub") && k.vfs.rootMem.resolve("/work"), "nothing was removed");
+  assertEqual(call("path_unlink_file", "a.txt/"), E.NOTDIR, "unlink file/ → ENOTDIR");
+  assertEqual(call("path_create_directory", "newd/"), E.SUCCESS, "mkdir with a trailing slash");
+  const [a, al] = str("sub/."), [b, bl] = str("moved");
+  assertEqual(shim.path_rename(CWD, a, al, CWD, b, bl), 10, "rename x/. → EBUSY");
+});
+
+await test("a host dir mounted as '/': symlinks can't leave it, linkat(FOLLOW) can't pull files in", async () => {
+  const s = await setup({ preopens: [{ guestPath: "/", hostPath: "/work", readonly: false }] });
+  const sym = (target, at) => { const [t, tl] = s.str(target); const [n, nl] = s.str(at); return s.shim.path_symlink(t, tl, 3, n, nl); };
+  assertEqual(sym("/etc-file", "abs"), E.NOTCAPABLE, "an absolute target");
+  assertEqual(sym("../etc-file", "up"), E.NOTCAPABLE, "a relative target climbing out");
+  assertEqual(sym("../a.txt", "sub/ok"), E.SUCCESS, "'..' that stays inside");
+  assertEqual(s.read(s.open(3, "sub/ok").fd).text, "hello world", "… and the link works");
+  assertEqual(sym(".", "dot"), E.SUCCESS, "a link to the root itself");
+  assertEqual(sym("../etc-file", "dot/evil"), E.NOTCAPABLE, "climbing out from a directory reached through a link");
+  s.k.vfs.rootMem.createSymlink("/work/out", "/etc-file"); // planted by the host
+  s.k.vfs.rootMem.createSymlink("/work/in", "a.txt");
+  const link = (from, to) => { const [a, al] = s.str(from); const [b, bl] = s.str(to); return s.shim.path_link(3, 1, a, al, 3, b, bl); };
+  assertEqual(link("out", "stolen"), E.NOTCAPABLE, "linkat(FOLLOW) of a link to outside");
+  assertEqual(link("in", "hard"), E.SUCCESS, "linkat(FOLLOW) of a link inside");
+  assertEqual(s.k.vfs.stat("/work/hard").ino, s.k.vfs.stat("/work/a.txt").ino, "… links its target");
+  // In the VFS-root namespace an absolute target is fine (fs.scopes confine it).
+  const r = await setup();
+  const [t, tl] = r.str("/etc-file"), [n, nl] = r.str("abs");
+  assertEqual(r.shim.path_symlink(t, tl, r.CWD, n, nl), E.SUCCESS, "absolute target under the '/' root preopen");
 });
 
 await test("poll_oneoff: a relative clock subscription sleeps; fd subscriptions are ready", async () => {

@@ -139,7 +139,7 @@ One run covers, among others:
 - **MemFS differential** — random POSIX op sequences on the kernel VFS and on a real Linux filesystem;
   every outcome and the final tree must agree ([`kernel/test/memfs-diff.known`](kernel/test/memfs-diff.known)).
 - **WASI** — the official [wasi-testsuite](https://github.com/WebAssembly/wasi-testsuite) on the wasm tier
-  (54 of 72 today; the rest are registered in
+  (all 72 pass; a regression would have to be registered in
   [`runners/wasm/test/wasi-testsuite.known`](runners/wasm/test/wasi-testsuite.known)).
 - **Fuzzing** — seeded fuzzers for the host parsers and for the emulator itself (random code, ELFs and
   syscall arguments against the real wasm).

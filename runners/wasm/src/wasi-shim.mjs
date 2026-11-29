@@ -13,10 +13,27 @@
 // Every wasi_snapshot_preview1 import is provided (sockets/proc_raise answer
 // ENOTSUP/ENOSYS), so modules built by Go (GOOS=wasip1), wasi-libc (C/C++) and
 // Rust std instantiate without a LinkError.
+//
+// Paths: each directory fd is its own boundary — an absolute path, or a ".."
+// that would climb above the fd's directory, is ENOTCAPABLE. ".." is applied
+// lexically here, so the kernel never walks one; a trailing slash is passed
+// on (it requires a directory, judged by the kernel's Linux path walk).
+//
+// Rights (preview1 capabilities) are tracked per fd: an fd opened through
+// path_open gets the rights it asked for, masked by the directory fd's
+// inheriting rights and by what its file type supports (RIGHTS_FILE /
+// RIGHTS_DIR — so asking is never an error, the fd just gets less), and
+// fd_fdstat_set_rights can only drop them. Enforced: FD_READ / FD_WRITE on
+// fd_(p)read / fd_(p)write (EBADF, as POSIX answers a wrong access mode),
+// FD_WRITE or FD_FILESTAT_SET_SIZE on fd_filestat_set_size, and the PATH_*
+// right each path op needs on its directory fd (ENOTCAPABLE; O_CREAT needs
+// PATH_CREATE_FILE, O_TRUNC PATH_FILESTAT_SET_SIZE). The other fd-level
+// rights (seek, tell, readdir, filestat, advise, …) are reported but not
+// enforced: those ops are harmless on an fd of the right type.
 
 // WASI errno values (wasi_snapshot_preview1 `errno` enum).
 const WASI_ENOTSOCK = 57, WASI_EFAULT = 21;
-const WASI_ESUCCESS = 0, WASI_E2BIG = 1, WASI_EACCES = 2, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EEXIST = 20,
+const WASI_ESUCCESS = 0, WASI_E2BIG = 1, WASI_EACCES = 2, WASI_EAGAIN = 6, WASI_EBADF = 8, WASI_EBUSY = 10, WASI_EEXIST = 20,
   WASI_EFBIG = 22, WASI_EINVAL = 28, WASI_EIO = 29, WASI_EISDIR = 31, WASI_ELOOP = 32, WASI_EMLINK = 34,
   WASI_ENAMETOOLONG = 37, WASI_ENOENT = 44, WASI_ENOMEM = 48, WASI_ENOSPC = 51, WASI_ENOSYS = 52,
   WASI_ENOTDIR = 54, WASI_ENOTEMPTY = 55, WASI_ENOTSUP = 58, WASI_EPERM = 63, WASI_ERANGE = 68,
@@ -24,26 +41,55 @@ const WASI_ESUCCESS = 0, WASI_E2BIG = 1, WASI_EACCES = 2, WASI_EAGAIN = 6, WASI_
 const WASI_FILETYPE_CHARACTER_DEVICE = 2, WASI_FILETYPE_DIRECTORY = 3, WASI_FILETYPE_REGULAR_FILE = 4,
   WASI_FILETYPE_SYMBOLIC_LINK = 7;
 const WASI_PREOPENTYPE_DIR = 0;
-const WASI_RIGHTS_ALL = 0xffffffffffffffffn;
-// read/seek/fdstat/tell/advise/readdir/filestat_get/path_open/… — no write-ish rights.
-const WASI_RIGHTS_RO = 0x000000000600002fn | (1n << 13n) | (1n << 14n) | (1n << 18n) | (1n << 21n);
-const RIGHT_FD_READ = 1n << 1n, RIGHT_FD_WRITE = 1n << 6n;
 const OFLAG_CREAT = 1, OFLAG_DIRECTORY = 2, OFLAG_EXCL = 4, OFLAG_TRUNC = 8;
-const FDFLAG_APPEND = 1;
+// fdflags: APPEND, DSYNC, NONBLOCK, RSYNC, SYNC. Only APPEND changes behavior
+// (MemFS writes are synchronous and nothing here blocks on a regular file);
+// the rest are recorded so fd_fdstat_get reports what the fd was opened with.
+const FDFLAG_APPEND = 1, FDFLAG_NONBLOCK = 4, FDFLAGS_ALL = 0x1f;
 const LOOKUP_SYMLINK_FOLLOW = 1;
-const FSTFLAG_MTIM = 4, FSTFLAG_MTIM_NOW = 8;
+const FSTFLAG_ATIM = 1, FSTFLAG_ATIM_NOW = 2, FSTFLAG_MTIM = 4, FSTFLAG_MTIM_NOW = 8;
+
+// wasi_snapshot_preview1 `rights` bits.
+const R = (bit) => 1n << BigInt(bit);
+const RIGHT = {
+  FD_DATASYNC: R(0), FD_READ: R(1), FD_SEEK: R(2), FD_FDSTAT_SET_FLAGS: R(3), FD_SYNC: R(4), FD_TELL: R(5),
+  FD_WRITE: R(6), FD_ADVISE: R(7), FD_ALLOCATE: R(8), PATH_CREATE_DIRECTORY: R(9), PATH_CREATE_FILE: R(10),
+  PATH_LINK_SOURCE: R(11), PATH_LINK_TARGET: R(12), PATH_OPEN: R(13), FD_READDIR: R(14), PATH_READLINK: R(15),
+  PATH_RENAME_SOURCE: R(16), PATH_RENAME_TARGET: R(17), PATH_FILESTAT_GET: R(18), PATH_FILESTAT_SET_SIZE: R(19),
+  PATH_FILESTAT_SET_TIMES: R(20), FD_FILESTAT_GET: R(21), FD_FILESTAT_SET_SIZE: R(22), FD_FILESTAT_SET_TIMES: R(23),
+  PATH_SYMLINK: R(24), PATH_REMOVE_DIRECTORY: R(25), PATH_UNLINK_FILE: R(26), POLL_FD_READWRITE: R(27),
+};
+const any = (...bits) => bits.reduce((a, b) => a | b, 0n);
+const WASI_RIGHTS_ALL = 0xffffffffffffffffn;
+// The rights each kind of fd can hold (wasi-libc's RIGHTS_*_BASE): a directory
+// never gets read/write/seek/truncate rights, a regular file no path rights.
+const RIGHTS_FILE = any(RIGHT.FD_DATASYNC, RIGHT.FD_READ, RIGHT.FD_SEEK, RIGHT.FD_FDSTAT_SET_FLAGS, RIGHT.FD_SYNC,
+  RIGHT.FD_TELL, RIGHT.FD_WRITE, RIGHT.FD_ADVISE, RIGHT.FD_ALLOCATE, RIGHT.FD_FILESTAT_GET,
+  RIGHT.FD_FILESTAT_SET_SIZE, RIGHT.FD_FILESTAT_SET_TIMES, RIGHT.POLL_FD_READWRITE);
+const RIGHTS_DIR = any(RIGHT.FD_FDSTAT_SET_FLAGS, RIGHT.FD_SYNC, RIGHT.FD_ADVISE, RIGHT.PATH_CREATE_DIRECTORY,
+  RIGHT.PATH_CREATE_FILE, RIGHT.PATH_LINK_SOURCE, RIGHT.PATH_LINK_TARGET, RIGHT.PATH_OPEN, RIGHT.FD_READDIR,
+  RIGHT.PATH_READLINK, RIGHT.PATH_RENAME_SOURCE, RIGHT.PATH_RENAME_TARGET, RIGHT.PATH_FILESTAT_GET,
+  RIGHT.PATH_FILESTAT_SET_SIZE, RIGHT.PATH_FILESTAT_SET_TIMES, RIGHT.FD_FILESTAT_GET, RIGHT.FD_FILESTAT_SET_TIMES,
+  RIGHT.PATH_SYMLINK, RIGHT.PATH_REMOVE_DIRECTORY, RIGHT.PATH_UNLINK_FILE, RIGHT.POLL_FD_READWRITE);
+// Rights that change something — absent everywhere under a readonly preopen.
+const RIGHTS_MUTATE = any(RIGHT.FD_DATASYNC, RIGHT.FD_WRITE, RIGHT.FD_ALLOCATE, RIGHT.FD_FILESTAT_SET_SIZE,
+  RIGHT.FD_FILESTAT_SET_TIMES, RIGHT.PATH_CREATE_DIRECTORY, RIGHT.PATH_CREATE_FILE, RIGHT.PATH_LINK_TARGET,
+  RIGHT.PATH_RENAME_SOURCE, RIGHT.PATH_RENAME_TARGET, RIGHT.PATH_FILESTAT_SET_SIZE, RIGHT.PATH_FILESTAT_SET_TIMES,
+  RIGHT.PATH_SYMLINK, RIGHT.PATH_REMOVE_DIRECTORY, RIGHT.PATH_UNLINK_FILE);
+/** An i64 import argument (a signed BigInt) as the u64 it encodes. */
+const u64 = (v) => BigInt.asUintN(64, BigInt(v));
 const EVENTTYPE_CLOCK = 0, EVENTTYPE_FD_READ = 1, EVENTTYPE_FD_WRITE = 2;
 const CLOCK_MONOTONIC = 1, SUBCLOCK_ABSTIME = 1;
 
 // Linux open(2) flags the Kernel VFS speaks.
 const L_O_WRONLY = 1, L_O_RDWR = 2, L_O_CREAT = 0x40, L_O_EXCL = 0x80, L_O_TRUNC = 0x200,
-  L_O_APPEND = 0x400, L_O_DIRECTORY = 0x10000;
+  L_O_NOFOLLOW = 0x20000;
 const AT_REMOVEDIR = 0x200;
 
 // Linux errno (KernelError.errno) → WASI errno.
 const LINUX_TO_WASI = {
   1: WASI_EPERM, 2: WASI_ENOENT, 5: WASI_EIO, 7: WASI_E2BIG, 9: WASI_EBADF, 11: WASI_EAGAIN,
-  12: WASI_ENOMEM, 13: WASI_EACCES, 17: WASI_EEXIST, 18: WASI_EXDEV, 20: WASI_ENOTDIR, 21: WASI_EISDIR,
+  12: WASI_ENOMEM, 13: WASI_EACCES, 16: WASI_EBUSY, 17: WASI_EEXIST, 18: WASI_EXDEV, 20: WASI_ENOTDIR, 21: WASI_EISDIR,
   22: WASI_EINVAL, 27: WASI_EFBIG, 28: WASI_ENOSPC, 29: WASI_ESPIPE, 30: WASI_EROFS, 31: WASI_EMLINK,
   34: WASI_ERANGE, 36: WASI_ENAMETOOLONG, 38: WASI_ENOSYS, 39: WASI_ENOTEMPTY, 40: WASI_ELOOP,
   95: WASI_ENOTSUP, 110: WASI_ETIMEDOUT,
@@ -92,56 +138,84 @@ function createWasiShim(ctx) {
   const readStr = (ptr, len) => dec.decode(bytes().slice(ptr, ptr + len));
 
   // fd table: 0/1/2 stdio; 3.. preopens; higher = opened files/dirs.
+  // Every entry carries its rights (`base`, `inheriting`) and `fdflags`;
+  // dir/preopen entries their `hostPath`, `readonly` tree flag and `root`
+  // (the host path of the preopen they descend from).
   const fds = new Map();
   const notSock = (fd) => (fds.has(fd) ? WASI_ENOTSOCK : WASI_EBADF);
-  fds.set(0, { type: "stdin" });
-  fds.set(1, { type: "stdout" });
-  fds.set(2, { type: "stderr" });
+  for (const [fd, type] of [[0, "stdin"], [1, "stdout"], [2, "stderr"]]) {
+    fds.set(fd, { type, base: WASI_RIGHTS_ALL, inheriting: WASI_RIGHTS_ALL, fdflags: 0 });
+  }
   let nextFd = 3;
+  // Under a readonly preopen no fd holds a mutating right. The inheriting
+  // rights stay unmasked: wasi-libc asks for (what it wants) ∩ (the dir's
+  // inheriting rights), so this keeps a write-intent open visible to
+  // path_open, which refuses it (EACCES) at open time like a read-only mount.
+  const roMask = (readonly) => (readonly ? ~RIGHTS_MUTATE : WASI_RIGHTS_ALL);
   for (const po of preopens) {
-    fds.set(nextFd++, { type: "preopen", guestPath: po.guestPath, hostPath: po.hostPath, readonly: po.readonly, rootFallback: !!po.rootFallback });
+    fds.set(nextFd++, {
+      type: "preopen", guestPath: po.guestPath, hostPath: po.hostPath, readonly: po.readonly,
+      rootFallback: !!po.rootFallback, root: po.rootFallback ? "/" : normAbs(po.hostPath),
+      base: RIGHTS_DIR & roMask(po.readonly), inheriting: RIGHTS_DIR | RIGHTS_FILE, fdflags: 0,
+    });
   }
   const allocFd = () => { while (fds.has(nextFd)) nextFd++; return nextFd++; };
+  // Do the guest's absolute paths name the kernel's files? Yes when every
+  // absolute preopen maps a kernel path to itself (the "/" root, fs scopes).
+  // Then an absolute symlink target means the same thing on both sides and
+  // the kernel's fs.scopes check (which resolves link targets) confines it;
+  // otherwise (a host dir mounted as "/") the kernel would resolve it outside
+  // the preopen, so path_symlink refuses targets that leave the preopen.
+  const sameNamespace = preopens.every((po) => !po.guestPath.startsWith("/") || normAbs(po.guestPath) === normAbs(po.hostPath));
 
   function tryStat(hostPath, follow = true) {
     try { return sync(follow ? "fs.stat" : "fs.lstat", { path: hostPath }); } catch { return null; }
   }
 
-  // Resolve a path RELATIVE to a dir fd — the structural boundary.
-  // → { hostPath, readonly } | { escape: true } | null (bad fd)
-  function resolveAt(dirFd, path) {
+  // Resolve a guest path against a directory fd — the structural boundary.
+  // → { dir, hostPath (lexical, no trailing slash), kpath (what the kernel
+  //   op gets: hostPath + "/" when the guest's path must name a directory —
+  //   a trailing slash, or a final "." / ".."), dotLast ("." / ".." / null:
+  //   ops on the final entry itself refuse those, as Linux does), readonly }
+  //   | a WASI errno
+  function resolvePath(dirFd, ptr, len) {
     const dir = fds.get(dirFd);
-    if (!dir || (dir.type !== "preopen" && dir.type !== "dir")) return null;
+    if (!dir) return WASI_EBADF;
+    if (dir.type !== "preopen" && dir.type !== "dir") return WASI_ENOTDIR;
+    const path = readStr(ptr, len);
+    if (path === "") return WASI_ENOENT;
+    if (path.includes("\0")) return WASI_EINVAL;
+    if (path.startsWith("/")) return WASI_ENOTCAPABLE; // absolute: outside every dir fd (W2)
+    const lastSeg = path.slice(path.lastIndexOf("/") + 1);
+    const dotLast = lastSeg === "." || lastSeg === ".." ? lastSeg : null;
+    const trailing = lastSeg === "" || dotLast !== null;
+    let hostPath;
     if (dir.rootFallback) {
       // cwd-as-"." over a "/" root preopen: '..' may climb to "/" (still under
       // the root preopen + Kernel scope checks), never above it.
       const a = normAbs(dir.hostPath + "/" + path);
       const b = normAbs("/" + path);
-      let pick = a;
+      hostPath = a;
       if (a !== b && !tryStat(a, false)) {
-        if (tryStat(b, false)) pick = b;
-        else if (!tryStat(parentOf(a)) && tryStat(parentOf(b))) pick = b;
+        if (tryStat(b, false)) hostPath = b;
+        else if (!tryStat(parentOf(a)) && tryStat(parentOf(b))) hostPath = b;
       }
-      return { hostPath: pick, readonly: dir.readonly };
+    } else {
+      // Normalize and reject escapes ('..' crossing the dir fd's root — P1/W2).
+      const parts = [];
+      for (const seg of path.split("/")) {
+        if (seg === "" || seg === ".") continue;
+        if (seg === "..") { if (parts.length === 0) return WASI_ENOTCAPABLE; parts.pop(); continue; }
+        parts.push(seg);
+      }
+      const base = dir.hostPath.replace(/\/$/, "");
+      hostPath = (base + (parts.length ? "/" + parts.join("/") : "")) || "/";
     }
-    const base = dir.hostPath.replace(/\/$/, "");
-    // Normalize and reject escapes ('..' crossing the preopen root — P1/W2).
-    const parts = [];
-    for (const seg of path.split("/")) {
-      if (seg === "" || seg === ".") continue;
-      if (seg === "..") { if (parts.length === 0) return { escape: true }; parts.pop(); continue; }
-      parts.push(seg);
-    }
-    const full = base + (parts.length ? "/" + parts.join("/") : "");
-    return { hostPath: full || "/", readonly: dir.readonly };
+    const kpath = trailing && hostPath !== "/" ? hostPath + "/" : hostPath;
+    return { dir, hostPath, kpath, dotLast, readonly: dir.readonly };
   }
-  // Resolve + standard error mapping; returns a WASI errno (number) or the result.
-  function resolvePath(dirFd, ptr, len) {
-    const res = resolveAt(dirFd, readStr(ptr, len));
-    if (!res) return WASI_EBADF;
-    if (res.escape) return WASI_ENOTCAPABLE; // preopen escape — structural denial (W2)
-    return res;
-  }
+  /** ENOTCAPABLE unless the resolved path's directory fd holds `right`. */
+  const lacks = (res, right) => (res.dir.base & right) !== right;
 
   const gatherIovs = (iovsPtr, iovsLen) => {
     const dv = view();
@@ -169,7 +243,7 @@ function createWasiShim(ctx) {
       if (e.type === "stdout" || e.type === "stderr") {
         if (buf.length) sync("proc.stdio_write", { fd: e.type === "stdout" ? 1 : 2, data: buf.buffer });
       } else if (e.type === "file") {
-        if (e.readonly) return WASI_EBADF;
+        if (!(e.base & RIGHT.FD_WRITE)) return WASI_EBADF;
         const pos = e.append ? (tryStat(e.hostPath)?.size ?? e.pos) : e.pos;
         n = fileWrite(e, buf, pos);
         e.pos = pos + n;
@@ -184,7 +258,7 @@ function createWasiShim(ctx) {
     const e = fds.get(fd);
     if (!e) return WASI_EBADF;
     if (e.type !== "file") return e.type === "dir" || e.type === "preopen" ? WASI_EISDIR : WASI_ESPIPE;
-    if (e.readonly) return WASI_EBADF;
+    if (!(e.base & RIGHT.FD_WRITE)) return WASI_EBADF;
     try {
       const n = fileWrite(e, gatherIovs(iovsPtr, iovsLen), Number(offset));
       view().setUint32(nwrittenPtr, n, true);
@@ -234,6 +308,7 @@ function createWasiShim(ctx) {
           return new Uint8Array(r.data);
         });
       } else if (e.type === "file") {
+        if (!(e.base & RIGHT.FD_READ)) return WASI_EBADF;
         total = scatterRead(iovsPtr, iovsLen, (l) => {
           const r = sync("fs.read", { fd: e.kfd, len: l, pos: e.pos });
           if (!r.bytes) return null;
@@ -251,6 +326,7 @@ function createWasiShim(ctx) {
     const e = fds.get(fd);
     if (!e) return WASI_EBADF;
     if (e.type !== "file") return e.type === "dir" || e.type === "preopen" ? WASI_EISDIR : WASI_ESPIPE;
+    if (!(e.base & RIGHT.FD_READ)) return WASI_EBADF;
     let pos = Number(offset);
     try {
       const total = scatterRead(iovsPtr, iovsLen, (l) => {
@@ -267,41 +343,62 @@ function createWasiShim(ctx) {
   const pathOpen = (dirFd, dirflags, pathPtr, pathLen, oflags, fsRightsBase, fsRightsInher, fdflags, openedFdPtr) => {
     const res = resolvePath(dirFd, pathPtr, pathLen);
     if (typeof res === "number") return res;
-    if (ctx.trace) ctx.trace(`path_open dirFd=${dirFd} res=${JSON.stringify(res)} oflags=${oflags} fdflags=${fdflags}`);
-    const rights = BigInt(fsRightsBase);
-    const wantWrite = (rights & RIGHT_FD_WRITE) !== 0n || (oflags & OFLAG_TRUNC) !== 0 || (fdflags & FDFLAG_APPEND) !== 0;
-    const wantRead = (rights & RIGHT_FD_READ) !== 0n;
+    if (ctx.trace) ctx.trace(`path_open dirFd=${dirFd} path=${res.kpath} oflags=${oflags} fdflags=${fdflags}`);
+    const reqBase = u64(fsRightsBase), reqInh = u64(fsRightsInher);
+    const wantWrite = (reqBase & RIGHT.FD_WRITE) !== 0n || (oflags & OFLAG_TRUNC) !== 0 || (fdflags & FDFLAG_APPEND) !== 0;
     if (res.readonly && (wantWrite || (oflags & OFLAG_CREAT))) return WASI_EACCES;
+    if (lacks(res, RIGHT.PATH_OPEN)
+      || ((oflags & OFLAG_CREAT) && lacks(res, RIGHT.PATH_CREATE_FILE))
+      || ((oflags & OFLAG_TRUNC) && lacks(res, RIGHT.PATH_FILESTAT_SET_SIZE))) return WASI_ENOTCAPABLE;
+    // O_DIRECTORY can't create or truncate anything (EINVAL, as wasmtime and
+    // Linux ≥ 6.4 answer O_CREAT|O_DIRECTORY) — and must not leave a file behind.
+    if ((oflags & OFLAG_DIRECTORY) && (oflags & (OFLAG_CREAT | OFLAG_TRUNC))) return WASI_EINVAL;
     const follow = (dirflags & LOOKUP_SYMLINK_FOLLOW) !== 0;
+    // The fd's rights: what was asked for, within the directory's inheriting
+    // rights and what the file type supports.
+    const inheriting = reqInh & res.dir.inheriting;
+    const fdFlags = fdflags & FDFLAGS_ALL;
     try {
-      const st = tryStat(res.hostPath, true);
-      if (st && (oflags & OFLAG_CREAT) && (oflags & OFLAG_EXCL)) return WASI_EEXIST;
-      if (!st && !follow) {
-        // O_NOFOLLOW on a symlink: Linux returns ELOOP.
-        const lst = tryStat(res.hostPath, false);
-        if (lst?.isSymlink) return WASI_ELOOP;
+      // Without LOOKUP_SYMLINK_FOLLOW a final symlink is not followed (a
+      // trailing slash still forces it — the kernel's path walk does that).
+      let st = null, stErr = null;
+      try { st = sync(follow ? "fs.stat" : "fs.lstat", { path: res.kpath }); } catch (err) { stErr = err; }
+      if (st) {
+        if ((oflags & OFLAG_CREAT) && (oflags & OFLAG_EXCL)) return WASI_EEXIST;
+        if (st.isSymlink) return WASI_ELOOP; // O_NOFOLLOW on a final symlink (Linux: ELOOP)
+        if (st.isDir) {
+          // Write access, O_CREAT or O_TRUNC on a directory is EISDIR, as on
+          // Linux. Other file rights asked for are just not granted.
+          if ((reqBase & RIGHT.FD_WRITE) || (oflags & (OFLAG_CREAT | OFLAG_TRUNC))) return WASI_EISDIR;
+          const fd = allocFd();
+          fds.set(fd, {
+            type: "dir", hostPath: res.hostPath, readonly: res.readonly, root: res.dir.root,
+            base: reqBase & res.dir.inheriting & RIGHTS_DIR & roMask(res.readonly), inheriting, fdflags: fdFlags,
+          });
+          view().setUint32(openedFdPtr, fd, true);
+          return WASI_ESUCCESS;
+        }
+        if (oflags & OFLAG_DIRECTORY) return WASI_ENOTDIR;
+      } else if (!(oflags & OFLAG_CREAT)) {
+        return toWasiErrno(stErr, WASI_ENOENT); // ENOENT / ENOTDIR / ELOOP from the walk
       }
-      if (st && st.isDir) {
-        // fs_rights_base is a ceiling, not intent: wasi-libc and Rust's std
-        // request write rights when they open a directory. Only an actual
-        // write-ish open flag (O_TRUNC) is EISDIR on a directory, as on Linux.
-        if (oflags & OFLAG_TRUNC) return WASI_EISDIR;
-        const fd = allocFd();
-        fds.set(fd, { type: "dir", hostPath: res.hostPath, readonly: res.readonly });
-        view().setUint32(openedFdPtr, fd, true);
-        return WASI_ESUCCESS;
-      }
-      if (oflags & OFLAG_DIRECTORY) return st ? WASI_ENOTDIR : WASI_ENOENT;
-      let flags = wantWrite ? (wantRead ? L_O_RDWR : L_O_WRONLY) : 0;
+      const base = reqBase & res.dir.inheriting & RIGHTS_FILE & roMask(res.readonly);
+      const canRead = (base & RIGHT.FD_READ) !== 0n;
+      const writable = (base & RIGHT.FD_WRITE) !== 0n || (oflags & OFLAG_TRUNC) !== 0 || (fdflags & FDFLAG_APPEND) !== 0;
+      let flags = writable ? (canRead ? L_O_RDWR : L_O_WRONLY) : 0;
       if (oflags & OFLAG_CREAT) flags |= L_O_CREAT;
       if (oflags & OFLAG_EXCL) flags |= L_O_EXCL;
       if (oflags & OFLAG_TRUNC) flags |= L_O_TRUNC;
+      if (!follow) flags |= L_O_NOFOLLOW;
       // FDFLAG_APPEND is implemented here (writes go to the current EOF) so
       // fd_fdstat_set_flags can turn it off again; the kernel description
       // must not carry O_APPEND too (it would pin every write to EOF).
-      const kfd = sync("fs.open", { path: res.hostPath, flags, mode: 0o644 }).fd;
+      const kfd = sync("fs.open", { path: res.kpath, flags, mode: 0o644 }).fd;
       const fd = allocFd();
-      fds.set(fd, { type: "file", kfd, hostPath: res.hostPath, pos: 0, readonly: res.readonly || !wantWrite, append: (fdflags & FDFLAG_APPEND) !== 0 });
+      fds.set(fd, {
+        type: "file", kfd, hostPath: res.hostPath, pos: 0, readonly: res.readonly, writable,
+        append: (fdflags & FDFLAG_APPEND) !== 0, fdflags: fdFlags, base, inheriting,
+      });
       view().setUint32(openedFdPtr, fd, true);
       if (ctx.trace) ctx.trace(`path_open OK guestFd=${fd} kfd=${kfd}`);
       return WASI_ESUCCESS;
@@ -311,19 +408,66 @@ function createWasiShim(ctx) {
     }
   };
 
-  // Run a path-mutating Kernel op on a resolved, writable path.
-  const mutatePath = (dirFd, pathPtr, pathLen, fn) => {
+  // Run a Kernel op on the final entry of a resolved path in a writable tree:
+  // the directory fd must hold `right`; a final "." / ".." is `dotErrno`
+  // (that entry can't be created, removed or renamed — as on Linux). `fn`
+  // may return a WASI errno to refuse.
+  const mutatePath = (dirFd, pathPtr, pathLen, right, dotErrno, fn) => {
     const res = resolvePath(dirFd, pathPtr, pathLen);
     if (typeof res === "number") return res;
     if (res.readonly) return WASI_EACCES;
-    try { fn(res.hostPath); return WASI_ESUCCESS; } catch (err) { return toWasiErrno(err); }
+    if (lacks(res, right)) return WASI_ENOTCAPABLE;
+    if (res.dotLast && dotErrno) return typeof dotErrno === "function" ? dotErrno(res.dotLast) : dotErrno;
+    try {
+      const r = fn(res.kpath, res);
+      return typeof r === "number" ? r : WASI_ESUCCESS;
+    } catch (err) { return toWasiErrno(err); }
   };
 
-  const setTimes = (hostPath, mtim, fstFlags) => {
-    let sec = null;
-    if (fstFlags & FSTFLAG_MTIM_NOW) sec = Math.floor(Date.now() / 1000);
-    else if (fstFlags & FSTFLAG_MTIM) sec = Number(BigInt(mtim) / 1000000000n);
-    if (sec !== null) sync("fs.utimes", { path: hostPath, mtime: sec });
+  /** Is kernel path `p` inside directory fd `dir`'s tree (as written or symlink-resolved)? */
+  function insideDir(p, dir) {
+    if (dir.rootFallback) return true; // its tree is the "/" root preopen
+    const roots = [normAbs(dir.hostPath)];
+    try { roots.push(sync("fs.realpath", { path: dir.hostPath }).path); } catch { /* as written */ }
+    return roots.some((r) => r === "/" || p === r || p.startsWith(r + "/"));
+  }
+
+  // Would a symlink at `res` with `target` resolve outside the preopen it is
+  // created in? (Asked only when the guest's namespace isn't the kernel's —
+  // see sameNamespace.) An absolute target would: the kernel roots it at the
+  // VFS root. A relative one is walked from the link's directory (symlinks in
+  // that resolved) and must not climb above the preopen root. Links inside
+  // the target are taken lexically; the kernel's fs.scopes check is what
+  // resolves those (and re-aimed links) when scopes are set.
+  function escapesTree(res, target) {
+    if (target.startsWith("/")) return true;
+    const root = res.dir.root;
+    const real = (p) => { try { return sync("fs.realpath", { path: p }).path; } catch { return normAbs(p); } };
+    const linkDir = real(parentOf(res.hostPath)), rootReal = real(root);
+    const below = (p, r) => (r === "/" ? p : p === r ? "" : p.startsWith(r + "/") ? p.slice(r.length) : null);
+    const rel = below(linkDir, rootReal) ?? below(linkDir, root);
+    if (rel === null) return true;
+    let depth = rel.split("/").filter(Boolean).length;
+    for (const seg of target.split("/")) {
+      if (seg === "" || seg === ".") continue;
+      if (seg !== "..") depth++;
+      else if (--depth < 0) return true;
+    }
+    return false;
+  }
+
+  // fd_filestat_set_times / path_filestat_set_times flags → the fs.utimes
+  // request fields (null = leave that time unchanged), or WASI_EINVAL for a
+  // time given both explicitly and as "now".
+  const timesArgs = (atim, mtim, fstFlags) => {
+    if ((fstFlags & ~0xf) || ((fstFlags & FSTFLAG_ATIM) && (fstFlags & FSTFLAG_ATIM_NOW))
+      || ((fstFlags & FSTFLAG_MTIM) && (fstFlags & FSTFLAG_MTIM_NOW))) return WASI_EINVAL;
+    const now = BigInt(Date.now()) * 1000000n;
+    const pick = (set, setNow, ns) => (fstFlags & set ? u64(ns) : fstFlags & setNow ? now : null);
+    const a = pick(FSTFLAG_ATIM, FSTFLAG_ATIM_NOW, atim), m = pick(FSTFLAG_MTIM, FSTFLAG_MTIM_NOW, mtim);
+    const sec = (ns) => (ns === null ? null : Number(ns / 1000000000n));
+    const nsec = (ns) => (ns === null ? 0 : Number(ns % 1000000000n));
+    return { atime: sec(a), atimeNsec: nsec(a), mtime: sec(m), mtimeNsec: nsec(m) };
   };
 
   // poll_oneoff: clock subscriptions sleep (Atomics.wait — we're in a worker);
@@ -472,7 +616,7 @@ function createWasiShim(ctx) {
     fd_tell: (fd, ptr) => {
       const e = fds.get(fd);
       if (!e) return WASI_EBADF;
-      if (e.type !== "file") return WASI_ESPIPE;
+      if (e.type !== "file") return isStdio(e) ? WASI_ESPIPE : WASI_EISDIR;
       view().setBigUint64(ptr, BigInt(e.pos), true);
       return WASI_ESUCCESS;
     },
@@ -484,18 +628,33 @@ function createWasiShim(ctx) {
       if (isStdio(e)) ft = WASI_FILETYPE_CHARACTER_DEVICE;
       else if (e.type === "dir" || e.type === "preopen") ft = WASI_FILETYPE_DIRECTORY;
       dv.setUint8(statPtr, ft);
-      dv.setUint16(statPtr + 2, e.append ? FDFLAG_APPEND : 0, true); // fs_flags
-      dv.setBigUint64(statPtr + 8, e.readonly ? WASI_RIGHTS_RO : WASI_RIGHTS_ALL, true);
-      dv.setBigUint64(statPtr + 16, WASI_RIGHTS_ALL, true);
+      const flags = e.type === "file" ? (e.fdflags & ~FDFLAG_APPEND) | (e.append ? FDFLAG_APPEND : 0) : e.fdflags;
+      dv.setUint16(statPtr + 2, flags, true); // fs_flags
+      dv.setBigUint64(statPtr + 8, e.base, true);
+      dv.setBigUint64(statPtr + 16, e.inheriting, true);
       return WASI_ESUCCESS;
     },
     fd_fdstat_set_flags: (fd, flags) => {
       const e = fds.get(fd);
       if (!e) return WASI_EBADF;
+      // Like fcntl(F_SETFL): APPEND and NONBLOCK change; the sync flags stay
+      // as opened.
+      const changeable = FDFLAG_APPEND | FDFLAG_NONBLOCK;
+      e.fdflags = (e.fdflags & ~changeable) | (flags & changeable);
       if (e.type === "file") e.append = (flags & FDFLAG_APPEND) !== 0;
       return WASI_ESUCCESS;
     },
-    fd_fdstat_set_rights: (fd) => (fds.has(fd) ? WASI_ESUCCESS : WASI_EBADF),
+    // Rights can only be dropped (preview1): asking for one the fd doesn't
+    // hold is ENOTCAPABLE.
+    fd_fdstat_set_rights: (fd, base, inheriting) => {
+      const e = fds.get(fd);
+      if (!e) return WASI_EBADF;
+      const b = u64(base), i = u64(inheriting);
+      if ((b & ~e.base) !== 0n || (i & ~e.inheriting) !== 0n) return WASI_ENOTCAPABLE;
+      e.base = b;
+      e.inheriting = i;
+      return WASI_ESUCCESS;
+    },
     fd_prestat_get: (fd, prestatPtr) => {
       const e = fds.get(fd);
       if (!e || e.type !== "preopen") return WASI_EBADF;
@@ -507,17 +666,21 @@ function createWasiShim(ctx) {
     fd_prestat_dir_name: (fd, pathPtr, pathLen) => {
       const e = fds.get(fd);
       if (!e || e.type !== "preopen") return WASI_EBADF;
-      bytes().set(encoder.encode(e.guestPath).subarray(0, pathLen), pathPtr);
+      const name = encoder.encode(e.guestPath);
+      if (pathLen < name.length) return WASI_ENAMETOOLONG; // a truncated name would be a different path
+      bytes().set(name, pathPtr);
       return WASI_ESUCCESS;
     },
     path_open: pathOpen,
     path_filestat_get: (dirFd, flags, pathPtr, pathLen, statPtr) => {
       const res = resolvePath(dirFd, pathPtr, pathLen);
       if (typeof res === "number") return res;
-      const st = tryStat(res.hostPath, (flags & LOOKUP_SYMLINK_FOLLOW) !== 0);
-      if (!st) return WASI_ENOENT;
-      writeFilestat(view(), statPtr, st);
-      return WASI_ESUCCESS;
+      if (lacks(res, RIGHT.PATH_FILESTAT_GET)) return WASI_ENOTCAPABLE;
+      try {
+        const st = sync((flags & LOOKUP_SYMLINK_FOLLOW) ? "fs.stat" : "fs.lstat", { path: res.kpath });
+        writeFilestat(view(), statPtr, st);
+        return WASI_ESUCCESS;
+      } catch (err) { return toWasiErrno(err, WASI_ENOENT); }
     },
     fd_filestat_get: (fd, statPtr) => {
       const e = fds.get(fd);
@@ -535,32 +698,46 @@ function createWasiShim(ctx) {
       const e = fds.get(fd);
       if (!e) return WASI_EBADF;
       if (e.type !== "file") return isStdio(e) ? WASI_EINVAL : WASI_EISDIR;
-      if (e.readonly) return WASI_EBADF;
+      if (!e.writable) return WASI_EBADF; // ftruncate needs an fd open for writing
+      if (!(e.base & (RIGHT.FD_WRITE | RIGHT.FD_FILESTAT_SET_SIZE))) return WASI_ENOTCAPABLE;
       try { sync("fs.truncate", { path: e.hostPath, length: Number(size) }); return WASI_ESUCCESS; }
       catch (err) { return toWasiErrno(err); }
     },
     fd_filestat_set_times: (fd, atim, mtim, fstFlags) => {
       const e = fds.get(fd);
       if (!e) return WASI_EBADF;
+      const t = timesArgs(atim, mtim, fstFlags);
+      if (typeof t === "number") return t;
       if (isStdio(e)) return WASI_ESUCCESS;
-      if (e.readonly && e.type !== "file") return WASI_EACCES;
-      try { setTimes(e.hostPath, mtim, fstFlags); return WASI_ESUCCESS; } catch (err) { return toWasiErrno(err); }
+      if (e.readonly) return WASI_EACCES;
+      try { sync("fs.utimes", { path: e.hostPath, ...t }); return WASI_ESUCCESS; } catch (err) { return toWasiErrno(err); }
     },
-    path_filestat_set_times: (dirFd, flags, pathPtr, pathLen, atim, mtim, fstFlags) =>
-      mutatePath(dirFd, pathPtr, pathLen, (p) => setTimes(p, mtim, fstFlags)),
+    path_filestat_set_times: (dirFd, flags, pathPtr, pathLen, atim, mtim, fstFlags) => {
+      const t = timesArgs(atim, mtim, fstFlags);
+      if (typeof t === "number") return t;
+      // Without LOOKUP_SYMLINK_FOLLOW a final symlink's own times change (lutimes).
+      const nofollow = !(flags & LOOKUP_SYMLINK_FOLLOW);
+      return mutatePath(dirFd, pathPtr, pathLen, RIGHT.PATH_FILESTAT_SET_TIMES, null,
+        (p) => sync("fs.utimes", { path: p, ...t, nofollow }));
+    },
     path_create_directory: (dirFd, pathPtr, pathLen) =>
-      mutatePath(dirFd, pathPtr, pathLen, (p) => sync("fs.mkdir", { path: p, mode: 0o755 })),
+      mutatePath(dirFd, pathPtr, pathLen, RIGHT.PATH_CREATE_DIRECTORY, WASI_EEXIST,
+        (p) => sync("fs.mkdir", { path: p, mode: 0o755 })),
     path_unlink_file: (dirFd, pathPtr, pathLen) =>
-      mutatePath(dirFd, pathPtr, pathLen, (p) => sync("fs.unlink", { path: p, flags: 0 })),
+      mutatePath(dirFd, pathPtr, pathLen, RIGHT.PATH_UNLINK_FILE, WASI_EISDIR,
+        (p) => sync("fs.unlink", { path: p, flags: 0 })),
     path_remove_directory: (dirFd, pathPtr, pathLen) =>
-      mutatePath(dirFd, pathPtr, pathLen, (p) => sync("fs.unlink", { path: p, flags: AT_REMOVEDIR })),
+      mutatePath(dirFd, pathPtr, pathLen, RIGHT.PATH_REMOVE_DIRECTORY, (dot) => (dot === "." ? WASI_EINVAL : WASI_ENOTEMPTY),
+        (p) => sync("fs.unlink", { path: p, flags: AT_REMOVEDIR })),
     path_rename: (oldFd, oldPtr, oldLen, newFd, newPtr, newLen) => {
       const a = resolvePath(oldFd, oldPtr, oldLen);
       if (typeof a === "number") return a;
       const b = resolvePath(newFd, newPtr, newLen);
       if (typeof b === "number") return b;
       if (a.readonly || b.readonly) return WASI_EACCES;
-      try { sync("fs.rename", { path: a.hostPath, path2: b.hostPath }); return WASI_ESUCCESS; }
+      if (lacks(a, RIGHT.PATH_RENAME_SOURCE) || lacks(b, RIGHT.PATH_RENAME_TARGET)) return WASI_ENOTCAPABLE;
+      if (a.dotLast || b.dotLast) return WASI_EBUSY;
+      try { sync("fs.rename", { path: a.kpath, path2: b.kpath }); return WASI_ESUCCESS; }
       catch (err) { return toWasiErrno(err); }
     },
     path_link: (oldFd, oldFlags, oldPtr, oldLen, newFd, newPtr, newLen) => {
@@ -569,18 +746,35 @@ function createWasiShim(ctx) {
       const b = resolvePath(newFd, newPtr, newLen);
       if (typeof b === "number") return b;
       if (b.readonly) return WASI_EACCES;
-      try { sync("fs.link", { path: a.hostPath, path2: b.hostPath }); return WASI_ESUCCESS; }
-      catch (err) { return toWasiErrno(err); }
+      if (lacks(a, RIGHT.PATH_LINK_SOURCE) || lacks(b, RIGHT.PATH_LINK_TARGET)) return WASI_ENOTCAPABLE;
+      if (a.dotLast) return WASI_EPERM; // a directory
+      if (b.dotLast) return WASI_EEXIST;
+      try {
+        let src = a.kpath;
+        if ((oldFlags & LOOKUP_SYMLINK_FOLLOW) && sync("fs.lstat", { path: a.kpath }).isSymlink) {
+          // linkat(AT_SYMLINK_FOLLOW): link what the symlink names (ENOENT if
+          // it dangles) — which must lie inside the old directory fd's tree.
+          src = sync("fs.realpath", { path: a.kpath }).path;
+          if (!insideDir(src, a.dir)) return WASI_ENOTCAPABLE;
+        }
+        sync("fs.link", { path: src, path2: b.kpath });
+        return WASI_ESUCCESS;
+      } catch (err) { return toWasiErrno(err); }
     },
     path_symlink: (oldPtr, oldLen, dirFd, newPtr, newLen) => {
       const target = readStr(oldPtr, oldLen);
-      return mutatePath(dirFd, newPtr, newLen, (p) => sync("fs.symlink", { target, path: p }));
+      if (target.includes("\0")) return WASI_EINVAL;
+      return mutatePath(dirFd, newPtr, newLen, RIGHT.PATH_SYMLINK, WASI_EEXIST, (p, res) => {
+        if (!sameNamespace && escapesTree(res, target)) return WASI_ENOTCAPABLE;
+        sync("fs.symlink", { target, path: p });
+      });
     },
     path_readlink: (dirFd, pathPtr, pathLen, bufPtr, bufLen, bufusedPtr) => {
       const res = resolvePath(dirFd, pathPtr, pathLen);
       if (typeof res === "number") return res;
+      if (lacks(res, RIGHT.PATH_READLINK)) return WASI_ENOTCAPABLE;
       try {
-        const t = encoder.encode(sync("fs.readlink", { path: res.hostPath }).target);
+        const t = encoder.encode(sync("fs.readlink", { path: res.kpath }).target);
         const n = Math.min(t.length, bufLen);
         bytes().set(t.subarray(0, n), bufPtr);
         view().setUint32(bufusedPtr, n, true);
@@ -591,14 +785,15 @@ function createWasiShim(ctx) {
     // fd's entries as WASI dirents. The cookie is an index into a per-fd
     // snapshot (taken in ONE typed fs.readdir call, refreshed on cookie 0);
     // d_next carries the resume cookie, so a caller re-reads with a bigger
-    // buffer until bufused < buf_len. "." and ".." are emitted first.
+    // buffer until bufused < buf_len. "." and ".." are emitted first, with
+    // the inodes of the directory and its parent.
     fd_readdir: (fd, bufPtr, bufLen, cookie, bufusedPtr) => {
       const e = fds.get(fd);
       if (!e || (e.type !== "dir" && e.type !== "preopen")) return WASI_EBADF;
       if (!e._dirents || BigInt(cookie) === 0n) {
         e._dirents = [
-          { name: ".", type: WASI_FILETYPE_DIRECTORY, ino: 0 },
-          { name: "..", type: WASI_FILETYPE_DIRECTORY, ino: 0 },
+          { name: ".", type: WASI_FILETYPE_DIRECTORY, ino: tryStat(e.hostPath)?.ino ?? 0 },
+          { name: "..", type: WASI_FILETYPE_DIRECTORY, ino: tryStat(parentOf(normAbs(e.hostPath)))?.ino ?? 0 },
         ];
         let r = null;
         try { r = sync("fs.readdir", { path: e.hostPath, types: true }); } catch { r = null; }
@@ -662,7 +857,7 @@ function createWasiShim(ctx) {
     fd_allocate: (fd, offset, len) => {
       const e = fds.get(fd);
       if (!e) return WASI_EBADF;
-      if (e.type !== "file") return WASI_EBADF;
+      if (e.type !== "file" || !e.writable) return WASI_EBADF;
       const want = Number(offset) + Number(len);
       const st = tryStat(e.hostPath);
       if (st && st.size < want) { try { sync("fs.truncate", { path: e.hostPath, length: want }); } catch (err) { return toWasiErrno(err); } }
@@ -694,8 +889,19 @@ function writeFilestat(dv, ptr, st, filetype) {
   dv.setUint8(ptr + 16, filetype ?? (st.isDir ? WASI_FILETYPE_DIRECTORY : st.isSymlink ? WASI_FILETYPE_SYMBOLIC_LINK : WASI_FILETYPE_REGULAR_FILE));
   dv.setBigUint64(ptr + 24, BigInt(st.nlink ?? 1), true); // nlink
   dv.setBigUint64(ptr + 32, BigInt(st.size ?? 0), true); // size
-  const t = BigInt(Math.round((st.mtime ?? 0) * 1e9));
-  dv.setBigUint64(ptr + 40, t, true); dv.setBigUint64(ptr + 48, t, true); dv.setBigUint64(ptr + 56, t, true);
+  // atim, mtim, ctim (ns). The kernel's stat gives seconds + sub-second ns;
+  // MemFS keeps no ctime (it reads as the mtime).
+  const mtim = nsTime(st.mtime, st.mtimeNsec);
+  dv.setBigUint64(ptr + 40, st.atime != null ? nsTime(st.atime, st.atimeNsec) : mtim, true);
+  dv.setBigUint64(ptr + 48, mtim, true);
+  dv.setBigUint64(ptr + 56, mtim, true);
+}
+
+/** seconds (possibly fractional) + ns part → u64 ns since the epoch. */
+function nsTime(sec, nsec) {
+  if (!Number.isFinite(sec)) return 0n;
+  if (!Number.isInteger(sec)) return BigInt.asUintN(64, BigInt(Math.round(sec * 1e9)));
+  return BigInt.asUintN(64, BigInt(sec) * 1000000000n + BigInt(nsec ?? 0));
 }
 
 function concat(chunks) {
