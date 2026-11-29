@@ -19,6 +19,8 @@ faster tiers are validated against.
 | [Host API](host-api.md) | The RISC-V runner's WASM imports/exports and the FS_PENDING request/response protocol |
 | [Virtual Server](virtual-server.md) | Injecting browser HTTP requests into in-guest Node servers for the preview iframe |
 | [Build Guide](build.md) | Build targets, feature flags, WASM memory config, and the test suite |
+| [Testing](testing.md) | The test layers, their known-gap registries, fuzzing, coverage ratchets |
+| [Browser support](browser-support.md) | COOP/COEP requirements, behavior without isolation, the tested browser matrix |
 
 ## Quick orientation
 

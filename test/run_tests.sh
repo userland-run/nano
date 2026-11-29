@@ -210,6 +210,8 @@ if [ -f "$NODERT_DIR/vendor/node-lib/index.json" ]; then
     run_suite "WASI shim syscalls" node "$PROJECT_ROOT/runners/wasm/test/wasi-syscalls.mjs"
     # Seeded fuzz smoke of the untrusted-input parsers (nightly CI: 50x, new seed).
     run_suite "fuzz smoke (JS parsers)" node "$PROJECT_ROOT/test/fuzz/fuzz-smoke.mjs"
+    # The emulator itself under random code / ELFs / syscall arguments (needs the wasm).
+    run_suite "fuzz smoke (emulator)" node "$PROJECT_ROOT/test/fuzz/vm-fuzz.mjs"
     # Real BusyBox sh exec()s a wasm-app: blocking, bridged stdio (pipes/redirects), exit status
     run_suite "shell → wasm-app execve bridge" node "$PROJECT_ROOT/runners/wasm/test/execve-bridge.mjs"
     # apps/core image + metadata tools on wasm32-wasip1 (catalog wasm-apps)

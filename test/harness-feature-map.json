@@ -321,6 +321,12 @@
     "kernel/test_memfs_diff": [
       "kernel.vfs.link",
       "kernel.vfs.mounts"
+    ],
+    "fuzz smoke (emulator)": [
+      "emulator.cpu.decode-rv64",
+      "emulator.cpu.decode-rvc",
+      "emulator.elf.load",
+      "emulator.mem.bounds"
     ]
   },
   "unmapped": {

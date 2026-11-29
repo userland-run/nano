@@ -16,31 +16,11 @@
 
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
+import { rng, caseSeed } from "./rng.mjs";
 
 const SCALE = Number(process.env.FUZZ_SCALE ?? 1);
 const HANG_MS = 10_000;
 
-/** mulberry32: a tiny seeded PRNG; case i of seed s is independent of others. */
-function rng(seed) {
-  let a = seed >>> 0;
-  const next = () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const r = {
-    next,
-    int: (n) => Math.floor(next() * n),
-    pick: (xs) => xs[Math.floor(next() * xs.length)],
-    bytes: (n) => { const b = new Uint8Array(n); for (let i = 0; i < n; i++) b[i] = (next() * 256) | 0; return b; },
-    // Values that find bugs: boundaries, sign flips, huge lengths.
-    u32: () => r.pick([0, 1, 2, 7, 8, 255, 4095, 4096, 65535, 65536, 0x7fffffff, 0x80000000, 0xfffffff8, 0xffffffff, (next() * 2 ** 32) >>> 0]),
-  };
-  return r;
-}
-const caseSeed = (seed, i) => (Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(i + 1, 0xc2b2ae35)) >>> 0;
 
 // ---------- targets: each is async (r) => void; must throw only Errors ----------
 
