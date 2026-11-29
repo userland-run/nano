@@ -16,10 +16,11 @@ int main(void) {
   i64 me = sc0(NR_getpid);
   B("getpid > 0", me > 0);
   B("getppid >= 0", sc0(NR_getppid) >= 0);
-  T("getuid", sc0(NR_getuid));
-  T("geteuid", sc0(NR_geteuid));
-  T("getgid", sc0(NR_getgid));
-  T("getegid", sc0(NR_getegid));
+  // Ids depend on who runs the oracle (root in Docker, uid 1001 on CI): only
+  // compare their relations, never their values.
+  B("getuid == geteuid", sc0(NR_getuid) == sc0(NR_geteuid));
+  B("getgid == getegid", sc0(NR_getgid) == sc0(NR_getegid));
+  B("getuid >= 0", sc0(NR_getuid) >= 0);
   i64 old = sc1(NR_umask, 022);
   T("umask returns previous", sc1(NR_umask, old));
 
