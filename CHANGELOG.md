@@ -17,7 +17,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   install smoke test.
 - wasm ABI handshake: `vm_abi_version()` (ABI 1) and `vm_version_ptr/len`. The host refuses a
   mismatched `nano.wasm`. Every struct offset comes from `vm-layout.generated.mjs`, which is
-  generated from `types.rs`.
+  generated from `types.rs`. It is published as `@userland-run/nano/layout` and as the release
+  asset `vm-layout.mjs`.
 - POSIX signals: real `rt_sigframe`/`ucontext`, `sa_mask`, `SA_NODEFER`, `SA_RESETHAND`,
   `SA_ONSTACK`, `SA_RESTART`, `sigaltstack`, `rt_sigsuspend`, `rt_sigtimedwait`,
   `setitimer`/`alarm`, SIGCHLD on child exit, SIGPIPE, and handlers for SIGSEGV, SIGILL and

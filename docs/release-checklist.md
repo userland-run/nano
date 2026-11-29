@@ -37,7 +37,8 @@ published under npm's `next` dist-tag.
   version's section (`node tools/version.mjs check --tag`).
 - Assets:
   - `nano.min.wasm`, `nano.trace.wasm`, `nano.busybox.wasm`, `boa.wasm`
-  - `nano-syscalls.json`
+  - `nano-syscalls.json`, and `vm-layout.mjs` (the Vm struct offsets, for tools that drive
+    `nano.wasm` directly, such as the catalog's conformance runner)
   - the npm tarball `userland-run-nano-<v>.tgz`
   - CycloneDX SBOMs (`nano.cdx.json`, `boa.cdx.json`, `npm.cdx.json`)
   - `busybox-1.36.1-source.tar.gz`: the GPL corresponding source of the embedded BusyBox

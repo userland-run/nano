@@ -7,6 +7,7 @@
 # way locally and in .github/workflows/release.yml:
 #   nano.min.wasm, nano.trace.wasm, nano.busybox.wasm, boa.wasm  runtimes
 #   nano-syscalls.json                                           syscall manifest
+#   vm-layout.mjs                                                Vm struct offsets (ABI)
 #   userland-run-nano-<v>.tgz                                    the npm package
 #   nano.cdx.json, boa.cdx.json, npm.cdx.json                    CycloneDX SBOMs
 #   busybox-<v>-source.tar.gz                                    BusyBox (GPL-2.0) source
@@ -25,6 +26,8 @@ for f in nano.min.wasm nano.trace.wasm nano.busybox.wasm boa.wasm; do
   cp "wasm/$f" "$OUT/$f"
 done
 node tools/gen-syscalls-json.mjs > "$OUT/nano-syscalls.json"
+# The Vm struct layout (ABI) for tools that drive nano.wasm directly.
+cp runners/riscv/host/vm-layout.generated.mjs "$OUT/vm-layout.mjs"
 
 # The npm package ships the slim release runtime as wasm/nano.wasm and the
 # manifest generated above; types are generated from the JSDoc. A local

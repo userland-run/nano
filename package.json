@@ -36,6 +36,10 @@
       "types": "./types/runners/boa/host/boa.d.mts",
       "default": "./runners/boa/host/boa.mjs"
     },
+    "./layout": {
+      "types": "./types/runners/riscv/host/vm-layout.generated.d.mts",
+      "default": "./runners/riscv/host/vm-layout.generated.mjs"
+    },
     "./wasm/nano.wasm": "./wasm/nano.wasm",
     "./wasm/boa.wasm": "./wasm/boa.wasm",
     "./wasm/nano-syscalls.json": "./wasm/nano-syscalls.json",
