@@ -24,6 +24,7 @@ faster tiers are validated against.
 | [Trust model](trust-model.md) | What each tier enforces (and doesn't): emulator, nodert, wasm, Boa; which to use for untrusted code |
 | [Stability](stability.md) | The semver surface: host API, wasm ABI, bus IDL, syscall manifest; deprecations; supported environments |
 | [Release checklist](release-checklist.md) | Cutting a release: version, tag, what the release workflow checks and ships |
+| [Concurrency](concurrency.md) | WS-4: serialized fork today, the fork-as-instance spike (~7 ms per fork), the Stage A design |
 
 ## Quick orientation
 
