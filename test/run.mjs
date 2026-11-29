@@ -282,7 +282,12 @@ memfs.createFile("/proc/cpuinfo", [
   "mmu\t\t: sv39",
   ""
 ].join("\n"));
-memfs.createFile("/proc/version_signature", "NanoVM 1.0\n");
+{
+  let v = "unknown";
+  try { v = new TextDecoder().decode(new Uint8Array(memory.buffer, X.vm_version_ptr(), X.vm_version_len()).slice()); } catch {}
+  memfs.createFile("/proc/version_signature", `NanoVM ${v}\n`);
+  memfs.createFile("/proc/version", `Linux version 6.1.0 (nanovm) #1 NanoVM ${v}\n`);
+}
 memfs.createFile("/proc/self/cgroup", "0::/\n");
 // /proc/self/statm: size resident shared text lib data dt (values in pages)
 const totalPages = Math.floor(RAM_SIZE / 4096);

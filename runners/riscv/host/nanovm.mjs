@@ -411,7 +411,10 @@ class NanoVM {
     m.createFile("/proc/cpuinfo", [
       "processor\t: 0", "hart\t\t: 0", "isa\t\t: rv64imafdc_zicsr_zifencei_zba_zbb_zbs_zicond", "mmu\t\t: sv39", ""
     ].join("\n"));
-    m.createFile("/proc/version_signature", "NanoVM 1.0\n");
+    // The build's version (vm_version_ptr), as uname's version field reports it.
+    const version = nanoWasmVersion(this._exports, this._memory) ?? "unknown";
+    m.createFile("/proc/version_signature", `NanoVM ${version}\n`);
+    m.createFile("/proc/version", `Linux version 6.1.0 (nanovm) #1 NanoVM ${version}\n`);
     m.createFile("/proc/self/cgroup", "0::/\n");
     const totalPages = Math.floor(ramSize / 4096);
     const usedPages = Math.floor(totalPages * 0.3);

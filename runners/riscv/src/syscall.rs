@@ -2620,7 +2620,7 @@ unsafe fn sys_uname(vm: &mut Vm, buf: u64) -> i64 {
     // release
     mem::write_bytes(vm.ram_base, buf + 130, b"6.1.0\0");
     // version
-    mem::write_bytes(vm.ram_base, buf + 195, b"#1 NanoVM\0");
+    mem::write_bytes(vm.ram_base, buf + 195, concat!("#1 NanoVM ", env!("CARGO_PKG_VERSION"), "\0").as_bytes());
     // machine
     mem::write_bytes(vm.ram_base, buf + 260, b"riscv64\0");
     // domainname
