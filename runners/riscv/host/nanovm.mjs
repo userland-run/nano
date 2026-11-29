@@ -348,7 +348,7 @@ class NanoVM {
     m.createDir("/proc/self");
     m.createSymlink("/proc/self/exe", "/bin/busybox");
     m.createFile("/proc/cpuinfo", [
-      "processor\t: 0", "hart\t\t: 0", "isa\t\t: rv64imafdc", "mmu\t\t: sv39", ""
+      "processor\t: 0", "hart\t\t: 0", "isa\t\t: rv64imafdc_zicsr_zifencei_zba_zbb_zbs_zicond", "mmu\t\t: sv39", ""
     ].join("\n"));
     m.createFile("/proc/version_signature", "NanoVM 1.0\n");
     m.createFile("/proc/self/cgroup", "0::/\n");
@@ -2311,6 +2311,19 @@ class NanoVM {
     const envp = this._readGuestStrArray(envpPtr);
     if (typeof argv === "number") return fail(argv);
     if (typeof envp === "number") return fail(envp);
+    // Hand the exec to another tier's delegate: the request stays FS_PENDING
+    // and the run loop completes it (see the routing seam below).
+    const execForeign = (delegate, av) => {
+      this._pendingExec = {
+        delegate,
+        argv: av,
+        env: Object.fromEntries(envp.map((e) => {
+          const i = e.indexOf("=");
+          return i > 0 ? [e.slice(0, i), e.slice(i + 1)] : [e, ""];
+        })),
+        cwd: this._readCwd(),
+      };
+    };
 
     // Kernel routing seam (spec §14.2): consult the spawn routing table
     // BEFORE the VM-side resolution. A program pinned to a non-vm tier with a
@@ -2324,31 +2337,40 @@ class NanoVM {
     {
       const av = argv.length ? argv : [execPath];
       const delegate = this._routeForeign(av);
-      if (delegate) {
-        this._pendingExec = {
-          delegate,
-          argv: av,
-          env: Object.fromEntries(envp.map((e) => {
-            const i = e.indexOf("=");
-            return i > 0 ? [e.slice(0, i), e.slice(i + 1)] : [e, ""];
-          })),
-          cwd: this._readCwd(),
-        };
-        return; // leave FS_PENDING — the run loop completes it
-      }
+      if (delegate) return execForeign(delegate, av);
     }
 
     // Resolve the target in the guest VFS (following symlinks).
-    const target = this._memfs.resolve(execPath, true);
-    if (!target || !target.isFile) {
-      this._setA0(dv, -2); // ENOENT
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
-      return;
-    }
-    if (!(target.mode & 0o111)) {
-      this._setA0(dv, -13); // EACCES — present but not executable
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
-      return;
+    let target = this._memfs.resolve(execPath, true);
+    if (!target || !target.isFile) return fail(-2); // ENOENT
+    if (!(target.mode & 0o111)) return fail(-13); // EACCES — present but not executable
+
+    // `#!` scripts (Linux binfmt_script): the first line (≤ 255 bytes) names
+    // the interpreter and at most one argument; the interpreter runs with
+    // [interp, arg?, script, argv[1..]]. Interpreters may be scripts too, up
+    // to 4 levels (then ELOOP).
+    for (let depth = 0; target.data && target.data[0] === 0x23 && target.data[1] === 0x21; depth++) {
+      if (depth >= 4) return fail(-40); // ELOOP
+      const head = target.data.subarray(2, Math.min(target.data.length, 256));
+      let nl = head.indexOf(0x0a);
+      if (nl < 0) nl = head.length;
+      const line = new TextDecoder().decode(head.subarray(0, nl)).replace(/^[ \t]+|[ \t\r]+$/g, "");
+      const sp = line.search(/[ \t]/);
+      const interp = sp < 0 ? line : line.slice(0, sp);
+      const optArg = sp < 0 ? "" : line.slice(sp).replace(/^[ \t]+/, "");
+      if (!interp) return fail(-8); // ENOEXEC: "#!" with no interpreter
+      const scriptArg = execPath;
+      const interpPath = this._resolvePath(interp, AT_FDCWD);
+      if (typeof interpPath === "number") return fail(interpPath);
+      const it = this._memfs.resolve(interpPath, true);
+      if (!it || !it.isFile) return fail(-2);
+      if (!(it.mode & 0o111)) return fail(-13);
+      argv.splice(0, argv.length ? 1 : 0, interp, ...(optArg ? [optArg] : []), scriptArg);
+      execPath = interpPath;
+      target = it;
+      // The interpreter may be pinned to another tier (e.g. a wasm-app).
+      const routed = this._routeForeign(argv);
+      if (routed) return execForeign(routed, argv);
     }
 
     // Applet symlinks (and busybox itself) run the bundled busybox image, which

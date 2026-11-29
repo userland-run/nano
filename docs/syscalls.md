@@ -76,7 +76,7 @@ Syscalls are handled in two ways:
 | 96 | set_tid_address | Sets clear_child_tid pointer |
 | 98 | futex | FUTEX_WAIT, FUTEX_WAKE — cooperative thread switching |
 | 124 | sched_yield | Yields to another runnable thread |
-| 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers) |
+| 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers); `#!` scripts run their interpreter (one optional argument, up to 4 nested, then ELOOP) |
 | 260 | wait4 | Reaps a serialized-fork child (exit status; WIFSIGNALED for signal deaths) |
 | 153 | times | Process times |
 | 99 | set_robust_list | Accepted (returns 0) |

@@ -434,6 +434,31 @@ await test("forked children have their own pid; a signal to a suspended parent a
   assertEqual(code, 0, "script exit code");
 });
 
+await test("execve runs #! scripts: interpreter + one argument, nested interpreters, ELOOP", async () => {
+  // execve used to refuse scripts (ENOEXEC); ash then ran them as plain shell
+  // scripts itself — ignoring `#!/bin/sh -e`, and treating a script whose
+  // interpreter is another script as a comment.
+  vm.addFile("/tmp/args.sh", "#!/bin/sh\necho \"0=$0 1=$1\"\n", 0o755);
+  vm.addFile("/tmp/strict.sh", "#!/bin/sh -e\nfalse\necho not-reached\n", 0o755);
+  vm.addFile("/tmp/interp.sh", "#!/bin/sh\necho \"interp got $1\"\n", 0o755);
+  vm.addFile("/tmp/uses-interp", "#!/tmp/interp.sh\nignored\n", 0o755);
+  vm.addFile("/tmp/loop.sh", "#!/tmp/loop.sh\n", 0o755);
+  vm.addFile("/tmp/nointerp.sh", "#!/nope/missing\n", 0o755);
+  const { out } = await sh([
+    "/tmp/args.sh hello",
+    "/tmp/strict.sh; echo strict-rc-$?",
+    "/tmp/uses-interp",
+    "/tmp/loop.sh 2>&1; echo loop-rc-$?",
+    "/tmp/nointerp.sh 2>/dev/null; echo missing-rc-$?",
+  ].join("\n"));
+  assert(out.includes("0=/tmp/args.sh 1=hello\n"), `argv is [interp, script, args] (out=${JSON.stringify(out)})`);
+  assert(!out.includes("not-reached") && out.includes("strict-rc-1\n"), `the interpreter's argument (-e) is passed`);
+  assert(out.includes("interp got /tmp/uses-interp\n"), `an interpreter that is itself a script runs`);
+  // ash reports ELOOP as "Symbolic link loop" and exits 127 for it (as on Linux).
+  assert(/Symbolic link loop\nloop-rc-127\n/.test(out), `a self-referencing interpreter is ELOOP (out=${JSON.stringify(out)})`);
+  assert(out.includes("missing-rc-127\n"), `a missing interpreter is ENOENT (127)`);
+});
+
 await test("rename of a directory into its own subtree is EINVAL", async () => {
   const { out } = await sh("mkdir -p /tmp/r/s; mv /tmp/r /tmp/r/s/inner 2>/dev/null; echo rc=$?");
   assert(/rc=[1-9]/.test(out), `mv into own subtree fails (out=${JSON.stringify(out)})`);
