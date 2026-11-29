@@ -30,6 +30,12 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
 
 // Max file descriptors
+/// Version of the host ↔ wasm ABI: the Vm struct layout (generated into
+/// runners/riscv/host/vm-layout.generated.mjs), the FS_PENDING protocol, and
+/// the import/export set. Bump on any incompatible change; the host refuses a
+/// wasm whose `vm_abi_version()` differs from the one it was generated for.
+pub const VM_ABI_VERSION: u32 = 1;
+
 pub const MAX_FDS: usize = 64;
 
 // Thread FS request offset within VM struct
@@ -298,5 +304,70 @@ impl Vm {
         self.pid = 1;
         self.ppid = 0;
         self.run_status = STATUS_RUNNING;
+    }
+}
+
+
+// --- generated JS layout (v1.0 WS-6) ---------------------------------------
+// `cargo test --lib vm_layout` checks runners/riscv/host/vm-layout.generated.mjs
+// against these offsets; `NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout`
+// rewrites it. The hosts import every Vm / FsRequest / FdEntry offset from that
+// file instead of hard-coding numbers.
+#[cfg(test)]
+mod layout_gen {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    macro_rules! fields {
+        ($t:ty; $($f:ident),* $(,)?) => { vec![$((stringify!($f), offset_of!($t, $f))),*] };
+    }
+
+    fn table(name: &str, size: usize, fields: Vec<(&str, usize)>) -> String {
+        let mut out = format!("export const {name} = Object.freeze({{\n  size: {size},\n");
+        for (f, o) in fields {
+            out.push_str(&format!("  {f}: {o},\n"));
+        }
+        out.push_str("});\n");
+        out
+    }
+
+    pub fn render() -> String {
+        let mut js = String::from(
+            "// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL\n\
+             // GENERATED from runners/riscv/src/types.rs by\n\
+             //   NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout\n\
+             // Do not edit; CI fails if it drifts from the Rust layout.\n\n",
+        );
+        js.push_str(&format!("export const VM_ABI_VERSION = {VM_ABI_VERSION};\n"));
+        js.push_str(&format!("export const VM_STRUCT_SIZE = {};\n", size_of::<Vm>()));
+        js.push_str(&format!("export const MAX_FDS = {MAX_FDS};\n\n"));
+        js.push_str(&table("VM", size_of::<Vm>(), fields!(Vm;
+            x, pc, f, fcsr, status, exit_code, insn_budget, fault_pc, fault_addr,
+            brk_start, brk_current, pid, ppid, stack_limit, fd_table, fd_count, fd_configs,
+            fs_request, fs_response, mmap_next_addr, sig_mask, sig_pending,
+            sigaltstack_sp, sigaltstack_size, sigaltstack_flags, tls_base, clear_child_tid,
+            parent_vm, thread_count, pipe_read_fd, pipe_write_fd, eventfd_val, shared_efd,
+            thread_tids, thread_ctids, tty_enabled, ws_row, ws_col, c_iflag, c_oflag, c_cflag,
+            c_lflag, c_cc, c_line, cwd, tid, term_sig, page0_unmapped, run_status,
+            ram_base, ram_size, heap_ptr, thread_area,
+        )));
+        js.push('\n');
+        js.push_str(&table("FD_ENTRY", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, offset, flags, fd_flags)));
+        js.push('\n');
+        js.push_str(&table("FS_REQUEST", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len, path, path2)));
+        js.push('\n');
+        js.push_str(&table("FS_RESPONSE", size_of::<FsResponse>(), fields!(FsResponse; result, error, data_len)));
+        js
+    }
+
+    #[test]
+    fn vm_layout_generated_js_is_current() {
+        let want = render();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/runners/riscv/host/vm-layout.generated.mjs");
+        if std::env::var_os("NANO_UPDATE_LAYOUT").is_some() {
+            std::fs::write(path, &want).expect("write vm-layout.generated.mjs");
+        }
+        let have = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(have == want, "runners/riscv/host/vm-layout.generated.mjs is stale: run NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout");
     }
 }

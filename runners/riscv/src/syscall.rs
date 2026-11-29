@@ -267,7 +267,7 @@ static mut EVENTFD_FREE: u32 = 0;
 static mut PIPE_NEXT_ID: i32 = 1;
 
 // ============================================================
-// Timerfd state — stores expiry time in ms (from emscripten_date_now)
+// Timerfd state — stores expiry time in ms (from host_now_ms)
 // ============================================================
 
 const MAX_TIMERFDS: usize = 16;
@@ -651,7 +651,7 @@ pub unsafe fn check_timers(vm: &mut Vm) {
     if ITIMER_DEADLINE <= 0.0 {
         return;
     }
-    let now = host::emscripten_date_now();
+    let now = host::host_now_ms();
     if now < ITIMER_DEADLINE {
         return;
     }
@@ -791,7 +791,7 @@ unsafe fn sys_rt_sigtimedwait(vm: &mut Vm, set: u64, info: u64, timeout: u64, si
         if s == 0 && ns == 0 {
             return EAGAIN;
         }
-        SIGWAIT_UNTIL_MS = host::emscripten_date_now() + s as f64 * 1000.0 + ns as f64 / 1e6;
+        SIGWAIT_UNTIL_MS = host::host_now_ms() + s as f64 * 1000.0 + ns as f64 / 1e6;
     }
     vm.fs_request.syscall_nr = SYS_RT_SIGTIMEDWAIT as i32;
     vm.status = STATUS_FS_PENDING;
@@ -802,7 +802,7 @@ unsafe fn sys_rt_sigtimedwait(vm: &mut Vm, set: u64, info: u64, timeout: u64, si
 /// SIGALRM (alarm(3) is built on it). ITIMER_VIRTUAL/PROF are accepted but
 /// never fire (no CPU-time clock).
 unsafe fn write_itimer(vm: &mut Vm, at: u64) {
-    let now = host::emscripten_date_now();
+    let now = host::host_now_ms();
     let left = if ITIMER_DEADLINE > 0.0 { (ITIMER_DEADLINE - now).max(0.001) } else { 0.0 };
     let tv = |ms: f64| ((ms / 1000.0) as u64, ((ms % 1000.0) * 1000.0) as u64);
     let (is, iu) = tv(ITIMER_INTERVAL);
@@ -837,7 +837,7 @@ unsafe fn sys_setitimer(vm: &mut Vm, which: i32, new: u64, old: u64) -> i64 {
     if new != 0 {
         let value = vs as f64 * 1000.0 + vu as f64 / 1000.0;
         ITIMER_INTERVAL = is as f64 * 1000.0 + iu as f64 / 1000.0;
-        ITIMER_DEADLINE = if value > 0.0 { host::emscripten_date_now() + value } else { 0.0 };
+        ITIMER_DEADLINE = if value > 0.0 { host::host_now_ms() + value } else { 0.0 };
     }
     0
 }
@@ -2533,7 +2533,7 @@ unsafe fn sys_getcwd(vm: &mut Vm, buf: u64, size: u32) -> i64 {
 }
 
 unsafe fn sys_clock_gettime(vm: &mut Vm, _clk_id: i32, tp: u64) -> i64 {
-    let ms = host::emscripten_date_now();
+    let ms = host::host_now_ms();
     let secs = (ms / 1000.0) as i64;
     let nsecs = ((ms % 1000.0) * 1_000_000.0) as i64;
     mem::write_u64(vm.ram_base, tp, secs as u64);
@@ -2564,7 +2564,7 @@ unsafe fn sys_nanosleep(vm: &mut Vm, req: u64, rem: u64) -> i64 {
         return EINVAL;
     }
     let ms = secs as f64 * 1000.0 + nsecs as f64 / 1e6;
-    sleep_park(vm, host::emscripten_date_now() + ms, rem, SYS_NANOSLEEP)
+    sleep_park(vm, host::host_now_ms() + ms, rem, SYS_NANOSLEEP)
 }
 
 /// clock_nanosleep(clockid, flags, req, rem): REALTIME / MONOTONIC / BOOTTIME
@@ -2583,7 +2583,7 @@ unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: 
     }
     let ms = secs as f64 * 1000.0 + nsecs as f64 / 1e6;
     let abs = flags & 1 != 0;
-    let deadline = if abs { ms } else { host::emscripten_date_now() + ms };
+    let deadline = if abs { ms } else { host::host_now_ms() + ms };
     // rem is only written for relative sleeps.
     sleep_park(vm, deadline, if abs { 0 } else { rem }, SYS_CLOCK_NANOSLEEP)
 }
@@ -2593,7 +2593,7 @@ unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: 
 /// of a node process); otherwise the VM parks and the host retries via
 /// vm_io_retry until the deadline. A signal interrupts with EINTR (+ rem).
 unsafe fn sleep_park(vm: &mut Vm, deadline: f64, rem: u64, nr: u64) -> i64 {
-    if deadline <= host::emscripten_date_now() {
+    if deadline <= host::host_now_ms() {
         return 0;
     }
     if find_runnable(vm, vm._tid_extra as usize, false) >= 0 {
@@ -2847,7 +2847,7 @@ unsafe fn has_epoll_events(vm: &Vm) -> bool {
                 let tfd_slot = vm.fd_table[fd as usize].host_fd as usize;
                 if wanted & EPOLLIN != 0 && tfd_slot < MAX_TIMERFDS {
                     let expiry = TIMERFD_EXPIRY_MS[tfd_slot];
-                    if expiry > 0.0 && host::emscripten_date_now() >= expiry {
+                    if expiry > 0.0 && host::host_now_ms() >= expiry {
                         return true;
                     }
                 }
@@ -3406,7 +3406,7 @@ unsafe fn timerfd_try_read(vm: &mut Vm, fd: i32, buf: u64) -> i64 {
     }
     let expiry = TIMERFD_EXPIRY_MS[slot];
     if expiry > 0.0 {
-        let now = host::emscripten_date_now();
+        let now = host::host_now_ms();
         if now >= expiry {
             mem::write_u64(vm.ram_base, buf, 1);
             let interval = TIMERFD_INTERVAL_MS[slot];
@@ -3451,7 +3451,7 @@ unsafe fn fd_readiness(vm: &Vm, fd: i32) -> u32 {
         FD_TYPE_TIMERFD => {
             let slot = e.host_fd as usize;
             if slot < MAX_TIMERFDS && TIMERFD_EXPIRY_MS[slot] > 0.0
-                && host::emscripten_date_now() >= TIMERFD_EXPIRY_MS[slot]
+                && host::host_now_ms() >= TIMERFD_EXPIRY_MS[slot]
             {
                 EPOLLIN
             } else {
@@ -3573,7 +3573,7 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
     // rt_sigtimedwait takes a signal in its set without delivering it.
     if nr == SYS_RT_SIGTIMEDWAIT {
         let got = sigwait_take(vm);
-        if got != 0 || host::emscripten_date_now() >= SIGWAIT_UNTIL_MS {
+        if got != 0 || host::host_now_ms() >= SIGWAIT_UNTIL_MS {
             vm.x[10] = (if got != 0 { got } else { EAGAIN }) as u64;
             vm.status = STATUS_OK;
             return 1;
@@ -3594,7 +3594,7 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
             return 1;
         }
         if (nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP) && SLEEP_REM != 0 {
-            let left = (SLEEP_UNTIL_MS - host::emscripten_date_now()).max(0.0);
+            let left = (SLEEP_UNTIL_MS - host::host_now_ms()).max(0.0);
             mem::write_u64(vm.ram_base, SLEEP_REM, (left / 1000.0) as u64);
             mem::write_u64(vm.ram_base, SLEEP_REM + 8, ((left % 1000.0) * 1e6) as u64);
         }
@@ -3627,7 +3627,7 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
         // Still waiting for a signal (the paths above complete these).
         SYS_RT_SIGSUSPEND | SYS_RT_SIGTIMEDWAIT => 0,
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
-            if host::emscripten_date_now() < SLEEP_UNTIL_MS {
+            if host::host_now_ms() < SLEEP_UNTIL_MS {
                 return 0;
             }
             vm.x[10] = 0;
@@ -3916,7 +3916,7 @@ unsafe fn sys_sysinfo(vm: &mut Vm, info: u64) -> i64 {
     // Zero the struct (112 bytes)
     mem::zero_mem(vm.ram_base, info, 112);
     // uptime
-    let ms = host::emscripten_date_now();
+    let ms = host::host_now_ms();
     let uptime = (ms / 1000.0) as u64;
     mem::write_u64(vm.ram_base, info, uptime);
     // totalram - report actual RAM size
@@ -3990,7 +3990,7 @@ unsafe fn sys_timerfd_settime(
         TIMERFD_EXPIRY_MS[tfd_slot] = value_ms;
     } else {
         // Relative: expiry = now + value
-        let now = host::emscripten_date_now();
+        let now = host::host_now_ms();
         TIMERFD_EXPIRY_MS[tfd_slot] = now + value_ms;
     }
 

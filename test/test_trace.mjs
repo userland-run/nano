@@ -53,6 +53,7 @@ async function runOnce(wasmPath) {
       host_random_fill() {},                       // leave zeros: deterministic
       host_pipe_state() { return (1 << 24) | (1 << 25); },
       emscripten_date_now() { return 0; },          // frozen clock
+      host_now_ms() { return Date.now(); },
       console_write() { /* swallow guest stdout/stderr */ },
     },
   };

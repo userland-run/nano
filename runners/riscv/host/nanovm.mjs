@@ -17,13 +17,16 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { randomFill } from "./random.mjs";
 import { checkElf, elfInterp, elfIsDyn } from "./elf-check.mjs";
 import { applyUtimens } from "./utimens.mjs";
+import { VM, FD_ENTRY, FS_REQUEST, VM_STRUCT_SIZE as LAYOUT_STRUCT_SIZE, VM_ABI_VERSION } from "./vm-layout.generated.mjs";
+/** Byte offset of guest register x<n> in the Vm struct. */
+const REG = (n) => VM.x + n * 8;
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
 // ============================================================
 // VM struct constants (must match src/types.rs)
 // ============================================================
 
-const VM_STRUCT_SIZE = 12680;
+const VM_STRUCT_SIZE = LAYOUT_STRUCT_SIZE; // from types.rs (vm-layout.generated.mjs)
 
 // FD types
 const FD_TYPE_NONE    = 0;
@@ -48,8 +51,8 @@ const AT_FDCWD   = -100;
 const AT_EMPTY_PATH = 0x1000;
 
 // VM struct offsets
-const FD_TABLE_OFF  = 600;
-const FD_ENTRY_SIZE = 24;
+const FD_TABLE_OFF  = VM.fd_table;
+const FD_ENTRY_SIZE = FD_ENTRY.size;
 const MAX_FDS       = 64;
 
 // Syscall-coverage ledger (test infrastructure). Under Node, with a `trace`
@@ -63,6 +66,39 @@ const SC_LEDGER = (() => {
   const seen = new Set();
   return (nr) => { if (!seen.has(nr)) { seen.add(nr); fs.appendFileSync(path, nr + "\n"); } };
 })();
+
+/**
+ * The host ↔ wasm handshake (v1.0 WS-6): this host was generated for
+ * VM_ABI_VERSION and the Vm struct in vm-layout.generated.mjs. A wasm built
+ * for another ABI, or with a different struct, is refused with a message that
+ * says which; a pre-handshake wasm (no vm_abi_version export) is accepted
+ * with a warning — its layout is unchanged.
+ */
+let warnedLegacyAbi = false;
+export function nanoWasmVersion(X, memory) {
+  try { return new TextDecoder().decode(new Uint8Array(memory.buffer, X.vm_version_ptr(), X.vm_version_len()).slice()); } catch { return null; }
+}
+function checkAbi(X, memory) {
+  const version = () => {
+    if (!X.vm_version_ptr || !X.vm_version_len || !memory) return "?";
+    try { return new TextDecoder().decode(new Uint8Array(memory.buffer, X.vm_version_ptr(), X.vm_version_len()).slice()); } catch { return "?"; }
+  };
+  if (typeof X.vm_abi_version === "function") {
+    const abi = X.vm_abi_version();
+    if (abi !== VM_ABI_VERSION) {
+      throw new Error(`nano.wasm ${version()} speaks ABI ${abi}; this host speaks ABI ${VM_ABI_VERSION} — use matching nano.wasm and host versions`);
+    }
+  } else if (!warnedLegacyAbi) {
+    warnedLegacyAbi = true;
+    console.warn(`NanoVM: this nano.wasm predates the ABI handshake (host ABI ${VM_ABI_VERSION}); upgrade it`);
+  }
+  if (typeof X.vm_struct_size === "function" && X.vm_struct_size() !== VM_STRUCT_SIZE) {
+    throw new Error(`nano.wasm has a ${X.vm_struct_size()}-byte Vm struct; this host expects ${VM_STRUCT_SIZE} — mismatched builds`);
+  }
+}
+
+/** vm_status, or the pre-ABI-1 debug_status alias. */
+const vmStatus = (X, vmPtr) => (X.vm_status ?? X.debug_status)(vmPtr);
 
 /** Linux signal numbers by name (without the SIG prefix). */
 const SIGNAL_NUMBERS = {
@@ -122,7 +158,7 @@ const SYS_NANOSLEEP  = 101;
 const SYS_KILL       = 129;
 const SYS_RT_SIGSUSPEND = 133;
 const SYS_RT_SIGTIMEDWAIT = 137;
-const VM_PID_OFF     = 576; // Vm.pid (i32), Vm.ppid at +4
+const VM_PID_OFF     = VM.pid; // Vm.pid (i32), Vm.ppid right after
 const SYS_CLOCK_NANOSLEEP = 115;
 const FD_TYPE_TIMERFD = 11;
 const O_NONBLOCK = 0x800;
@@ -244,7 +280,8 @@ class NanoVM {
         emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
         host_random_fill(ptr, len) { randomFill(self._memory.buffer, ptr >>> 0, len >>> 0); },
         host_pipe_state(id) { return self._pipeState(id); },
-        emscripten_date_now() { return Date.now(); },
+        host_now_ms() { return Date.now(); },
+        emscripten_date_now() { return Date.now(); }, // pre-ABI-1 wasm builds only
         console_write(fd, ptr, len) {
           // Feed the in-wasm terminal grid first, zero-copy: ptr/len already
           // point at the guest's write buffer in linear memory, so the vte
@@ -264,6 +301,7 @@ class NanoVM {
     // Instantiate WASM
     const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
     this._exports = instance.exports;
+    checkAbi(this._exports, this._memory);
 
     const X = this._exports;
     const RAM_SIZE = ramMB * 1024 * 1024;
@@ -1158,10 +1196,10 @@ class NanoVM {
     const X = this._exports;
     const dv = new DataView(this._memory.buffer);
     const v = this._vmPtr;
-    const brkCurrent = Number(dv.getBigUint64(v + 568, true));
-    const mmapNext = Number(dv.getBigUint64(v + 3312, true));
+    const brkCurrent = Number(dv.getBigUint64(v + VM.brk_current, true));
+    const mmapNext = Number(dv.getBigUint64(v + VM.mmap_next_addr, true));
     const lowEnd = Math.min(Math.max(brkCurrent, mmapNext), this._ramSize);
-    const sp = Number(dv.getBigUint64(v + 16, true));
+    const sp = Number(dv.getBigUint64(v + REG(2), true));
     const stackStart = Math.max(lowEnd, (sp - 65536) & ~0xFFF);
     // Signal handler tables live in Rust statics (not the Vm struct / guest RAM),
     // so capture them separately — a forked child's execve() resets them and would
@@ -1226,12 +1264,12 @@ class NanoVM {
     const v = this._vmPtr;
 
     // Low region: heap + mmap area (grows upward from 0)
-    const brkCurrent = Number(dv.getBigUint64(v + 568, true));
-    const mmapNext = Number(dv.getBigUint64(v + 3312, true));
+    const brkCurrent = Number(dv.getBigUint64(v + VM.brk_current, true));
+    const mmapNext = Number(dv.getBigUint64(v + VM.mmap_next_addr, true));
     const lowEnd = Math.min(Math.max(brkCurrent, mmapNext), this._ramSize);
 
     // High region: stack (grows downward from ram_size)
-    const sp = Number(dv.getBigUint64(v + 16, true)); // x[2] = sp
+    const sp = Number(dv.getBigUint64(v + REG(2), true)); // x[2] = sp
     // 64KB margin below sp for safety, page-aligned
     const stackStart = Math.max(lowEnd, (sp - 65536) & ~0xFFF);
 
@@ -1350,8 +1388,8 @@ class NanoVM {
 
     // 8. Complete the pending writeFileSync: a0 = 0 (success), status = OK
     const dv = new DataView(this._memory.buffer);
-    dv.setBigInt64(v + 80, 0n, true);          // a0 = 0
-    dv.setInt32(v + 528, STATUS_OK, true);      // status = STATUS_OK
+    dv.setBigInt64(v + REG(10), 0n, true);          // a0 = 0
+    dv.setInt32(v + VM.status, STATUS_OK, true);      // status = STATUS_OK
 
     // 9. Resume execution
     return this._runLoop(maxSteps);
@@ -1591,13 +1629,13 @@ class NanoVM {
           return { exitCode: -1, stdout: this._stdout };
         }
         const fdv = new DataView(this._memory.buffer);
-        fdv.setInt32(this._vmPtr + 532, 128 + 11, true); // exit_code
-        fdv.setInt32(this._vmPtr + 3944, 11, true);      // term_sig = SIGSEGV
-        fdv.setInt32(this._vmPtr + 528, STATUS_FAULT, true);
+        fdv.setInt32(this._vmPtr + VM.exit_code, 128 + 11, true); // exit_code
+        fdv.setInt32(this._vmPtr + VM.term_sig, 11, true);      // term_sig = SIGSEGV
+        fdv.setInt32(this._vmPtr + VM.status, STATUS_FAULT, true);
       }
 
       stepCounter++;
-      const status = X.debug_status(this._vmPtr);
+      const status = vmStatus(X, this._vmPtr);
 
       if (status === STATUS_FAULT) {
         // A forked child exiting: record its status, restore the parent, and make
@@ -1627,7 +1665,7 @@ class NanoVM {
           }
           const fdv = new DataView(this._memory.buffer);
           this._setA0(fdv, frame.childPid);
-          fdv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+          fdv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
           continue;
         }
         // Real process exit: close its descriptors (frees MemFS open-file
@@ -1707,8 +1745,8 @@ class NanoVM {
         await this._parkServer(timeoutMs);
         this._pollConnections();
         const dv = new DataView(this._memory.buffer);
-        dv.setBigInt64(this._vmPtr + 80, BigInt(-4), true); // a0 = -EINTR
-        dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+        dv.setBigInt64(this._vmPtr + REG(10), BigInt(-4), true); // a0 = -EINTR
+        dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
         iter--;
         continue;
       }
@@ -1877,27 +1915,19 @@ class NanoVM {
     // eventfd, timerfd, signals, tty, pipe ids) before each program load.
     // Resetting blocks is mandatory for correctness: translated blocks are keyed
     // by guest address, so the next program (e.g. node after busybox `sh`) would
-    // otherwise execute stale blocks at the same addresses and fault. The build
-    // never exported a standalone `vm_reset_statics`; `vm_snapshot_restore_reset`
-    // resets both blocks and statics, so prefer it when a dedicated statics
-    // reset is absent.
-    if (X.vm_reset_statics) {
-      if (X.vm_reset_blocks) X.vm_reset_blocks();
-      X.vm_reset_statics();
-    } else if (X.vm_snapshot_restore_reset) {
-      X.vm_snapshot_restore_reset();
-    } else if (X.vm_reset_blocks) {
-      X.vm_reset_blocks();
-    }
+    // otherwise execute stale blocks at the same addresses and fault.
+    // vm_snapshot_restore_reset resets both.
+    if (X.vm_snapshot_restore_reset) X.vm_snapshot_restore_reset();
+    else if (X.vm_reset_blocks) X.vm_reset_blocks();
 
     // Zero entire VM struct
     new Uint8Array(this._memory.buffer, v, VM_STRUCT_SIZE).fill(0);
 
     // brk_start = u64::MAX sentinel
-    dv.setBigUint64(v + 560, 0xFFFFFFFFFFFFFFFFn, true);
+    dv.setBigUint64(v + VM.brk_start, 0xFFFFFFFFFFFFFFFFn, true);
 
     // stack_limit = RAM size
-    dv.setBigUint64(v + 592, BigInt(this._ramSize), true);
+    dv.setBigUint64(v + VM.stack_limit, BigInt(this._ramSize), true);
 
     // fd_table[0] = stdin
     dv.setInt32(v + FD_TABLE_OFF + 0 * FD_ENTRY_SIZE, FD_TYPE_STDIN, true);
@@ -1910,29 +1940,29 @@ class NanoVM {
     dv.setInt32(v + FD_TABLE_OFF + 2 * FD_ENTRY_SIZE + 4, 2, true);
 
     // fd_count = 3
-    dv.setInt32(v + 2136, 3, true);
+    dv.setInt32(v + VM.fd_count, 3, true);
 
     // fd_configs (stdin/stdout/stderr)
-    dv.setInt32(v + 2144, FD_TYPE_STDIN, true);
-    dv.setInt32(v + 2144 + 24, FD_TYPE_STDOUT, true);
-    dv.setInt32(v + 2144 + 48, FD_TYPE_STDERR, true);
+    dv.setInt32(v + VM.fd_configs, FD_TYPE_STDIN, true);
+    dv.setInt32(v + VM.fd_configs + FD_ENTRY.size, FD_TYPE_STDOUT, true);
+    dv.setInt32(v + VM.fd_configs + 2 * FD_ENTRY.size, FD_TYPE_STDERR, true);
 
     // cwd = "/"
-    new Uint8Array(this._memory.buffer)[v + 3680] = 0x2F;
+    new Uint8Array(this._memory.buffer)[v + VM.cwd] = 0x2F;
 
     // tid = 1
-    dv.setInt32(v + 3936, 1, true);
+    dv.setInt32(v + VM.tid, 1, true);
     // thread_count = 1
-    dv.setInt32(v + 3380, 1, true);
+    dv.setInt32(v + VM.thread_count, 1, true);
     // thread_tids[0] = 1
-    dv.setInt32(v + 3440, 1, true);
+    dv.setInt32(v + VM.thread_tids, 1, true);
     // run_status = STATUS_RUNNING
-    dv.setInt32(v + 3952, STATUS_RUNNING, true);
+    dv.setInt32(v + VM.run_status, STATUS_RUNNING, true);
 
     // ram_base, ram_size, heap_ptr
-    dv.setUint32(v + 3960, this._ramPtr, true);
-    dv.setUint32(v + 3964, this._ramSize, true);
-    dv.setUint32(v + 3968, this._ramPtr, true);
+    dv.setUint32(v + VM.ram_base, this._ramPtr, true);
+    dv.setUint32(v + VM.ram_size, this._ramSize, true);
+    dv.setUint32(v + VM.heap_ptr, this._ramPtr, true);
   }
 
   _setupArgv(argv, envVars = []) {
@@ -1969,8 +1999,8 @@ class NanoVM {
       strGuest += bytes.length;
     }
 
-    // Read current sp from x[2] (register 2 at vmPtr + 16)
-    const sp = Number(dv.getBigUint64(v + 16, true));
+    // Read current sp from x[2] (register 2 at vmPtr + REG(2))
+    const sp = Number(dv.getBigUint64(v + REG(2), true));
 
     // Read auxv from existing stack (layout: [argc=1][argv0][NULL][NULL][auxv...])
     const auxvStart = sp + 32;
@@ -2006,7 +2036,7 @@ class NanoVM {
     }
 
     // Update x[2] = new sp
-    dv.setBigUint64(v + 16, BigInt(newSp), true);
+    dv.setBigUint64(v + REG(2), BigInt(newSp), true);
   }
 
   // ============================================================
@@ -2014,7 +2044,7 @@ class NanoVM {
   // ============================================================
 
   _readCwd() {
-    const cwdBytes = new Uint8Array(this._memory.buffer, this._vmPtr + 3680, 256);
+    const cwdBytes = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
     let end = 0;
     while (end < 256 && cwdBytes[end] !== 0) end++;
     return new TextDecoder().decode(cwdBytes.slice(0, end)) || "/";
@@ -2103,7 +2133,7 @@ class NanoVM {
   }
 
   _setA0(dv, value) {
-    dv.setBigInt64(this._vmPtr + 80, BigInt(value), true);
+    dv.setBigInt64(this._vmPtr + REG(10), BigInt(value), true);
   }
 
   /** Read a NUL-terminated C string from guest address `gptr`. */
@@ -2161,9 +2191,9 @@ class NanoVM {
   /** End the current guest process with `code` (as exit_group would). */
   _exitGuest(code) {
     const dv = new DataView(this._memory.buffer);
-    dv.setInt32(this._vmPtr + 532, code | 0, true); // exit_code
-    dv.setInt32(this._vmPtr + 3944, 0, true); // term_sig: a normal exit
-    dv.setInt32(this._vmPtr + 528, STATUS_FAULT, true); // → the run loop's exit path
+    dv.setInt32(this._vmPtr + VM.exit_code, code | 0, true); // exit_code
+    dv.setInt32(this._vmPtr + VM.term_sig, 0, true); // term_sig: a normal exit
+    dv.setInt32(this._vmPtr + VM.status, STATUS_FAULT, true); // → the run loop's exit path
   }
 
   /** Hard-kill the foreign-tier child a bridged exec is waiting on (Ctrl-C / cancel). */
@@ -2353,7 +2383,7 @@ class NanoVM {
    */
   _doExecve(dv, execPath, argvPtr, envpPtr) {
     const X = this._exports;
-    const fail = (errno) => { this._setA0(dv, errno); dv.setInt32(this._vmPtr + 528, STATUS_OK, true); };
+    const fail = (errno) => { this._setA0(dv, errno); dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true); };
     const argv = this._readGuestStrArray(argvPtr);
     const envp = this._readGuestStrArray(envpPtr);
     if (typeof argv === "number") return fail(argv);
@@ -2444,8 +2474,8 @@ class NanoVM {
     // ws_col, c_iflag/oflag/cflag/lflag, c_cc[19], c_line (see src/types.rs).
     const v = this._vmPtr;
     const fdTable = new Uint8Array(this._memory.buffer, v + FD_TABLE_OFF, 64 * 24).slice();
-    const cwd = new Uint8Array(this._memory.buffer, v + 3680, 256).slice();
-    const ttyState = new Uint8Array(this._memory.buffer, v + 3632, 48).slice();
+    const cwd = new Uint8Array(this._memory.buffer, v + VM.cwd, 256).slice();
+    const ttyState = new Uint8Array(this._memory.buffer, v + VM.tty_enabled, 48).slice();
     const pids = new DataView(this._memory.buffer, v + VM_PID_OFF, 8);
     const pid = pids.getInt32(0, true), ppid = pids.getInt32(4, true);
 
@@ -2454,8 +2484,8 @@ class NanoVM {
     if (pid > 0 && X.vm_set_pid) X.vm_set_pid(v, pid, ppid);
 
     new Uint8Array(this._memory.buffer).set(fdTable, v + FD_TABLE_OFF);
-    new Uint8Array(this._memory.buffer).set(cwd, v + 3680);
-    new Uint8Array(this._memory.buffer).set(ttyState, v + 3632);
+    new Uint8Array(this._memory.buffer).set(cwd, v + VM.cwd);
+    new Uint8Array(this._memory.buffer).set(ttyState, v + VM.tty_enabled);
     // Close-on-exec: fds marked FD_CLOEXEC (O_CLOEXEC opens, F_DUPFD_CLOEXEC,
     // F_SETFD, pipe2/dup3 with O_CLOEXEC) don't survive into the new image.
     this._closeFds(new DataView(this._memory.buffer), true);
@@ -2466,15 +2496,15 @@ class NanoVM {
     if (loadRc !== 0) {
       // Past the point of no return there is no image to return to: like
       // Linux, the process dies (SIGSEGV), it doesn't resume garbage.
-      dv2.setInt32(v + 532, 128 + 11, true);  // exit_code
-      dv2.setInt32(v + 3944, 11, true);       // term_sig = SIGSEGV
-      dv2.setInt32(v + 528, STATUS_FAULT, true);
+      dv2.setInt32(v + VM.exit_code, 128 + 11, true);  // exit_code
+      dv2.setInt32(v + VM.term_sig, 11, true);       // term_sig = SIGSEGV
+      dv2.setInt32(v + VM.status, STATUS_FAULT, true);
       return;
     }
     this._setupArgv(argv.length ? argv : [execPath], envp);
 
     // Resume at the new entry; vm_load_elf set pc/sp, _setupArgv set the argv stack.
-    dv2.setInt32(v + 528, STATUS_OK, true);
+    dv2.setInt32(v + VM.status, STATUS_OK, true);
   }
 
   // ---- Network bridge (Tier 1): host-brokered fetch via /dev/__net__ ----
@@ -2577,7 +2607,7 @@ class NanoVM {
     const st = this._netStream;
     if (!st || bufLen === 0) {
       this._setA0(dv, 0);
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+      dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
       return;
     }
     const dest = new Uint8Array(this._memory.buffer, this._ramPtr + bufPtr, bufLen);
@@ -2590,7 +2620,7 @@ class NanoVM {
     }
     if (!r.error && r.copied > 0) this._noteWrite(bufPtr, r.copied);
     this._setA0(dv, r.error ? -5 /* EIO */ : r.copied);
-    dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+    dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
   }
 
   // Guest closed the /dev/__net__ fd. If it read from this response, the cycle
@@ -2673,7 +2703,7 @@ class NanoVM {
       this._blockedOnNet = false;
       this._asyncNet = null;
       this._setA0(dv, -5); // EIO
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+      dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
     }
   }
 
@@ -2687,12 +2717,12 @@ class NanoVM {
     const memfs = this._memfs;
 
     const syscallNr = dv.getInt32(reqPtr, true);
-    const gfd       = dv.getInt32(reqPtr + 4, true);
-    const arg1      = Number(dv.getBigInt64(reqPtr + 8, true));
-    const arg2      = Number(dv.getBigInt64(reqPtr + 16, true));
-    const arg3      = Number(dv.getBigInt64(reqPtr + 24, true));
-    const bufPtr    = dv.getUint32(reqPtr + 32, true);
-    const bufLen    = dv.getUint32(reqPtr + 36, true);
+    const gfd       = dv.getInt32(reqPtr + FS_REQUEST.fd, true);
+    const arg1      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg1, true));
+    const arg2      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg2, true));
+    const arg3      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg3, true));
+    const bufPtr    = dv.getUint32(reqPtr + FS_REQUEST.buf_ptr, true);
+    const bufLen    = dv.getUint32(reqPtr + FS_REQUEST.buf_len, true);
 
     // In-VM stdin park: a stdin read()/ppoll() blocked waiting for input.
     // Re-attempt against the tty ring; if still waiting, leave FS_PENDING so the
@@ -2703,7 +2733,7 @@ class NanoVM {
         this._fdRead(dv, gfd).fd_type === FD_TYPE_SOCKET) {
       this._pollConnections();
       X.vm_io_retry(this._vmPtr);
-      this._blockedOnSocket = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
+      this._blockedOnSocket = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
       return;
     }
     // A parked sleep (nanosleep/clock_nanosleep) or blocking timerfd read:
@@ -2712,7 +2742,7 @@ class NanoVM {
         syscallNr === SYS_RT_SIGSUSPEND || syscallNr === SYS_RT_SIGTIMEDWAIT ||
         (syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_TIMERFD))) {
       X.vm_io_retry(this._vmPtr);
-      this._blockedOnTimer = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
+      this._blockedOnTimer = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
       return;
     }
     if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
@@ -2722,24 +2752,24 @@ class NanoVM {
         X.vm_io_retry(this._vmPtr); // completes (sets a0 + status) or leaves pending
         // Still pending → the guest is parked on an idle interactive stdin read.
         // Let the run loop sleep until input arrives instead of busy-polling.
-        this._blockedOnStdin = X.debug_status(this._vmPtr) === STATUS_FS_PENDING;
+        this._blockedOnStdin = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
         return;
       }
     }
 
     const done = (value) => {
       this._setA0(dv, value);
-      dv.setInt32(this._vmPtr + 528, STATUS_OK, true);
+      dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
     };
 
     // Paths: the full (PATH_MAX) copies when the wasm exports them, else the
     // legacy 256-byte FsRequest fields (+40 / +296).
     const rawPath = X.vm_fs_path_ptr
       ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap())
-      : this._readPathAt(reqPtr + 40, 256);
+      : this._readPathAt(reqPtr + FS_REQUEST.path, 256);
     const rawPath2 = () => X.vm_fs_path2_ptr
       ? this._readPathAt(X.vm_fs_path2_ptr(), X.vm_fs_path_cap())
-      : this._readPathAt(reqPtr + 296, 256);
+      : this._readPathAt(reqPtr + FS_REQUEST.path2, 256);
 
     // Path-taking *at() syscalls resolve relative paths against their dirfd
     // (the request's fd field); execve/chdir and the rest use the cwd.
@@ -2770,7 +2800,7 @@ class NanoVM {
       if (this._exports.vm_set_pid) this._exports.vm_set_pid(this._vmPtr, childPid, parentPid);
       // A caller-supplied child stack (posix_spawn's CLONE_VM|CLONE_VFORK) is
       // installed only now, after the parent's sp went into the snapshot.
-      if (arg3) dv.setBigUint64(this._vmPtr + 16, BigInt(arg3), true);
+      if (arg3) dv.setBigUint64(this._vmPtr + REG(2), BigInt(arg3), true);
       return done(0);
     }
 
@@ -2821,7 +2851,7 @@ class NanoVM {
       // Store the canonical (physical) path, like the kernel's getcwd().
       const canon = new TextEncoder().encode(memfs._pathOf(node));
       if (canon.length >= 256) return done(-36); // ENAMETOOLONG (vm.cwd is 256 bytes)
-      const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + 3680, 256);
+      const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
       cwd.fill(0);
       cwd.set(canon);
       return done(0);

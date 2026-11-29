@@ -44,7 +44,9 @@ jobs:
       # The syscall manifest (catalog conformance gate) and docs/syscalls.md
       # must match what syscall.rs actually dispatches.
       - name: Syscall manifest + docs in sync with the code
-        run: node tools/gen-syscalls-json.mjs --check
+        run: |
+          node tools/gen-syscalls-json.mjs --check
+          node tools/gen-host-api.mjs --check
       - name: Convert to results contract
         run: node tools/junit-to-results.mjs target/nextest/ci/junit.xml --source nano --suite cargo-unit --map test/feature-map.json > userland-results.json
       - name: Publish to status hub

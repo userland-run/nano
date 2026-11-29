@@ -52,18 +52,6 @@ pub extern "C" fn vm_create(ram_size: i32) -> i32 {
     vm_ptr as i32
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn vm_init(vm_ptr: u32, ram_base: u32, ram_size: u32) {
-    let vm = &mut *(vm_ptr as *mut Vm);
-    vm.ram_base = ram_base;
-    vm.ram_size = ram_size;
-    vm.heap_ptr = ram_base + ram_size;
-    vm.status = STATUS_OK;
-    mem::set_ram_limit(ram_size);
-
-    // Initialize the global allocator with memory after RAM
-    alloc::init(ram_base + ram_size);
-}
 
 /// Execute instructions. Returns remaining budget (0 = budget exhausted, <0 = trap/syscall).
 #[no_mangle]
@@ -92,11 +80,6 @@ pub unsafe extern "C" fn vm_step(vm_ptr: u32, budget: i32) -> i32 {
     result
 }
 
-/// Step for a thread (takes thread VM ptr)
-#[no_mangle]
-pub unsafe extern "C" fn vm_thread_step(vm_ptr: u32, budget: i32) -> i32 {
-    vm_step(vm_ptr, budget)
-}
 
 /// The epoll_pwait timeout (ms; -1 = infinite) of the wait that yielded the
 /// current STATUS_EPOLL_BLOCKED. The host reads this to park an idle listening
@@ -165,68 +148,8 @@ pub unsafe extern "C" fn vm_load_elf_interp(vm_ptr: u32, main_off: u32, main_siz
     0
 }
 
-/// Load a raw binary at a given address and set PC
-#[no_mangle]
-pub unsafe extern "C" fn vm_load_raw(
-    vm_ptr: u32,
-    data_offset: u32,
-    data_size: u32,
-    load_addr: u32,
-    entry: u32,
-) -> i32 {
-    let vm = &mut *(vm_ptr as *mut Vm);
-    if !mem::range_ok(load_addr as u64, data_size as u64) {
-        return -1;
-    }
-    // Copy data into guest memory at load_addr
-    let src = data_offset as *const u8;
-    let dst = (vm.ram_base + load_addr) as *mut u8;
-    core::ptr::copy_nonoverlapping(src, dst, data_size as usize);
 
-    vm.pc = entry as u64;
-    vm.x[2] = vm.stack_limit - 4096; // initial stack
 
-    // Set up brk
-    let end = (load_addr + data_size) as u64;
-    vm.brk_start = (end + PAGE_SIZE - 1) & PAGE_MASK;
-    vm.brk_current = vm.brk_start;
-    vm.mmap_next_addr = vm.brk_start + crate::syscall::BRK_SPAN;
-    crate::syscall::reset_mmap_free();
-
-    0
-}
-
-/// Allocate a thread VM struct (for clone/pthread_create)
-#[no_mangle]
-pub unsafe extern "C" fn vm_alloc_thread(parent_ptr: u32) -> u32 {
-    let size = core::mem::size_of::<Vm>() as u32;
-    let child_ptr = alloc::malloc(size);
-    if child_ptr == 0 {
-        return 0;
-    }
-
-    // Copy parent state
-    let src = parent_ptr as *const u8;
-    let dst = child_ptr as *mut u8;
-    core::ptr::copy_nonoverlapping(src, dst, size as usize);
-
-    let child = &mut *(child_ptr as *mut Vm);
-    child.parent_vm = parent_ptr;
-    child.tid += 1;
-    child.status = STATUS_OK;
-
-    child_ptr
-}
-
-/// Return from fork in child
-#[no_mangle]
-pub unsafe extern "C" fn vm_fork_return(vm_ptr: u32, child_sp: u64, child_tls: u64) {
-    let vm = &mut *(vm_ptr as *mut Vm);
-    vm.x[2] = child_sp;  // sp
-    vm.x[4] = child_tls;  // tp (thread pointer)
-    vm.x[10] = 0;         // a0 = 0 (child return value)
-    vm.tls_base = child_tls;
-}
 
 // ---------- FS protocol pointers ----------
 
@@ -242,17 +165,7 @@ pub unsafe extern "C" fn vm_fs_response_ptr(vm_ptr: u32) -> u32 {
     &vm.fs_response as *const _ as u32
 }
 
-/// Thread FS request is at fixed offset 3972 within the VM struct
-#[no_mangle]
-pub extern "C" fn vm_thread_fs_request_ptr(vm_ptr: u32) -> u32 {
-    vm_ptr + THREAD_FS_OFFSET
-}
 
-/// Thread FS response follows thread FS request (296 bytes later)
-#[no_mangle]
-pub extern "C" fn vm_thread_fs_response_ptr(vm_ptr: u32) -> u32 {
-    vm_ptr + THREAD_FS_OFFSET + core::mem::size_of::<FsRequest>() as u32
-}
 
 /// Linear-memory address of the full (up to PATH_MAX) first FS request path.
 /// Supersedes the 256-byte FsRequest.path for hosts that know about it.
@@ -395,9 +308,22 @@ pub unsafe extern "C" fn vm_raise_signal(vm_ptr: u32, sig: u32) {
     }
 }
 
+
 #[no_mangle]
-pub unsafe extern "C" fn vm_struct_ptr(vm_ptr: u32) -> u32 {
-    vm_ptr
+pub extern "C" fn vm_abi_version() -> u32 {
+    crate::types::VM_ABI_VERSION
+}
+
+/// The build's version string (Cargo package version), for diagnostics and
+/// the host's compatibility message: pointer + length into the data section.
+static NANO_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[no_mangle]
+pub extern "C" fn vm_version_ptr() -> u32 {
+    NANO_VERSION.as_ptr() as u32
+}
+#[no_mangle]
+pub extern "C" fn vm_version_len() -> u32 {
+    NANO_VERSION.len() as u32
 }
 
 #[no_mangle]
@@ -419,11 +345,6 @@ pub unsafe extern "C" fn vm_term_sig(vm_ptr: u32) -> i32 {
     vm.term_sig
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn vm_shared_efd_ptr(vm_ptr: u32) -> u32 {
-    let vm = &*(vm_ptr as *const Vm);
-    &vm.shared_efd as *const _ as u32
-}
 
 // ---------- Bundled binaries ----------
 // RISC-V ELF binaries embedded into WASM data section via include_bytes!.
@@ -516,6 +437,13 @@ pub unsafe extern "C" fn debug_reg(vm_ptr: u32, reg: u32) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn debug_status(vm_ptr: u32) -> i32 {
+    vm_status(vm_ptr)
+}
+
+/// The VM's run status (STATUS_*): the canonical name; `debug_status` is a
+/// deprecated alias kept until the SDK / catalog tools move to it.
+#[no_mangle]
+pub unsafe extern "C" fn vm_status(vm_ptr: u32) -> i32 {
     let vm = &*(vm_ptr as *const Vm);
     vm.status
 }
@@ -634,11 +562,6 @@ pub unsafe extern "C" fn vm_snapshot_restore_reset() {
     crate::syscall::reset_statics();
 }
 
-/// No-op: matches reference where console_queue_char aliases free()
-#[no_mangle]
-pub extern "C" fn console_queue_char(_ch: i32) {
-    // Intentionally empty - reference binary aliases this to free (no-op)
-}
 
 // ---------- Signal handler preservation across a serialized fork ----------
 

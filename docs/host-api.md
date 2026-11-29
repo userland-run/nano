@@ -5,116 +5,160 @@
 
 The RISC-V runner communicates with the browser through a minimal set of WASM imports and exports.
 
+## ABI version and layout
+
+The boundary is versioned. `vm_abi_version()` returns `VM_ABI_VERSION`
+(`runners/riscv/src/types.rs`), and `vm_version_ptr/len` the build's version
+string. The host refuses a wasm that speaks another ABI or whose
+`vm_struct_size()` differs from its layout (a pre-handshake wasm without
+`vm_abi_version` is accepted with a warning).
+
+Every Vm / FsRequest / FdEntry offset the hosts use comes from
+[`runners/riscv/host/vm-layout.generated.mjs`](../runners/riscv/host/vm-layout.generated.mjs),
+generated from `types.rs` with `offset_of!` (`NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout`;
+CI's `cargo test` fails when it drifts). Read offsets from there, not from this page.
+
 ## WASM Imports (JS → WASM)
 
-These are provided by the JS host when instantiating the WASM module:
+Provided by the JS host when instantiating the module (generated from `host.rs`):
 
+<!-- GENERATED:imports -->
 | Import | Signature | Purpose |
-|--------|-----------|---------|
-| `memory` | `WebAssembly.Memory` | Shared linear memory (must be `shared: true`) |
-| `console_write` | `(fd: i32, ptr: i32, len: i32)` | Write bytes to stdout/stderr |
-| `debug_log` | `(val: i32)` | Debug logging (context-switch tracing, etc.) |
-| `abort_js` | `() -> !` | Abort execution (panic handler) |
-| `emscripten_random` | `() -> f32` | Random number source for `getrandom` syscall |
-| `emscripten_date_now` | `() -> f64` | Wall-clock time in ms for `clock_gettime` and timerfds |
+|---|---|---|
+| `memory` | `WebAssembly.Memory` | The shared linear memory (`shared: true`) |
+| `debug_log` | `(val: i32)` | Diagnostics channel: one tagged i32 per event (the `trace` feature logs every syscall as 0x0A000000 \| nr; the host may ignore it). |
+| `abort_js` | `() -> !` | Unrecoverable emulator error (Rust panic): the host throws. |
+| `host_random_fill` | `(ptr: u32, len: u32)` | Fill `len` bytes at wasm address `ptr` from the host CSPRNG (crypto.getRandomValues). Used for getrandom and AT_RANDOM. |
+| `host_pipe_state` | `(id: i32) -> u32` | State of host pipe buffer `id`: bits 0-23 = bytes queued (saturated), bit 24 = a write-end fd is open, bit 25 = a read-end fd is open (in any live process). Used for ppoll/epoll readiness. |
+| `host_now_ms` | `() -> f64` | Wall-clock time in milliseconds (Date.now()): clocks, timers, sleeps. |
+| `console_write` | `(fd: i32, ptr: i32, len: i32)` | Guest output: `len` bytes at linear-memory address `ptr` written to guest fd `fd` (1 = stdout, 2 = stderr). |
+<!-- /GENERATED:imports -->
 
 ## WASM Exports (WASM → JS)
 
-### VM Lifecycle
+Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
+
+<!-- GENERATED:exports -->
+82 exports, from `runners/riscv/src/*.rs`.
+
+### Core (`vm_*`)
 
 | Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_create` | `(ram_size: i32) -> i32` | Allocate and initialize a VM instance. Returns vm_ptr. |
-| `vm_init` | `(vm_ptr, ram_base, ram_size)` | Re-initialize an existing VM with new RAM region |
-| `vm_step` | `(vm_ptr, budget) -> i32` | Execute instructions. Returns remaining budget. |
-| `vm_load_elf` | `(vm_ptr, elf_offset, elf_size) -> i32` | Load ELF from guest RAM offset. Sets up PC and stack. |
-| `vm_load_raw` | `(vm_ptr, data_offset, data_size, load_addr, entry) -> i32` | Load raw binary at address |
+|---|---|---|
+| `vm_abi_version` | `() -> u32` | — |
+| `vm_blocks_ptr` | `() -> u32` | Address + byte size of the decoded-block cache. The host snapshots it with guest RAM and writes it back after the restore reset, so a warm-restored VM keeps its warm blocks instead of re-decoding everything cold (the dominant cost of a serve warm-restore). |
+| `vm_blocks_size` | `() -> u32` | — |
+| `vm_bundled_busybox_ptr` | `() -> i32` | — |
+| `vm_bundled_busybox_size` | `() -> i32` | — |
+| `vm_bundled_devenv_ptr` | `() -> i32` | — |
+| `vm_bundled_devenv_size` | `() -> i32` | — |
+| `vm_bundled_elf_ptr` | `() -> i32` | — |
+| `vm_bundled_elf_size` | `() -> i32` | — |
+| `vm_bundled_node_ptr` | `() -> i32` | — |
+| `vm_bundled_node_size` | `() -> i32` | — |
+| `vm_close_connection` | `(_vm_ptr: u32, conn_id: i32)` | Close a virtual connection (both sides). |
+| `vm_conn_write` | `(vm_ptr: u32, conn_id: i32, src_ptr: u32, len: u32) -> i32` | Stream more request bytes (at `src_ptr` in wasm memory) into injected connection `conn_id`. Returns bytes accepted (0 = buffer full), -1 = gone. |
+| `vm_create` | `(ram_size: i32) -> i32` | Create a new VM instance. Takes RAM size as parameter. Allocates both the VM struct and the RAM region. |
+| `vm_epoll_timeout_ms` | `() -> i32` | The epoll_pwait timeout (ms; -1 = infinite) of the wait that yielded the current STATUS_EPOLL_BLOCKED. The host reads this to park an idle listening server for the right duration instead of busy-polling the event loop. |
+| `vm_evloop_dump` | `() -> u32` | — |
+| `vm_evloop_load` | `()` | — |
+| `vm_evloop_size` | `() -> u32` | Event-loop statics (epoll interest list, eventfd/timerfd tables + counters) that reset_statics() clears. dump copies them into a scratch buffer and returns its address; the host reads it into snapshot() and writes it back before load() in restoreAndRun() — so a warm-restored server's libuv loop keeps its fd watches. Paired with vm_sockets_ptr/size. |
+| `vm_exit_code` | `(vm_ptr: u32) -> i32` | — |
+| `vm_fork_exit` | `(vm_ptr: u32)` | The forked child exited: release its VM-local fds and pop the parent's recorded table. Called before the host restores the parent's Vm struct. |
+| `vm_fork_hold` | `(vm_ptr: u32) -> i32` | Serialized fork: record the parent's fd table so a child closing an inherited socket / eventfd / timerfd / epoll fd doesn't free the parent's object. Called by the host when it snapshots the parent at clone(). Returns 0, or -1 if fork nesting is too deep (then skip vm_fork_exit for it). |
+| `vm_fs_path_cap` | `() -> u32` | Capacity of each vm_fs_path*_ptr buffer, including the NUL. |
+| `vm_fs_path_ptr` | `() -> u32` | Linear-memory address of the full (up to PATH_MAX) first FS request path. Supersedes the 256-byte FsRequest.path for hosts that know about it. |
+| `vm_fs_path2_ptr` | `() -> u32` | Linear-memory address of the full second FS request path (rename target). |
+| `vm_fs_request_ptr` | `(vm_ptr: u32) -> u32` | — |
+| `vm_fs_response_ptr` | `(vm_ptr: u32) -> u32` | — |
+| `vm_io_retry` | `(vm_ptr: u32) -> i32` | Re-attempt a parked stdin read/ppoll. Returns 1 if completed (a0 + status set), 0 if it must keep waiting for input. |
+| `vm_load_elf` | `(vm_ptr: u32, elf_offset: u32, elf_size: u32) -> i32` | Load an ELF binary from guest memory |
+| `vm_load_elf_interp` | `(vm_ptr: u32, main_off: u32, main_size: u32, interp_off: u32, interp_size: u32) -> i32` | Load a dynamically linked program: the program image staged at guest `main_off`, and its PT_INTERP interpreter (e.g. ld-musl) staged at `interp_off` (away from where either lands). The interpreter goes at the start of the mmap region; execution starts at its entry, with AT_BASE = its base and AT_PHDR/AT_ENTRY describing the program, as Linux does. |
+| `vm_mmap_free_ptr` | `() -> u32` | — |
+| `vm_mmap_free_set_size` | `(size: u32)` | — |
+| `vm_mmap_free_size` | `() -> u32` | — |
+| `vm_note_host_write` | `(guest_addr: u32, len: u32)` | The host wrote [guest_addr, guest_addr+len) of guest RAM directly (a file read(), stat buffer, getdents, mmap populate, …). Flags the self-modifying- code check if that range overlaps a page cached blocks were decoded from, so the next exec() drops them instead of running stale code. |
+| `vm_raise_signal` | `(vm_ptr: u32, sig: u32)` | Queue signal `sig` (1..=64) for the guest, delivered at its next syscall boundary — the host raises SIGPIPE this way on a write to a reader-less pipe. |
+| `vm_raise_signal_info` | `(vm_ptr: u32, sig: u32, code: i32, pid: i32, status: i32)` | Queue signal `sig` with the siginfo its handler sees: si_code, si_pid and (SIGCHLD) si_status — the host's SIGCHLD on a child exit, and signals another process sent to this one while it was suspended. |
+| `vm_ram_ptr` | `(vm_ptr: u32) -> u32` | — |
+| `vm_ram_size` | `(vm_ptr: u32) -> u32` | — |
+| `vm_reset_blocks` | `()` | Clear the block cache (call on ELF load or self-modifying code) |
+| `vm_set_pid` | `(vm_ptr: u32, pid: i32, ppid: i32)` | Set the process identity after a fork (or across execve): pid, ppid, and the running thread's tid (a process's main thread has tid == pid). |
+| `vm_signal` | `(vm_ptr: u32, signum: u32)` | Raise a signal on the VM from the host (e.g. SIGWINCH on resize, SIGTERM). |
+| `vm_signals_dump` | `() -> u32` | Copy the process-global signal handler/flag tables into a scratch buffer and return its address; the host reads it into the parent's fork snapshot so a child's execve() reset can't wipe the parent shell's SIGINT handler. |
+| `vm_signals_dump_len` | `() -> u32` | Byte length of the vm_signals_dump() buffer. |
+| `vm_signals_load` | `()` | Restore the signal handler/flag tables from the scratch buffer (host wrote the parent's saved tables back before this call). Paired with vm_signals_dump(). |
+| `vm_snapshot_restore_reset` | `()` | Reset all cached state for snapshot restore (block cache + syscall statics) |
+| `vm_sockets_ptr` | `() -> u32` | Address + byte size of the in-memory socket table. The host copies these bytes into snapshot() and writes them back in restoreAndRun() (after the restore reset) so a warm-restored server keeps its listening/connected sockets. |
+| `vm_sockets_size` | `() -> u32` | — |
+| `vm_status` | `(vm_ptr: u32) -> i32` | The VM's run status (STATUS_*): the canonical name; `debug_status` is a deprecated alias kept until the SDK / catalog tools move to it. |
+| `vm_stdin_eof` | `(_vm_ptr: u32)` | Signal end-of-input on stdin (e.g. host closed the input / Ctrl-D). |
+| `vm_stdin_push` | `(vm_ptr: u32, ptr: u32, len: u32)` | Push `len` host input bytes (at linear-memory `ptr`) into the stdin ring, applying the line discipline (cooked echo/erase or raw passthrough). |
+| `vm_stdin_set_interactive` | `(_vm_ptr: u32, on: i32)` | Mark interactive stdin: when true, an empty read parks (blocks) instead of returning EOF. Batch runs leave this false to preserve EOF-on-empty. |
+| `vm_step` | `(vm_ptr: u32, budget: i32) -> i32` | Execute instructions. Returns remaining budget (0 = budget exhausted, <0 = trap/syscall). |
+| `vm_struct_size` | `() -> i32` | — |
+| `vm_term_sig` | `(vm_ptr: u32) -> i32` | The signal that terminated the guest (0 = it exited normally). When nonzero, vm_exit_code() is 128 + this signal. |
+| `vm_tty_enable` | `(vm_ptr: u32, on: i32, cols: u32, rows: u32)` | Enable or disable tty mode for this VM and set the initial window size. When enabled, the std-stream fds report as a terminal (isatty() == true) with cooked-mode termios defaults; when disabled (the default), the tty ioctls return ENOTTY exactly as before. The host (terminal front-end) calls this; batch/node runs leave it off so the V8 init path is unaffected. |
+| `vm_tty_set_size` | `(vm_ptr: u32, cols: u32, rows: u32)` | Update the terminal window size (on resize / font zoom). SIGWINCH delivery is wired in the signal-delivery step. |
+| `vm_version_len` | `() -> u32` | — |
+| `vm_version_ptr` | `() -> u32` | — |
 
-### Memory Info
+### Terminal (`term_*`)
 
 | Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_ram_ptr` | `(vm_ptr) -> u32` | Guest RAM base address in WASM linear memory |
-| `vm_ram_size` | `(vm_ptr) -> u32` | Guest RAM size in bytes |
-| `vm_struct_ptr` | `(vm_ptr) -> u32` | VM struct address (same as vm_ptr) |
-| `vm_struct_size` | `() -> i32` | VM struct size (12,680 bytes) |
-| `vm_exit_code` | `(vm_ptr) -> i32` | Process exit code |
+|---|---|---|
+| `term_cells_ptr` | `() -> u32` | Pointer to the contiguous cell array (row-major, stride = `term_cols()`, 8 bytes/cell). Valid for `term_cols() * term_rows()` cells. |
+| `term_cols` | `() -> u32` | — |
+| `term_compose` | `(offset: u32)` | Compose the viewport for scroll `offset` into the `VIEW` buffer. Call before reading `term_view_ptr()`; `offset` is clamped to `term_scroll_max()`. |
+| `term_cursor_col` | `() -> u32` | — |
+| `term_cursor_row` | `() -> u32` | — |
+| `term_feed` | `(ptr: u32, len: u32)` | Feed `len` bytes of guest stdout (at linear-memory address `ptr`) through the parser into the grid. `ptr`/`len` are exactly the values nano passes to the `console_write` host import, so the JS tap forwards them here with no copy. |
+| `term_reset` | `(cols: u32, rows: u32)` | (Re)initialise the terminal grid to `cols`×`rows` and clear it. Call once before feeding, and again on resize. |
+| `term_rows` | `() -> u32` | — |
+| `term_scroll_max` | `() -> u32` | Maximum scroll offset (number of scrollback lines available above the live top). |
+| `term_view_ptr` | `() -> u32` | Pointer to the composed viewport (row-major, stride = `term_cols()`, 8 bytes/ cell). Valid for `term_cols() * term_rows()` cells after `term_compose`. |
 
-### FS Protocol
-
-| Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_fs_request_ptr` | `(vm_ptr) -> u32` | Pointer to FsRequest struct (552 bytes) |
-| `vm_fs_response_ptr` | `(vm_ptr) -> u32` | Pointer to FsResponse struct (24 bytes) |
-| `vm_thread_fs_request_ptr` | `(vm_ptr) -> u32` | Thread FS request (at offset 3972) |
-| `vm_thread_fs_response_ptr` | `(vm_ptr) -> u32` | Thread FS response |
-
-### Threading
+### Diagnostics (`debug_*`)
 
 | Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_alloc_thread` | `(parent_ptr) -> u32` | Allocate a child VM struct (copy of parent) |
-| `vm_thread_step` | `(vm_ptr, budget) -> i32` | Step a thread (same as vm_step) |
-| `vm_fork_return` | `(vm_ptr, child_sp, child_tls)` | Set up child thread registers |
-| `vm_shared_efd_ptr` | `(vm_ptr) -> u32` | Pointer to shared eventfd AtomicI32 |
-
-### Virtual Server
-
-| Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_inject_connection` | `(vm_ptr, port, req_ptr, req_len) -> i32` | Inject HTTP request into listening socket. Returns conn_id. |
-| `vm_read_response` | `(vm_ptr, conn_id, dst_ptr, dst_len) -> i32` | Read response bytes. >0=data, 0=waiting, -1=done. |
-| `vm_close_connection` | `(vm_ptr, conn_id)` | Close virtual connection. |
-
-### Bundled Binaries
-
-| Export | Signature | Purpose |
-|--------|-----------|---------|
-| `vm_bundled_busybox_ptr` / `_size` | `() -> i32` | BusyBox ELF (feature `busybox`) |
-| `vm_bundled_node_ptr` / `_size` | `() -> i32` | Node.js ELF (feature `node`) |
-| `vm_bundled_devenv_ptr` / `_size` | `() -> i32` | Devenv tarball (feature `devenv`) |
-| `vm_bundled_elf_ptr` / `_size` | `() -> i32` | Legacy: same as busybox |
-
-Returns ptr=0 and size=0 when the feature is not enabled.
-
-### Debug
-
-| Export | Signature | Purpose |
-|--------|-----------|---------|
-| `debug_pc` | `(vm_ptr) -> u64` | Current program counter |
-| `debug_reg` | `(vm_ptr, reg) -> u64` | Register value (0-31) |
-| `debug_status` | `(vm_ptr) -> i32` | VM status code |
-| `debug_read_guest` | `(vm_ptr, addr) -> u32` | Read 32 bits from guest memory |
-| `debug_fault_pc` | `(vm_ptr) -> u64` | PC at last fault |
-| `debug_fault_addr` | `(vm_ptr) -> u64` | Address that caused last fault |
+|---|---|---|
+| `debug_baseline_insns` | `() -> u64` | — |
+| `debug_block_builds` | `() -> u64` | — |
+| `debug_block_hits` | `() -> u64` | — |
+| `debug_block_insns` | `() -> u64` | — |
+| `debug_brfwd_execs` | `() -> u64` | — |
+| `debug_fault_addr` | `(vm_ptr: u32) -> u64` | — |
+| `debug_fault_pc` | `(vm_ptr: u32) -> u64` | — |
+| `debug_jalfwd_execs` | `() -> u64` | — |
+| `debug_jalr_execs` | `() -> u64` | — |
+| `debug_pc` | `(vm_ptr: u32) -> u64` | — |
+| `debug_read_guest` | `(vm_ptr: u32, addr: u64) -> u32` | — |
+| `debug_reg` | `(vm_ptr: u32, reg: u32) -> u64` | — |
+| `debug_status` | `(vm_ptr: u32) -> i32` | — |
 
 ### Allocator
 
 | Export | Signature | Purpose |
-|--------|-----------|---------|
-| `malloc` | `(size: u32) -> u32` | Bump-allocate bytes (8-byte aligned). Returns 0 on failure. |
-| `free` | `(ptr: u32)` | No-op (bump allocator never frees) |
+|---|---|---|
+| `free` | `(_ptr: u32)` | Free is a no-op for bump allocator |
+| `malloc` | `(size: u32) -> u32` | Simple bump allocator - allocates `size` bytes aligned to 8 |
+<!-- /GENERATED:exports -->
 
 ## FS_PENDING Protocol
 
 When the VM needs filesystem I/O it cannot handle internally:
 
-1. Rust fills the `FsRequest` struct at `vm_fs_request_ptr(vm_ptr)`:
-   - `+0`: syscall_nr (i32)
-   - `+4`: fd (i32)
-   - `+8`: arg1 (i64)
-   - `+16`: arg2 (i64)
-   - `+24`: arg3 (i64)
-   - `+32`: buf_ptr (u32) — guest address for data transfer
-   - `+36`: buf_len (u32)
-   - `+40`: path (256 bytes, null-terminated)
-   - `+296`: path2 (256 bytes, null-terminated, for rename)
+1. Rust fills the `FsRequest` struct at `vm_fs_request_ptr(vm_ptr)` (offsets:
+   `FS_REQUEST` in the generated layout): syscall_nr, fd (the dirfd for `*at`
+   calls), arg1–arg3, buf_ptr/buf_len (a guest buffer), and the paths — in full
+   (PATH_MAX) at `vm_fs_path_ptr()` / `vm_fs_path2_ptr()`; the 256-byte
+   `path`/`path2` fields are legacy copies for pre-ABI-1 hosts.
 
 2. Sets `vm.status = 6` (STATUS_FS_PENDING)
 
 3. JS host reads the request, processes it via MemFS, then:
-   - Writes the result to the `a0` register: `dv.setBigInt64(vm_ptr + 80, result, true)`
-   - Resets status: `dv.setInt32(vm_ptr + 528, 0, true)` (STATUS_OK)
+   - Writes the result to the `a0` register (`VM.x + 10 * 8`)
+   - Resets `VM.status` to 0 (STATUS_OK)
 
 4. JS calls `vm_step()` again to resume execution
 
@@ -128,4 +172,4 @@ When the VM needs filesystem I/O it cannot handle internally:
 | 7 | STATUS_EPOLL_BLOCKED | Event loop has no runnable thread; host sets `a0 = -EINTR` (and lets real time / virtual-server connections advance) before resuming |
 | 18 | STATUS_RUNNING | Currently executing |
 
-When `vm_step` returns with `status == 7` (STATUS_EPOLL_BLOCKED), the host writes `-EINTR` (`-4`) to `a0` (`vm_ptr + 80`), resets status to `0`, and calls `vm_step` again — this is how `epoll_pwait` yields to the host so timers fire and injected HTTP connections get accepted.
+When `vm_step` returns with `status == 7` (STATUS_EPOLL_BLOCKED), the host writes `-EINTR` (`-4`) to `a0`, resets status to `0`, and calls `vm_step` again — this is how `epoll_pwait` yields to the host so timers fire and injected HTTP connections get accepted.

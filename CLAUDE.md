@@ -129,7 +129,9 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
 
 **WASM exports**: `vm_create`, `vm_step`, `vm_load_elf`, `vm_fs_request_ptr`, `vm_fs_path_ptr`/`vm_fs_path2_ptr`/`vm_fs_path_cap`, `vm_note_host_write` (host wrote guest RAM → invalidate cached code), `vm_reset_blocks`, `vm_ram_ptr`, `vm_ram_size`, `vm_exit_code`, `debug_pc`, `debug_reg`, `debug_status`, `vm_bundled_*`
 
-**WASM imports**: `memory` (SharedArrayBuffer), `console_write(fd, ptr, len)`, `debug_log(val)`, `abort_js()`, `emscripten_random()`, `emscripten_date_now()`
+**WASM imports**: `memory` (SharedArrayBuffer), `console_write(fd, ptr, len)`, `debug_log(val)`, `abort_js()`, `host_random_fill(ptr, len)`, `host_pipe_state(id)`, `host_now_ms()`. The generated tables in docs/host-api.md are authoritative (`node tools/gen-host-api.mjs`).
+
+**ABI**: `vm_abi_version()` must equal `VM_ABI_VERSION` (types.rs); every Vm/FsRequest/FdEntry offset the hosts use comes from `runners/riscv/host/vm-layout.generated.mjs` (`NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout`). Never hard-code an offset.
 
 ### Browser host (`runners/riscv/host/`)
 

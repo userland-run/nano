@@ -55,7 +55,7 @@ NanoVM follows Fabrice Bellard's approach to high-performance WASM interpreters:
 
 - **Monolithic `exec()` function** — Dense dispatch compiles to WASM `br_table` (O(1) jump tables). Source code is split across files with `#[inline(always)]`; fat LTO fuses everything into a single function.
 - **`#![no_std]` Rust** — No standard library, no heap allocation in the hot path. One crate dependency (`vte`, the no_std terminal parser); math like `sqrt` lowers straight to WASM opcodes, and the FP and integer semantics live in host-testable modules (`fpu.rs`, `alu.rs`).
-- **Small host boundary** — 5 function imports plus the shared memory; 85 exports. Filesystem I/O goes through a shared-memory protocol, not per-instruction callbacks.
+- **Small host boundary** — 6 function imports plus the shared memory; 82 exports, versioned (`vm_abi_version`; the JS layout is generated from the Rust struct). Filesystem I/O goes through a shared-memory protocol, not per-instruction callbacks.
 - **Cooperative threading** — clone/futex-based multithreading with context switching at syscall boundaries.
 
 The WASM binary is ~2.3MB for the slim default (no bundled binaries), or ~68MB with BusyBox + Node.js + devenv embedded (`make build-full`).

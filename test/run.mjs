@@ -17,6 +17,8 @@ import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
 import { randomFill } from "../runners/riscv/host/random.mjs";
 import { applyUtimens } from "../runners/riscv/host/utimens.mjs";
+import { VM, FD_ENTRY, FS_REQUEST } from "../runners/riscv/host/vm-layout.generated.mjs";
+const REG = (n) => VM.x + n * 8;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -114,6 +116,7 @@ const imports = {
     // No pipe buffer in this harness: report "empty, both ends open".
     host_pipe_state() { return (1 << 24) | (1 << 25); },
     emscripten_date_now() { return Date.now(); },
+    host_now_ms() { return Date.now(); },
     console_write(fd, ptr, len) {
       const bytes = new Uint8Array(memory.buffer, ptr, len);
       const text = new TextDecoder().decode(bytes);
@@ -210,7 +213,7 @@ if (cmdIdx !== -1 && cmdIdx + 1 < process.argv.length) {
   }
 
   // Read current sp and auxv from existing stack
-  const sp = Number(dv.getBigUint64(vmPtr + 16, true)); // x[2]
+  const sp = Number(dv.getBigUint64(vmPtr + REG(2), true)); // x[2]
 
   // Current layout: [argc=1][argv0 ptr][NULL][NULL][auxv...]
   // auxv starts at sp + 32
@@ -247,7 +250,7 @@ if (cmdIdx !== -1 && cmdIdx + 1 < process.argv.length) {
   }
 
   // Update x[2] = sp
-  dv.setBigUint64(vmPtr + 16, BigInt(newSp), true);
+  dv.setBigUint64(vmPtr + REG(2), BigInt(newSp), true);
   console.error(`argv[0..${argc-1}] = [${args.join(", ")}]  sp: 0x${newSp.toString(16)}`);
   console.error(`envp[0..${envc-1}] = [${envVars.join(", ")}]`);
 }
@@ -346,8 +349,8 @@ memfs.createFile("/test/nums.txt", "1\n2\n3\n4\n5\n");
 // ============================================================
 // FD table helpers
 // ============================================================
-const FD_TABLE_OFF = 600;
-const FD_ENTRY_SIZE = 24;
+const FD_TABLE_OFF = VM.fd_table;
+const FD_ENTRY_SIZE = FD_ENTRY.size;
 const MAX_FDS = 64;
 const FD_TYPE_NONE = 0;
 const FD_TYPE_STDIN = 1;
@@ -410,7 +413,7 @@ function releaseHost(dv, fdType, hostFd) {
 
 // Read CWD from VM struct (offset 3680, 256 bytes, null-terminated)
 function readCwd() {
-  const cwdBytes = new Uint8Array(memory.buffer, vmPtr + 3680, 256);
+  const cwdBytes = new Uint8Array(memory.buffer, vmPtr + VM.cwd, 256);
   let end = 0;
   while (end < 256 && cwdBytes[end] !== 0) end++;
   return new TextDecoder().decode(cwdBytes.subarray(0, end)) || "/";
@@ -435,9 +438,9 @@ function resolvePath(path, dirfd = -100) {
   return "/" + (base + "/" + path).split("/").filter((s) => s && s !== ".").join("/");
 }
 
-// Write return value to x[10] (a0 register at vmPtr + 80)
+// Write return value to x[10] (a0 register at vmPtr + REG(10))
 function setA0(dv, value) {
-  dv.setBigInt64(vmPtr + 80, BigInt(value), true);
+  dv.setBigInt64(vmPtr + REG(10), BigInt(value), true);
 }
 
 // ============================================================
@@ -458,12 +461,12 @@ function processFsRequest() {
   const dv = new DataView(memory.buffer);
 
   const syscallNr = dv.getInt32(reqPtr, true);
-  const gfd       = dv.getInt32(reqPtr + 4, true);  // guest fd or dirfd
-  const arg1      = Number(dv.getBigInt64(reqPtr + 8, true));
-  const arg2      = Number(dv.getBigInt64(reqPtr + 16, true));
-  const arg3      = Number(dv.getBigInt64(reqPtr + 24, true));
-  const bufPtr    = dv.getUint32(reqPtr + 32, true); // guest buffer addr
-  const bufLen    = dv.getUint32(reqPtr + 36, true);
+  const gfd       = dv.getInt32(reqPtr + FS_REQUEST.fd, true);  // guest fd or dirfd
+  const arg1      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg1, true));
+  const arg2      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg2, true));
+  const arg3      = Number(dv.getBigInt64(reqPtr + FS_REQUEST.arg3, true));
+  const bufPtr    = dv.getUint32(reqPtr + FS_REQUEST.buf_ptr, true); // guest buffer addr
+  const bufLen    = dv.getUint32(reqPtr + FS_REQUEST.buf_len, true);
 
   // Read the null-terminated paths: the full PATH_MAX buffers when exported,
   // else the legacy 256-byte FsRequest fields (+40 / +296).
@@ -472,8 +475,8 @@ function processFsRequest() {
     let e = 0; while (e < cap && b[e] !== 0) e++;
     return e > 0 ? new TextDecoder().decode(b.slice(0, e)) : "";
   };
-  const rawPath = X.vm_fs_path_ptr ? readPath(X.vm_fs_path_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + 40, 256);
-  const rawPath2 = X.vm_fs_path2_ptr ? readPath(X.vm_fs_path2_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + 296, 256);
+  const rawPath = X.vm_fs_path_ptr ? readPath(X.vm_fs_path_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + FS_REQUEST.path, 256);
+  const rawPath2 = X.vm_fs_path2_ptr ? readPath(X.vm_fs_path2_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + FS_REQUEST.path2, 256);
 
   // *at() syscalls resolve relative paths against their dirfd (the fd field).
   const atCall = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
@@ -492,7 +495,7 @@ function processFsRequest() {
 
   if (atCall && typeof path === "number") {
     setA0(dv, path);
-    dv.setInt32(vmPtr + 528, 0, true);
+    dv.setInt32(vmPtr + VM.status, 0, true);
     return syscallNr;
   }
 
@@ -553,7 +556,7 @@ function processFsRequest() {
       if (!node.isDir) { result = -20; break; }
       const canon = new TextEncoder().encode(memfs._pathOf(node));
       if (canon.length >= 256) { result = -36; break; }
-      const cwd = new Uint8Array(memory.buffer, vmPtr + 3680, 256);
+      const cwd = new Uint8Array(memory.buffer, vmPtr + VM.cwd, 256);
       cwd.fill(0);
       cwd.set(canon);
       result = 0;
@@ -834,7 +837,7 @@ function processFsRequest() {
 
   // Write result to a0 register and reset status
   setA0(dv, result);
-  dv.setInt32(vmPtr + 528, 0, true); // vm.status = STATUS_OK
+  dv.setInt32(vmPtr + VM.status, 0, true); // vm.status = STATUS_OK
 
   return syscallNr;
 }
@@ -942,7 +945,7 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
     const nr = processFsRequest();
     if (verbose) {
       const dv = new DataView(memory.buffer);
-      const a0 = Number(dv.getBigInt64(vmPtr + 80, true));
+      const a0 = Number(dv.getBigInt64(vmPtr + REG(10), true));
       console.error(`  [fs] syscall ${nr} → ${a0}`);
     }
     continue;
@@ -953,8 +956,8 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
     // In CLI mode, set a0 = -EINTR to let libuv retry. This creates a busy loop
     // but keeps the server alive for testing purposes.
     const dv = new DataView(memory.buffer);
-    dv.setBigInt64(vmPtr + 80, BigInt(-4), true); // a0 = -EINTR
-    dv.setInt32(vmPtr + 528, 0, true); // STATUS_OK
+    dv.setBigInt64(vmPtr + REG(10), BigInt(-4), true); // a0 = -EINTR
+    dv.setInt32(vmPtr + VM.status, 0, true); // STATUS_OK
     continue;
   }
 
