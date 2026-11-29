@@ -317,6 +317,10 @@
     "fuzz smoke (JS parsers)": [
       "kernel.bus.sync",
       "wasm.wasi.shim"
+    ],
+    "kernel/test_memfs_diff": [
+      "kernel.vfs.link",
+      "kernel.vfs.mounts"
     ]
   },
   "unmapped": {

@@ -107,6 +107,23 @@ await test("path surface: stat/readdir/realpath/mkdir/rename", () => {
   assertEqual(vfs.realpath("/proj/ln"), "/proj/b.txt", "realpath through symlink");
 });
 
+// Found by kernel/test/test_memfs_diff.mjs (WS-2d): symlink(2) clobbered an
+// existing entry, invented missing parents, and crashed under a file.
+await test("symlink: EEXIST on an existing name, ENOENT/ENOTDIR parent, no clobber", () => {
+  const vfs = new KernelVfs();
+  vfs.mkdir("/s", 0o755);
+  vfs.rootMem.createFile("/s/f", "keep");
+  const errnoOf = (fn) => { try { fn(); return 0; } catch (e) { return e.errno; } };
+  assertEqual(errnoOf(() => vfs.symlink("x", "/s/f")), ERRNO.EEXIST, "existing file");
+  assertEqual(vfs.stat("/s/f").isFile, true, "existing file not clobbered");
+  vfs.symlink("nowhere", "/s/dangling");
+  assertEqual(errnoOf(() => vfs.symlink("y", "/s/dangling")), ERRNO.EEXIST, "existing dangling link");
+  assertEqual(vfs.readlinkString("/s/dangling"), "nowhere", "link kept");
+  assertEqual(errnoOf(() => vfs.symlink("y", "/s/missing/l")), ERRNO.ENOENT, "missing parent");
+  assertEqual(errnoOf(() => vfs.symlink("y", "/s/f/l")), ERRNO.ENOTDIR, "parent is a file");
+  assertEqual(vfs.readdir("/s").sort().join(","), "dangling,f", "no directories invented");
+});
+
 await test("named mem mounts resolve longest-prefix and reject cross-mount link", () => {
   const vfs = new KernelVfs({ "/scratch": { backend: "mem" } });
   assertEqual(vfs.mounts().length, 2, "two mounts");

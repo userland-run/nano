@@ -277,7 +277,11 @@ class KernelVfs {
     if (a.prefix !== b.prefix) throw new KernelError(ERRNO.EXDEV);
     this._num(oldPath, (backend) => backend.rename(a.rel, b.rel));
   }
-  symlink(target, path) { this._num(path, (b, rel) => (b.createSymlink(rel, target), 0)); }
+  symlink(target, path) {
+    // POSIX semantics (EEXIST, ENOENT/ENOTDIR parent) where the backend has
+    // them; createSymlink would clobber and invent parent directories.
+    this._num(path, (b, rel) => (typeof b.symlink === "function" ? b.symlink(rel, target) : (b.createSymlink(rel, target), 0)));
+  }
   chmod(path, mode) { this._num(path, (b, rel) => b.chmod(rel, mode)); }
   utimes(path, mtimeSec) { this._num(path, (b, rel) => b.utimes(rel, mtimeSec)); }
   truncate(path, length) { this._num(path, (b, rel) => b.truncate(rel, length)); }

@@ -579,6 +579,25 @@ class MemFS {
     return 0;
   }
 
+  /**
+   * symlink(2): create `path` → `target`. The parent must exist and be a
+   * directory; an existing name (even a dangling link) is EEXIST. Returns 0 or
+   * a negative errno. (createSymlink is the image-seeding helper: it creates
+   * parents and replaces entries.)
+   */
+  symlink(path, target) {
+    const where = this._parentOf(path);
+    if (typeof where === "number") return where;
+    const { dir, name } = where;
+    if (!name || name === "." || name === ".." || dir.children.has(name)) return EEXIST;
+    const node = new FSNode(name, dir, 0o120777, this);
+    node.target = target;
+    node.size = new TextEncoder().encode(target).length;
+    dir.children.set(name, node);
+    this._notify(this._childPath(dir, name), "rename");
+    return 0;
+  }
+
   /** Canonical path of `path` after following symlinks, or ENOENT. */
   realpath(path) {
     const node = this.resolve(path);
