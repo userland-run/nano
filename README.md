@@ -163,9 +163,10 @@ make cov                           # + JS coverage (c8) and the syscalls execute
 One run covers, among others:
 
 - **ISA conformance** — the official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)
-  user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/Zbs/Zicond): 151 of 152 pass; the one known failure
-  is listed in [`test/isa/KNOWN_FAILURES`](test/isa/KNOWN_FAILURES).
-- **Syscall differential** — five freestanding programs run on nano and on real Linux (qemu-user); every
+  user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/Zbs/Zicond): all 152 pass. A new known failure
+  would be listed in [`test/isa/KNOWN_FAILURES`](test/isa/KNOWN_FAILURES).
+- **Syscall differential** — eight freestanding programs (files, fds, events, processes, signals,
+  sockets, memory protection, self-modifying code) run on nano and on real Linux (qemu-user); every
   remaining difference is a triaged entry in [`runners/riscv/DIVERGENCES.md`](runners/riscv/DIVERGENCES.md),
   and an unregistered one fails the run.
 - **ELF and BusyBox tests** — hand-written RV64 programs (FP/IEEE, bit-manipulation, crash signals) and

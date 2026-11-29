@@ -10,6 +10,11 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Fixed
+- LR/SC: an SC succeeds only on the address of a standing LR reservation, and every SC
+  consumes it; an ecall clears it. SC used to always succeed. riscv-tests ISA conformance is
+  now 152/152.
+
 ### Changed
 - The devenv and node-riscv images pin every input:
   - base images by digest

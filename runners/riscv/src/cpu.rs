@@ -736,6 +736,7 @@ unsafe fn exec_block(
                 OP_ECALL => {
                     vm.x = *x; vm.pc = pc.wrapping_add(step);
                     vm.f = *f; vm.fcsr = *fcsr;
+                    clear_reservation();
                     syscall::handle(vm);
                     // Deliver a pending signal at the syscall boundary (unless the
                     // syscall parked or faulted — a parked stdin op is interrupted
@@ -1016,6 +1017,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
                         vm.pc = pc.wrapping_add(step);
                         vm.f = f;
                         vm.fcsr = fcsr;
+                        clear_reservation();
                         syscall::handle(vm);
                         x = vm.x;
                         pc = vm.pc;
@@ -1292,6 +1294,21 @@ fn exec_branch(x: &[u64; 32], funct3: u32, rs1: usize, rs2: usize) -> bool {
 }
 
 /// AMO: atomic memory operations (A-extension)
+// LR/SC reservation (RV64A). LR records the address it loaded; an SC succeeds
+// only on that address while the reservation stands, and every SC (success or
+// failure) consumes it. Every ecall clears it too, as Linux's trap return does:
+// guest threads are switched (cooperatively) and signals delivered only across
+// syscalls, so another thread's store can't land between an LR and its SC
+// without clearing it.
+const NO_RESERVATION: u64 = u64::MAX;
+static mut RESERVATION: u64 = NO_RESERVATION;
+
+/// Drop the LR reservation (on every ecall).
+#[inline(always)]
+pub fn clear_reservation() {
+    unsafe { RESERVATION = NO_RESERVATION; }
+}
+
 #[inline(always)]
 unsafe fn exec_amo(
     base: u32,
@@ -1313,11 +1330,14 @@ unsafe fn exec_amo(
             match amo_op {
                 0x02 => {
                     let val = mem::g_read_i32(base, addr) as i64 as u64;
+                    RESERVATION = addr;
                     if rd != 0 { x[rd] = val; }
                 }
                 0x03 => {
-                    mem::g_write_u32(base, addr, x[rs2] as u32);
-                    if rd != 0 { x[rd] = 0; }
+                    let ok = RESERVATION == addr;
+                    RESERVATION = NO_RESERVATION;
+                    if ok { mem::g_write_u32(base, addr, x[rs2] as u32); }
+                    if rd != 0 { x[rd] = (!ok) as u64; }
                 }
                 _ => {
                     let old = mem::g_read_i32(base, addr);
@@ -1332,11 +1352,14 @@ unsafe fn exec_amo(
             match amo_op {
                 0x02 => {
                     let val = mem::g_read_u64(base, addr);
+                    RESERVATION = addr;
                     if rd != 0 { x[rd] = val; }
                 }
                 0x03 => {
-                    mem::g_write_u64(base, addr, x[rs2]);
-                    if rd != 0 { x[rd] = 0; }
+                    let ok = RESERVATION == addr;
+                    RESERVATION = NO_RESERVATION;
+                    if ok { mem::g_write_u64(base, addr, x[rs2]); }
+                    if rd != 0 { x[rd] = (!ok) as u64; }
                 }
                 _ => {
                     let old = mem::g_read_u64(base, addr);

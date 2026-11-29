@@ -1,4 +1,3 @@
 # riscv-tests that nano fails today, one per line: <test> <workstream>: <reason>.
 # test/isa/run.mjs fails on any failure NOT listed here, and on a listed test
 # that passes (delete its line in the commit that fixes it).
-rv64ua-lrsc WS-4 Stage C: SC.W/SC.D always succeed — no LR reservation is tracked yet
