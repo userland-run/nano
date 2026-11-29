@@ -14,6 +14,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call: # release.yml runs the full matrix on the tag before shipping
   schedule:
     - cron: "0 3 * * *" # nightly: catches drift in the outside world (npm, runners)
 
@@ -47,6 +48,7 @@ jobs:
         run: |
           node tools/gen-syscalls-json.mjs --check
           node tools/gen-host-api.mjs --check
+          node tools/version.mjs check
       - name: Convert to results contract
         run: node tools/junit-to-results.mjs target/nextest/ci/junit.xml --source nano --suite cargo-unit --map test/feature-map.json > userland-results.json
       - name: Publish to status hub

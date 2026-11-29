@@ -1,70 +1,160 @@
 name: release
 
-# Publish the runtime artifacts the app publish pipeline depends on. On every
-# semver tag we build the two conformance wasms and the syscall manifest, and
-# attach them to the GitHub Release for that tag. The catalog CI fetches these
-# by tag (NANO_VERSION) — see userland-run/catalog .github/workflows/publish.yml.
+# Ship a release from a semver tag (vX.Y.Z or vX.Y.Z-rc.N):
+#   1. test     — the full test matrix (test.yml) on the tagged commit
+#   2. build    — the version sources agree with the tag and CHANGELOG.md has its
+#                 section; build the runtimes; assemble dist/ (wasms, syscall
+#                 manifest, the npm tarball, CycloneDX SBOMs, SHA256SUMS);
+#                 attest build provenance for every asset (Sigstore-signed,
+#                 `gh attestation verify <file> -R userland-run/nano`)
+#   3. publish  — create the GitHub Release with notes from CHANGELOG.md and
+#                 upload dist/ (never replaces an existing asset); publish the
+#                 npm package with provenance when NPM_TOKEN is configured
+#
+# workflow_dispatch is a dry run: steps 1-2 on the chosen ref, no attestation,
+# no release, no npm. The catalog CI fetches nano.min.wasm / nano.trace.wasm /
+# nano-syscalls.json by tag (NANO_VERSION). The checklist is in
+# docs/release-checklist.md.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write   # create/upload to the release for this tag
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  artifacts:
+  test:
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  build:
+    needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write      # Sigstore signing of the provenance attestation
+      attestations: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # Pinned nightly + rust-src + wasm targets, straight from rust-toolchain.toml:
-      # the shared-memory wasm needs build-std, and a later nightly's wasm-ld
-      # rejects the host env imports this one links fine.
-      - name: Install the pinned toolchain (rust-toolchain.toml)
-        run: bash .github/scripts/install-toolchain.sh
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
 
-      # Git LFS pulls the real runners/riscv/images/busybox the busybox runtime
-      # bundles. No `|| true`: `make build-busybox` also refuses an LFS pointer.
+      # Cargo.toml = Cargo.lock = package.json = package-lock.json, and on a tag:
+      # tag == v<version> and CHANGELOG.md has a "## [<version>]" section.
+      - name: Version check
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            node tools/version.mjs check --tag "$GITHUB_REF_NAME"
+          else
+            node tools/version.mjs check
+          fi
+          echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
+
+      # Pinned nightly + rust-src + wasm targets, straight from rust-toolchain.toml.
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: bash .github/scripts/install-toolchain.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            runners/boa/crate -> target
+      - name: Install cargo-cyclonedx (SBOM)
+        run: cargo install --locked cargo-cyclonedx@0.5.10
+
+      # The real runners/riscv/images/busybox that nano.busybox.wasm embeds
+      # (`make build-busybox` refuses an LFS pointer).
       - name: Pull LFS binaries
         run: git lfs pull --include=runners/riscv/images/busybox
 
-      # nano.min.wasm     — plain runtime: pass/fail + golden output + budgets.
-      # nano.trace.wasm   — same emulator + per-syscall debug_log(0x0A) for coverage.
-      # nano.busybox.wasm — bare emulator + BusyBox guest (SDK/terminal smoke runs).
-      # boa.wasm          — scripting engine (independent crate, own linear memory).
+      # nano.min.wasm     — plain runtime (also the npm package's wasm/nano.wasm)
+      # nano.trace.wasm   — same emulator + per-syscall debug_log for coverage
+      # nano.busybox.wasm — bare emulator + embedded BusyBox guest
+      # boa.wasm          — scripting engine (independent crate)
       - name: Build runtime wasms
-        run: |
-          make build-min
-          make build-trace
-          make build-busybox
-          make build-boa
+        run: make build-min build-trace build-busybox build-boa
 
-      # nano-syscalls.json — authoritative supported-syscall set for the gate.
-      - name: Generate syscall manifest
-        run: node tools/gen-syscalls-json.mjs > wasm/nano-syscalls.json
+      - name: Install the pinned tooling (typescript, publint, attw)
+        run: npm ci --ignore-scripts
 
-      - name: Show artifacts
-        run: ls -lh wasm/nano.min.wasm wasm/nano.trace.wasm wasm/nano.busybox.wasm wasm/boa.wasm wasm/nano-syscalls.json
+      - name: Assemble dist/ (assets, npm tarball, SBOMs, SHA256SUMS)
+        run: bash tools/release-dist.sh dist
 
-      - name: Upload to release
+      # The tarball as a consumer sees it (publint, attw, strict TS, install smoke).
+      - name: Package check
+        run: node tools/check-package.mjs
+
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write      # create the release + upload assets
+      id-token: write      # npm provenance
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify the checksums
+        run: cd dist && sha256sum --check --strict SHA256SUMS
+
+      # Fails if the release already exists: assets are never replaced.
+      - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --notes "nano runtime ${GITHUB_REF_NAME}: conformance wasms + syscall manifest." \
-            --verify-tag 2>/dev/null \
-          || echo "release ${GITHUB_REF_NAME} already exists; uploading assets"
-          gh release upload "${GITHUB_REF_NAME}" \
-            wasm/nano.min.wasm \
-            wasm/nano.trace.wasm \
-            wasm/nano.busybox.wasm \
-            wasm/boa.wasm \
-            wasm/nano-syscalls.json \
-            --clobber
+          node tools/version.mjs notes "$VERSION" > notes.md
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md $prerelease dist/*
+
+      # Prereleases go to the `next` dist-tag. Without NPM_TOKEN this step is a
+      # no-op (the package is in the release assets either way).
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::notice::NPM_TOKEN is not configured; skipping npm publish"
+            exit 0
+          fi
+          tag=latest
+          case "$VERSION" in *-*) tag=next ;; esac
+          npm publish "dist/userland-run-nano-$VERSION.tgz" --provenance --access public --tag "$tag"

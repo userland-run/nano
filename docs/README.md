@@ -15,12 +15,15 @@ faster tiers are validated against.
 |------|----------------|
 | [Architecture](architecture.md) | The platform: kernel + peer runners (riscv/node/wasm/boa) + apps, the dependency rule, and the terminal model/render split |
 | [RISC-V Runner](riscv-runner.md) | The emulator core — Bellard-style interpreter, memory layout, the 12,680-byte VM struct, threading, and the `runners/riscv/src/` source map |
-| [Syscalls](syscalls.md) | The RISC-V runner's Linux syscall ABI (~80 syscalls), by category and handling mode |
+| [Syscalls](syscalls.md) | The RISC-V runner's Linux syscall ABI (110 syscalls), by category and handling mode |
 | [Host API](host-api.md) | The RISC-V runner's WASM imports/exports and the FS_PENDING request/response protocol |
 | [Virtual Server](virtual-server.md) | Injecting browser HTTP requests into in-guest Node servers for the preview iframe |
 | [Build Guide](build.md) | Build targets, feature flags, WASM memory config, and the test suite |
 | [Testing](testing.md) | The test layers, their known-gap registries, fuzzing, coverage ratchets |
 | [Browser support](browser-support.md) | COOP/COEP requirements, behavior without isolation, the tested browser matrix |
+| [Trust model](trust-model.md) | What each tier enforces (and doesn't): emulator, nodert, wasm, Boa; which to use for untrusted code |
+| [Stability](stability.md) | The semver surface: host API, wasm ABI, bus IDL, syscall manifest; deprecations; supported environments |
+| [Release checklist](release-checklist.md) | Cutting a release: version, tag, what the release workflow checks and ships |
 
 ## Quick orientation
 

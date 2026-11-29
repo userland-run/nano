@@ -1,0 +1,163 @@
+# Changelog
+
+All notable changes to NanoVM are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/). The versioned surface is the JS host API,
+the wasm ABI (`vm_abi_version`), the kernel bus IDL (`PROTOCOL_MAJOR`) and the
+`nano-syscalls.json` schema.
+
+Release notes are generated from this file: `node tools/version.mjs notes <version>`.
+
+## [Unreleased]
+
+### Added
+- npm package `@userland-run/nano`: `NanoVM` plus `./kernel`, `./runners/node`,
+  `./runners/wasm`, `./boa` and `./wasm/*`. It ships TypeScript declarations generated from
+  the JSDoc and is checked in CI with publint, attw, a strict TypeScript consumer and an
+  install smoke test.
+- wasm ABI handshake: `vm_abi_version()` (ABI 1) and `vm_version_ptr/len`. The host refuses a
+  mismatched `nano.wasm`. Every struct offset comes from `vm-layout.generated.mjs`, which is
+  generated from `types.rs`.
+- POSIX signals: real `rt_sigframe`/`ucontext`, `sa_mask`, `SA_NODEFER`, `SA_RESETHAND`,
+  `SA_ONSTACK`, `SA_RESTART`, `sigaltstack`, `rt_sigsuspend`, `rt_sigtimedwait`,
+  `setitimer`/`alarm`, SIGCHLD on child exit, SIGPIPE, and handlers for SIGSEGV, SIGILL and
+  SIGTRAP.
+- Memory faults: null-pointer and wild guest accesses raise SIGSEGV (exit 139).
+- Dynamically linked programs (`PT_INTERP`, `AT_BASE`): Alpine's musl userland runs, `apk`
+  included.
+- `execve` runs `#!` scripts.
+- Syscalls:
+  - files: `ftruncate`, `truncate`, `linkat`, `symlinkat`, `fchmod`, a real `utimensat`
+  - processes: real pids, `kill`/`tkill`/`tgkill` routing, `socketpair`, `madvise`,
+    `sigpending`
+  - waiting: blocking `timerfd`, real `nanosleep`/`clock_nanosleep`
+  - readiness: `ppoll`/`epoll` for pipes
+- Zba/Zbb/Zbs/Zicond, reported in `/proc/cpuinfo`.
+- WASI preview1 on the wasm tier passes the official wasi-testsuite (72/72): per-fd rights,
+  path and symlink semantics, nanosecond timestamps.
+- MemFS: Linux path-walk semantics (`..`, ELOOP, ENOTDIR, trailing slash), enforced access
+  modes, `O_APPEND`, nanosecond mtime/atime, `utimens`.
+- nodert:
+  - `fs`: streams, `FileHandle`, `opendir`, `cp`
+  - async `zlib`, `crc32`
+  - `util.isDeepStrictEqual`
+- Signals reach every tier. SIGKILL settles `runNode`/`runWasm`, and the VM delegates
+  signals to the guest.
+- `registerLazyFile` (fetch a file on first access) and binary-safe
+  `VirtualServer.injectConnection`, both formerly SDK-only.
+- `/proc/version`. `uname` and `/proc/version_signature` report the build's version.
+- Test program:
+  - riscv-tests ISA conformance (151/152)
+  - a syscall differential against qemu-user (309 rows, 3 registered divergences)
+  - MemFS vs Linux `fs` (0 divergences)
+  - browser e2e on Chromium, Firefox and WebKit
+  - seeded fuzzers
+  - coverage ratchets
+  - status-hub mapping for every suite
+
+### Changed
+- Floating point is IEEE-correct: static and dynamic rounding modes, a fused `fma`, `fflags`,
+  canonical NaNs and saturating conversions.
+- A crashing guest exits by signal (128 + signum) instead of 0.
+- Illegal encodings raise SIGILL instead of executing as other instructions.
+- Guest randomness (`getrandom`, `AT_RANDOM`, `/dev/urandom`) comes from the host CSPRNG.
+- Host import `emscripten_date_now` is renamed `host_now_ms`; the host still provides the old
+  name. `vm_status` replaces `debug_status`, which remains as an alias.
+- Snapshot format v2 records the ABI and build and keeps file timestamps. Restore refuses a
+  snapshot that doesn't fit the VM before writing anything; v1 snapshots still load.
+- One errno table (`kernel/errno.mjs`) everywhere. Every Linux errno that WASI shares now
+  maps to its WASI number instead of EIO.
+- The syscall manifest (`nano-syscalls.json`) and the host API tables in `docs/host-api.md`
+  are generated from the Rust sources.
+- The toolchain is pinned (`nightly-2026-02-17`), lockfiles are committed, and `wasm/*.wasm`
+  are build outputs, no longer tracked.
+
+### Fixed
+- brk/mmap/mremap: bounded regions, no stale memory on growth, no mmap into the stack.
+- The virtual server recycles connection slots, streams large requests and bounds its
+  backlog. A request over 32 KB used to overwrite the wasm heap.
+- `execve` validates the new image before the point of no return.
+- Vectored I/O and guest loops are bounded (IOV_MAX, nfds).
+- Pipes report EAGAIN and EPIPE correctly, and `F_SETFL` on one end no longer changes the
+  other.
+- `symlink(2)` no longer clobbers an existing entry. A tar archive can no longer hang the
+  loader.
+- Many nodert `fs` and `Buffer` fidelity fixes, found by a builtins differential corpus.
+- An idle nodert event loop sleeps instead of spinning.
+- The sqlite/DuckDB service reports statement errors and binds parameters.
+
+### Security
+- Closed kernel capability bypasses:
+  - `..` and symlink escapes from fs scopes
+  - cross-process fds and pipes
+  - unchecked `proc.kill` and `net.fetch_open_raw`
+  - `fs.open` with write flags under read-only caps
+  - caps not inherited by child processes
+- The host is hardened against guests: guest buffers are range-checked (EFAULT), request
+  handling is wrapped (EIO), and signal numbers can no longer abort the wasm.
+- Boa sandbox limits are on by default. The fetch bridge follows redirects hop by hop, and
+  its CORS proxy is opt-in and strips credentials.
+- The wasm module cache is keyed by SHA-256 instead of FNV-32.
+
+### Removed
+- Ten exports nothing used, the legacy `vm_bundled_elf_*` aliases, and the duplicate RVC
+  fast path in the interpreter.
+
+## [0.3.0] - 2026-10-11
+
+### Added
+- The guest shell runs wasm-tier apps: `execve` bridges to wasm32-wasip1 programs.
+- Full WASI preview1 surface on the wasm tier.
+- `exifstrip`: lossless photo-metadata removal as a wasm32-wasip1 core app.
+
+### Fixed
+- nodert no longer passes `process`, `Buffer` or `console` as CommonJS wrapper parameters.
+
+## [0.2.2] - 2026-10-11
+
+### Fixed
+- Fork-inherited sockets stay alive when a child closes them (httpd).
+- SharedArrayBuffer-backed bytes are copied before `TextDecoder.decode` (browser host engine).
+
+## [0.2.1] - 2026-10-11
+
+### Added
+- The repository is one shared kernel plus peer runners: riscv, node (nodert), wasm, boa.
+- nodert runs Node.js programs on the host JS engine:
+  - streams, net/http, crypto, ESM, `worker_threads`, `child_process`
+  - the real TypeScript compiler and opencode
+- The wasm tier runs wasip1 apps as kernel processes, with a module cache and inspection.
+- Kernel-native applets, difftested against BusyBox.
+- `apps/core`: ripgrep and Photon as wasm32-wasip1 apps.
+
+### Fixed
+- File-descriptor offset sharing, fork/exec, path handling and host robustness.
+
+## [0.2.0] - 2026-06-30
+
+### Added
+- Boa scripting layer (`boa.wasm` + loader + bridge).
+- Host-fetch network bridge through the `/dev/__net__` sentinel.
+- Catalog integration: install and run busybox, node and the toolchain from the guest VFS.
+- `snapshotApp` for generic warm snapshots.
+- Release artifacts for the publish pipeline: `nano.min.wasm`, `nano.trace.wasm`,
+  `nano.busybox.wasm`, `boa.wasm`, `nano-syscalls.json`.
+- `pwrite64`, `pwritev`, `riscv_flush_icache`, `io_uring_setup` (ENOSYS).
+- Terminal scrollback ring and a scroll-aware viewport snapshot.
+
+### Changed
+- `nano.wasm` is slim by default: node and devenv come from the catalog.
+- The node image is built with small-icu.
+
+## [0.1.0] - 2026-02-24
+
+### Added
+- First release: an RV64GC Linux userland emulator compiled to WebAssembly. It runs BusyBox
+  and Node.js in the browser, with an in-memory filesystem and snapshots.
+
+[Unreleased]: https://github.com/userland-run/nano/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/userland-run/nano/compare/v0.2.2...v0.3.0
+[0.2.2]: https://github.com/userland-run/nano/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/userland-run/nano/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/userland-run/nano/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/userland-run/nano/releases/tag/v0.1.0
