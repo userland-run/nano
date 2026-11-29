@@ -396,6 +396,18 @@ await test("out-of-bounds guest pointers are EFAULT, never a trap", async () => 
   assertEqual(shim.fd_write(1, end - 4, 4, 0), 21, "fd_write iovec past the end");
 });
 
+await test("fd_readdir: a cookie past the end (incl. u64 -1) lists nothing", async () => {
+  // Found by the nightly fuzzer: a cookie of -1 indexed the dirent list at -1.
+  const { shim, dv, CWD } = await setup();
+  for (const cookie of [-1, -1n, 2n ** 64n - 1n, 1000n]) {
+    dv().setUint32(64, 0xdead, true);
+    assertEqual(shim.fd_readdir(CWD, 4096, 512, cookie, 64), 0, `fd_readdir cookie ${cookie} → ESUCCESS`);
+    assertEqual(dv().getUint32(64, true), 0, `cookie ${cookie}: no bytes used`);
+  }
+  assertEqual(shim.fd_readdir(CWD, 4096, 512, 0n, 64), 0, "cookie 0 still lists");
+  assert(dv().getUint32(64, true) >= 48, "cookie 0 lists . and .. at least");
+});
+
 await test("kernel errnos map to their WASI numbers (not the EIO fallback)", () => {
   // wasi_snapshot_preview1 `errno` values for a spread of names, incl. ones the
   // old 25-entry table sent to EIO.

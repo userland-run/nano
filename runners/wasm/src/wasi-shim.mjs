@@ -829,7 +829,10 @@ function createWasiShim(ctx) {
       const dv = view(), mem = bytes();
       const DIRENT = 24; // d_next(u64) d_ino(u64) d_namlen(u32) d_type(u8)+pad
       let offset = 0;
-      for (let i = Number(cookie); i < e._dirents.length; i++) {
+      // The cookie is a u64: a negative i64 is a huge cookie (past the end).
+      const c = BigInt.asUintN(64, BigInt(cookie));
+      const first = c > BigInt(e._dirents.length) ? e._dirents.length : Number(c);
+      for (let i = first; i < e._dirents.length; i++) {
         if (offset + DIRENT > bufLen) { offset = bufLen; break; }
         const ent = e._dirents[i];
         const nameBytes = encoder.encode(ent.name);
