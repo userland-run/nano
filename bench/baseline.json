@@ -1,0 +1,104 @@
+{
+  "date": "2026-11-29",
+  "host": "linux-x64",
+  "node": "v22.23.5",
+  "wasm": "wasm/nano.min.wasm",
+  "results": [
+    {
+      "name": "array-sort",
+      "native_ms": 50,
+      "nano_ms": 5682,
+      "insns": 2894700000,
+      "mips": 314,
+      "slowdown": 113.6
+    },
+    {
+      "name": "buffer-ops",
+      "native_ms": 53,
+      "nano_ms": 35786,
+      "insns": 15393300000,
+      "mips": 393,
+      "slowdown": 675.2
+    },
+    {
+      "name": "crypto-hash",
+      "native_ms": 16,
+      "nano_ms": 2359,
+      "insns": 1028600000,
+      "mips": 171,
+      "slowdown": 147.4
+    },
+    {
+      "name": "fib",
+      "native_ms": 371,
+      "nano_ms": 191467,
+      "insns": 79051700000,
+      "mips": 406,
+      "slowdown": 516.1
+    },
+    {
+      "name": "http-throughput",
+      "native_ms": 31,
+      "nano_ms": 1463,
+      "insns": 0,
+      "mips": null,
+      "slowdown": 47.2
+    },
+    {
+      "name": "json-parse",
+      "native_ms": 117,
+      "nano_ms": 7935,
+      "insns": 2720600000,
+      "mips": 245,
+      "slowdown": 67.8
+    },
+    {
+      "name": "loop-compute",
+      "native_ms": 44,
+      "nano_ms": 73975,
+      "insns": 29707000000,
+      "mips": 385,
+      "slowdown": 1681.3
+    },
+    {
+      "name": "math-compute",
+      "native_ms": 17,
+      "nano_ms": 19261,
+      "insns": 8474800000,
+      "mips": 375,
+      "slowdown": 1133
+    },
+    {
+      "name": "object-create",
+      "native_ms": 29,
+      "nano_ms": 1757,
+      "insns": 1178700000,
+      "mips": 228,
+      "slowdown": 60.6
+    },
+    {
+      "name": "react-like",
+      "native_ms": 23,
+      "nano_ms": 2806,
+      "insns": 1187000000,
+      "mips": 196,
+      "slowdown": 122
+    },
+    {
+      "name": "regex",
+      "native_ms": 40,
+      "nano_ms": 11534,
+      "insns": 4147600000,
+      "mips": 281,
+      "slowdown": 288.4
+    },
+    {
+      "name": "string-ops",
+      "native_ms": 14,
+      "nano_ms": 1539,
+      "insns": 1215500000,
+      "mips": 245,
+      "slowdown": 109.9
+    }
+  ]
+}

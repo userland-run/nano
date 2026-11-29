@@ -4,8 +4,8 @@ name: bench
 # the host's Node.js vs the RISC-V Node.js inside NanoVM (bench/run.mjs), on the
 # release runtime. The results are uploaded. Once bench/baseline.json exists
 # (recorded from this job's artifact on the same runner type), a benchmark
-# whose slowdown (nano/native) grows past the baseline by more than 35% fails
-# the run.
+# that runs more than 35% slower than the baseline (guest MIPS; else the
+# nano/native slowdown) fails the run.
 
 on:
   schedule:

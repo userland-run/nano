@@ -12,8 +12,10 @@
 //   node bench/run.mjs [names…] [--json out.json] [--compare baseline.json]
 //        [--tolerance 0.35] [--timeout 300] [--write-baseline]
 //
-// --compare fails (exit 1) when a benchmark's slowdown exceeds the baseline's
-// by more than --tolerance, or when one fails to run. --write-baseline writes
+// --compare fails (exit 1) when a benchmark gets slower than the baseline by
+// more than --tolerance, or when one fails to run. "Slower" is measured as the
+// guest's MIPS where the run counts instructions (the emulator's own speed,
+// with no noise from a native time of a few ms), else as the slowdown. --write-baseline writes
 // the results to bench/baseline.json. NANOVM_WASM picks the wasm (CI: the
 // release runtime, wasm/nano.min.wasm, so no trace overhead).
 
@@ -83,7 +85,15 @@ if (basePath) {
   const base = JSON.parse(readFileSync(basePath, "utf8"));
   for (const b of base.results ?? []) {
     const r = results.find((x) => x.name === b.name);
-    if (!r || r.slowdown == null || b.slowdown == null) continue;
+    if (!r) continue;
+    if (r.mips && b.mips) {
+      const floor = b.mips / (1 + tolerance);
+      const verdict = r.mips < floor ? "REGRESSION" : "ok";
+      console.log(`  ${verdict.padEnd(10)} ${b.name}: ${r.mips} MIPS vs baseline ${b.mips} (floor ${floor.toFixed(0)})`);
+      if (verdict !== "ok") failed.push(`${b.name}: ${r.mips} MIPS < ${floor.toFixed(0)}`);
+      continue;
+    }
+    if (r.slowdown == null || b.slowdown == null) continue;
     const limit = b.slowdown * (1 + tolerance);
     const verdict = r.slowdown > limit ? "REGRESSION" : "ok";
     console.log(`  ${verdict.padEnd(10)} ${b.name}: ${r.slowdown}x vs baseline ${b.slowdown}x (limit ${limit.toFixed(1)}x)`);

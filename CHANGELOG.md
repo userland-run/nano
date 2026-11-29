@@ -75,6 +75,9 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- The weekly bench job gates on `bench/baseline.json` (recorded on the CI runner): a
+  benchmark more than 35% below its baseline guest MIPS fails. Where no instructions are
+  counted, it still compares the slowdown.
 - `KernelOptions.mounts` types only `"mem"` mounts: `"opfs"` and `"cas"` always threw
   ENOSYS. The error now points at `kernel.vfs.persist()`.
 - `ERRNO`, `NS`, `ST` and `NATIVE_APPLETS` are frozen.

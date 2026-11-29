@@ -25,7 +25,10 @@ time, including VM startup.
 
 loop-compute and math-compute were 58.2 s and 15.4 s in the measurement below, and are
 52.4 s and 13.7 s here. The interpreter runs at 250–590 MIPS. CI reruns the benchmarks
-weekly (`.github/workflows/bench.yml`), on the CI runner. The sections below are the
+weekly (`.github/workflows/bench.yml`), on the CI runner, and fails when one runs more than
+35% slower than `bench/baseline.json` (guest MIPS, or the slowdown where no instructions are
+counted). The baseline was recorded on that runner (linux-x64, Node 22) on 2026-11-29, where the
+interpreter runs at 170–410 MIPS. The sections below are the
 earlier analysis, kept for its reasoning; their absolute numbers come from older builds.
 
 ## Implemented: block-engine rework (measurement-driven)
