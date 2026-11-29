@@ -25,7 +25,7 @@ export { SyncCaller, SabChannel, SYNC_WINDOW, SYNC_HEADER, ST } from "./bus/sab-
 export { MemFS, FSNode } from "./vfs/memfs.mjs";
 export { KernelVfs } from "./vfs/vfs.mjs";
 export { SpawnRouter } from "./proc/router.mjs";
-export { normalizeCaps, capsIsSubset, capsSubsetViolation, capsIntersect, checkCap, inScopes } from "./caps/caps.mjs";
+export { normalizeCaps, capsIsSubset, capsSubsetViolation, capsIntersect, checkCap, inScopes, spawnCapFor } from "./caps/caps.mjs";
 export * as capProfiles from "./caps/profiles.mjs";
 export { isNode, spawnWorker, workerContext, createModuleUrl, supportsBlobUrls, requireSharedMemory } from "./platform.mjs";
 export { ERRNO, ERRNO_NAMES, KernelError } from "./errno.mjs";

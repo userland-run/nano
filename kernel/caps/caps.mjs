@@ -292,8 +292,8 @@ function checkCap(opcode, args, caps, vfs) {
     }
     case NS.proc: {
       if (opcode === OP["proc.spawn"]) {
-        const tier = args?.tier ?? "vm";
-        if (!caps.spawn[tier]) throw KernelError.capDenied(`spawn.${tier}`);
+        const cap = spawnCapFor(args?.tier ?? "vm");
+        if (!caps.spawn[cap]) throw KernelError.capDenied(`spawn.${cap}`);
       }
       return;
     }
@@ -310,4 +310,14 @@ function checkCap(opcode, args, caps, vfs) {
   }
 }
 
-export { normalizeCaps, capsIsSubset, capsSubsetViolation, capsIntersect, checkCap, inScopes };
+/**
+ * The spawn capability a tier needs. The tiers without a capability of
+ * their own reuse their engine's: kernel-native applets stand in for BusyBox
+ * applets (and fall back to the VM), so they need spawn.vm; a wasm-app is a
+ * wasm32-wasip1 program, so it needs spawn.wasm.
+ */
+function spawnCapFor(tier) {
+  return tier === "kernel" ? "vm" : tier === "wasm-app" ? "wasm" : tier;
+}
+
+export { normalizeCaps, capsIsSubset, capsSubsetViolation, capsIntersect, checkCap, inScopes, spawnCapFor };

@@ -12,7 +12,7 @@
 import { fetchPolicyFromCaps } from "../net/fetch-bridge.mjs";
 import { ERRNO, KernelError } from "../errno.mjs";
 import { OP, OP_NAMES } from "./opcodes.mjs";
-import { checkCap } from "../caps/caps.mjs";
+import { checkCap, spawnCapFor } from "../caps/caps.mjs";
 
 class SyscallBusHub {
   /** @param {import("../kernel.mjs").Kernel} kernel */
@@ -114,6 +114,8 @@ function buildHandlers(hub) {
     bytes: vfs().write(a.fd, new Uint8Array(a.data), a.pos ?? 0, p.pid),
   }));
   h.set(OP["fs.stat"], (p, a) => vfs().stat(a.path, true));
+  h.set(OP["fs.fstat"], (p, a) => vfs().fstat(a.fd, p.pid));
+  h.set(OP["fs.copyfile"], (p, a) => (vfs().copyFile(a.path, a.path2, a.flags ?? 0), {}));
   h.set(OP["fs.lstat"], (p, a) => vfs().stat(a.path, false));
   h.set(OP["fs.readdir"], (p, a) => {
     // `types: true` adds per-entry types + inodes in the same call (WASI fd_readdir).
@@ -315,7 +317,8 @@ function buildHandlers(hub) {
     // spawn capability against the RESOLVED tier (the generic checkCap saw
     // only the caller-declared default).
     const { tier, command } = hub.kernel.router.route(a.argv ?? [], a.hints ?? {});
-    if (!p.caps.spawn[tier]) throw KernelError.capDenied(`spawn.${tier}`, command);
+    const cap = spawnCapFor(tier);
+    if (!p.caps.spawn[cap]) throw KernelError.capDenied(`spawn.${cap}`, command);
     const delegate = hub.kernel.router.delegateFor(tier);
     if (!delegate) {
       throw new KernelError(ERRNO.ENOSYS, undefined, `no ${tier} spawn delegate registered`);

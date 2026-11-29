@@ -232,6 +232,39 @@ class KernelVfs {
     return r;
   }
 
+  /** stat of a kernel fd (the open file, even after its path is unlinked). */
+  fstat(fd, owner = HOST_OWNER) {
+    const e = this._getFd(fd, owner);
+    if (typeof e.mount.backend.fstatObj !== "function") throw new KernelError(ERRNO.ENOSYS);
+    const r = e.mount.backend.fstatObj(e.backendFd);
+    if (typeof r === "number") throw KernelError.fromNegative(r);
+    return r;
+  }
+
+  /**
+   * Copy the regular file `from` to `to`, creating or truncating it, with
+   * `from`'s permission bits. flags & 1 (COPYFILE_EXCL): fail with EEXIST if
+   * `to` exists. Works across mounts.
+   */
+  copyFile(from, to, flags = 0) {
+    const st = this.stat(from, true);
+    if (st.isDir) throw new KernelError(ERRNO.EISDIR, undefined, from);
+    const src = this.open(from, 0 /* O_RDONLY */, 0);
+    try {
+      const data = new Uint8Array(st.size);
+      let off = 0;
+      while (off < data.length) {
+        const n = this.read(src, data, off, data.length - off, off);
+        if (n <= 0) break;
+        off += n;
+      }
+      const dst = this.open(to, 0x1 | 0x40 | 0x200 | ((flags & 1) ? 0x80 : 0), st.mode & 0o7777);
+      try { if (off) this.write(dst, data.subarray(0, off), 0); } finally { this.close(dst); }
+    } finally {
+      this.close(src);
+    }
+  }
+
   readdir(path) {
     const m = this.resolveMount(path);
     const r = m.backend.readdirNames(m.rel);

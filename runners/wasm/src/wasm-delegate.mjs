@@ -16,16 +16,15 @@ import { runWasm } from "./wasm-runtime.mjs";
  */
 function registerWasmDelegate(kernel) {
   // Route a resolved-to-.wasm command to the wasm tier (T1).
-  const origRoute = kernel.router.route.bind(kernel.router);
-  kernel.router.route = (argv, hints = {}) => {
+  const removeRule = kernel.router.addRule((argv, hints = {}) => {
     const cmd = argv?.[0] ?? "";
     if ((/\.wasm$/.test(cmd) || hints.isWasm) && kernel.router.delegateFor("wasm")) {
       return { tier: "wasm", command: cmd.slice(cmd.lastIndexOf("/") + 1) };
     }
-    return origRoute(argv, hints);
-  };
+    return null;
+  });
 
-  return kernel.router.registerDelegate("wasm", async (req) => {
+  const removeDelegate = kernel.router.registerDelegate("wasm", async (req) => {
     const { parent, argv, cwd, env, caps, wait } = req;
     const path = resolveOnPath(kernel, argv[0], cwd);
     if (!path) return { exitCode: 127, stderr: `${argv[0]}: not found\n`, stdout: "" };
@@ -44,6 +43,7 @@ function registerWasmDelegate(kernel) {
       .then((r) => { stdout.closeWrite(); stderr.closeWrite(); kernel.proc.exit(child.pid, r.exitCode); });
     return { pid: child.pid, stdin: stdin.id, stdout: stdout.id, stderr: stderr.id };
   });
+  return () => { removeRule(); removeDelegate(); };
 }
 
 // PATH walk over the VFS (UL-SPEC/applets R1 — the symlink farm is the source

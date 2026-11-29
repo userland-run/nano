@@ -624,6 +624,16 @@ class MemFS {
     if (typeof L === "number") return L;
     const node = L.node;
     if (!node) return ENOENT;
+    return this._statOf(node);
+  }
+
+  /** stat of an open file: its node, even after the path was unlinked or renamed. */
+  fstatObj(hostFd) {
+    const e = this.openFiles.get(hostFd);
+    return e ? this._statOf(e.node) : EBADF;
+  }
+
+  _statOf(node) {
     const t = nodeTimes(node);
     return {
       ino: node.ino,

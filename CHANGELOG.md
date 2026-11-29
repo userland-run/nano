@@ -20,8 +20,17 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - A fork copies only non-zero pages: about 12.7 MiB RSS per forked shell.
   - Processes holding sockets still fork serialized. See `docs/concurrency.md`.
 - `vm_interrupt_pending` export.
+- Bus protocol 1.1: `fs.fstat` (stat an open fd, even after an unlink) and `fs.copyfile`
+  (with `COPYFILE_EXCL`) answer now; they returned ENOSYS. The opcodes that still have no
+  handler are marked reserved.
+- `SpawnRouter.addRule(rule)`: a runner adds a routing rule (consulted after pins, before
+  the defaults) instead of wrapping `route()`. The wasm runner's `*.wasm` rule uses it, and
+  its unregister now removes the rule too.
 
 ### Fixed
+- Spawning the kernel-applet and wasm-app tiers checked capabilities (`spawn.kernel`,
+  `spawn.wasm-app`) that no profile grants. They need their engine's: `spawn.vm` and
+  `spawn.wasm` (`spawnCapFor`).
 - `open()` returns the lowest free fd, including 0–2. The host allocated from 3, so a
   background job (`cmd &`, whose stdin ash reopens as fd 0) failed with
   `can't open '/dev/null'`.

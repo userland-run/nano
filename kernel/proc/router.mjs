@@ -15,6 +15,22 @@ class SpawnRouter {
     this._pins = new Map(Object.entries(pins));
     /** @type {Map<string, Function>} tier → spawn delegate */
     this._delegates = new Map();
+    /** @type {Array<(argv: string[], hints: object) => ({ tier: string, command: string } | null)>} */
+    this._rules = [];
+  }
+
+  /**
+   * Add a routing rule, consulted after pins and before the built-in
+   * defaults: `(argv, hints) => { tier, command }` to route, or null to pass.
+   * A runner registers its rule here (the wasm runner claims `*.wasm`)
+   * instead of wrapping route(). Returns a remove fn.
+   */
+  addRule(rule) {
+    this._rules.push(rule);
+    return () => {
+      const i = this._rules.indexOf(rule);
+      if (i >= 0) this._rules.splice(i, 1);
+    };
   }
 
   /**
@@ -51,6 +67,10 @@ class SpawnRouter {
     const command = basename(argv?.[0] ?? "");
     const pinned = this._pins.get(command);
     if (pinned) return { tier: pinned, command };
+    for (const rule of this._rules) {
+      const r = rule(argv, hints);
+      if (r) return r;
+    }
     // Shebang forms: "#!/usr/bin/node", "#!/usr/bin/env node" (§12.1).
     if (command === "node" || /(^|[/\s])node\b/.test((hints.shebang ?? "").replace(/^#!\s*/, ""))) {
       // The common fast path — but only when a nodert delegate exists;

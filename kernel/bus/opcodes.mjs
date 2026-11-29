@@ -12,7 +12,7 @@
 // kernel/caps/caps.mjs, a handler in the hub, and a conformance test.
 
 const PROTOCOL_MAJOR = 1;
-const PROTOCOL_MINOR = 0;
+const PROTOCOL_MINOR = 1; // 1: fs.fstat and fs.copyfile answer (they were ENOSYS)
 
 const NS = {
   fs: 0x01,
@@ -59,7 +59,7 @@ const OP = {
   "proc.getcwd": code(NS.proc, 0x05),
   "proc.chdir": code(NS.proc, 0x06),
   "proc.pipe": code(NS.proc, 0x07),
-  "proc.dup": code(NS.proc, 0x08),
+  "proc.dup": code(NS.proc, 0x08), // reserved: no handler yet (answers ENOSYS)
   "proc.list": code(NS.proc, 0x09),
   "proc.stdio_write": code(NS.proc, 0x0a),
   "proc.stdio_read": code(NS.proc, 0x0b),
@@ -71,11 +71,11 @@ const OP = {
   "net.listen": code(NS.net, 0x01),
   "net.close_listener": code(NS.net, 0x02),
   "net.connect_loopback": code(NS.net, 0x03),
-  "net.accept": code(NS.net, 0x04),
-  "net.sock_read": code(NS.net, 0x05),
-  "net.sock_write": code(NS.net, 0x06),
-  "net.sock_shutdown": code(NS.net, 0x07),
-  "net.resolve": code(NS.net, 0x08),
+  "net.accept": code(NS.net, 0x04), // reserved: no handler yet (answers ENOSYS)
+  "net.sock_read": code(NS.net, 0x05), // reserved: no handler yet (answers ENOSYS)
+  "net.sock_write": code(NS.net, 0x06), // reserved: no handler yet (answers ENOSYS)
+  "net.sock_shutdown": code(NS.net, 0x07), // reserved: no handler yet (answers ENOSYS)
+  "net.resolve": code(NS.net, 0x08), // reserved: no handler yet (answers ENOSYS)
   "net.fetch_open": code(NS.net, 0x09),
   "net.fetch_read": code(NS.net, 0x0a),
   "net.fetch_abort": code(NS.net, 0x0b),
@@ -98,7 +98,7 @@ const OP = {
   "sys.random": code(NS.sys, 0x03),
   "sys.log": code(NS.sys, 0x04),
   "sys.caps_query": code(NS.sys, 0x05),
-  "sys.arm_wake": code(NS.sys, 0x06), // Kernel-armed timer wake (nodert loop backstop)
+  "sys.arm_wake": code(NS.sys, 0x06), // reserved: Kernel-armed timer wake (nodert loop backstop); no handler yet (ENOSYS)
 };
 
 // opcode number → dotted name

@@ -13,7 +13,7 @@ release, and patch and minor releases never do.
 |---|---|---|
 | JS host API | the package entry points (`@userland-run/nano`, `/kernel`, `/runners/node`, `/runners/wasm`, `/boa`) and their TypeScript declarations | the package version |
 | wasm ABI | the imports and exports of `nano.wasm`, in the generated tables of [host-api.md](host-api.md), plus the struct layout in `runners/riscv/host/vm-layout.generated.mjs` | `vm_abi_version()` (currently 1) |
-| Kernel bus IDL | the opcodes and argument shapes in `kernel/bus/opcodes.mjs` and `kernel/types.d.mts` | `PROTOCOL_MAJOR.PROTOCOL_MINOR` (currently 1.0) |
+| Kernel bus IDL | the opcodes and argument shapes in `kernel/bus/opcodes.mjs` and `kernel/types.d.mts` | `PROTOCOL_MAJOR.PROTOCOL_MINOR` (currently 1.1) |
 | Syscall manifest | the `nano-syscalls.json` schema (`nano_version`, `source`, `supported`, `names`) | the package version |
 | Guest behavior | Linux userland semantics for the syscalls in the manifest | — |
 

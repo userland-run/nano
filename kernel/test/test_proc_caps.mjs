@@ -11,7 +11,8 @@
  */
 import { Kernel, KernelError, ERRNO, OP } from "../index.mjs";
 import { ProcessTable } from "../proc/table.mjs";
-import { capsIsSubset, checkCap, normalizeCaps } from "../caps/caps.mjs";
+import { capsIsSubset, checkCap, normalizeCaps, spawnCapFor } from "../caps/caps.mjs";
+import { registerKernelApplets } from "../applets/runner.mjs";
 import { trustedDev, boaDefault, fromExposeConfig } from "../caps/profiles.mjs";
 
 let passed = 0;
@@ -108,6 +109,21 @@ await test("subset rules: net/spawn/services", () => {
   assert(!capsIsSubset(normalizeCaps({ services: ["duckdb"] }), parent), "service escalation");
   assert(capsIsSubset(boaDefault(), parent), "deny-all ⊆ anything");
   assert(capsIsSubset(parent, trustedDev()), "anything ⊆ trusted-dev");
+});
+
+await test("spawn: tiers without a capability of their own use their engine's", async () => {
+  assertEqual(spawnCapFor("kernel"), "vm", "kernel applets → spawn.vm");
+  assertEqual(spawnCapFor("wasm-app"), "wasm", "wasm-app → spawn.wasm");
+  assertEqual(spawnCapFor("node"), "node", "node → spawn.node");
+  const k = new Kernel();
+  registerKernelApplets(k, { enable: ["echo"] }); // echo is pinned to the kernel tier
+  const dev = k.registerProcess({ kind: "node", argv: ["node"], caps: trustedDev() });
+  const r = await k.hub.dispatch(dev, OP["proc.spawn"], { argv: ["echo", "hi"], wait: true });
+  assertEqual(r.stdout, "hi\n", "trustedDev runs a kernel-tier applet (it has spawn.vm)");
+  const noVm = k.registerProcess({ kind: "node", argv: ["node"], caps: { ...trustedDev(), spawn: { node: true, vm: false, boa: false, wasm: false } } });
+  let denied = null;
+  try { await k.hub.dispatch(noVm, OP["proc.spawn"], { argv: ["echo", "hi"], wait: true }); } catch (e) { denied = e; }
+  assert(denied && denied.name === "ERR_CAP_DENIED" && denied.capability === "spawn.vm", `without spawn.vm it's denied (${denied?.name} ${denied?.capability})`);
 });
 
 await test("checkCap: fs mode + scopes at dispatch", () => {

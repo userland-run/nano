@@ -136,6 +136,29 @@ await test("KernelError crosses the wire intact (ENOENT + cap denial)", async ()
   client.close();
 });
 
+await test("fs.fstat stats an open fd (after unlink too); fs.copyfile copies, EXCL refuses", async () => {
+  const { kernel, client } = await boot();
+  kernel.vfs.mkdir("/d", 0o755);
+  kernel.vfs.rootMem.createFile("/d/a.txt", new TextEncoder().encode("hello"), 0o640);
+  const { fd } = await client.call("fs.open", { path: "/d/a.txt", flags: 0 });
+  const st = await client.call("fs.fstat", { fd });
+  assertEqual(st.size, 5, "size");
+  assert(st.isFile, "a regular file");
+  await client.call("fs.copyfile", { path: "/d/a.txt", path2: "/d/b.txt" });
+  const b = kernel.vfs.stat("/d/b.txt");
+  assertEqual(b.size, 5, "copy size");
+  assertEqual(b.mode & 0o777, 0o640, "copy keeps the permission bits");
+  await client.call("fs.copyfile", { path: "/d/a.txt", path2: "/d/b.txt", flags: 1 }).then(
+    () => assert(false, "COPYFILE_EXCL onto an existing file must fail"),
+    (e) => assertEqual(e.errno, ERRNO.EEXIST, "EEXIST"));
+  await client.call("fs.unlink", { path: "/d/a.txt" });
+  assertEqual((await client.call("fs.fstat", { fd })).size, 5, "fstat after unlink");
+  await client.call("fs.fstat", { fd: 9999 }).then(
+    () => assert(false, "a bad fd must fail"),
+    (e) => assertEqual(e.errno, ERRNO.EBADF, "EBADF"));
+  client.close();
+});
+
 await test("unknown opcode → ENOSYS; env scoped to the process", async () => {
   const { client, proc } = await boot();
   await client.call("net.accept", { port: 80 }).then(

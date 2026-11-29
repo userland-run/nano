@@ -62,6 +62,19 @@ function test(name, fn) {
 // errno
 // ============================================================
 
+test("router rules: after pins, before the defaults; removable", () => {
+  const r = new Kernel().router;
+  assertEqual(r.route(["/bin/tool.wasm"]).tier, "vm", "default tier");
+  const remove = r.addRule((argv) => (argv[0].endsWith(".wasm") ? { tier: "wasm", command: "tool" } : null));
+  assertEqual(r.route(["/bin/tool.wasm"]).tier, "wasm", "the rule routes");
+  assertEqual(r.route(["ls"]).tier, "vm", "a rule that passes falls through");
+  r.pin("tool.wasm", "vm");
+  assertEqual(r.route(["/bin/tool.wasm"]).tier, "vm", "a pin wins over a rule");
+  r.pin("tool.wasm", null);
+  remove();
+  assertEqual(r.route(["/bin/tool.wasm"]).tier, "vm", "removed rule");
+});
+
 test("errno numbers match Linux (and MemFS negatives)", () => {
   // The values MemFS hardcodes as negatives (container/memfs.mjs).
   assertEqual(ERRNO.ENOENT, 2, "ENOENT");
