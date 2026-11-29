@@ -478,6 +478,19 @@ pub extern "C" fn debug_baseline_insns() -> u64 {
     cpu::stat_baseline_insns()
 }
 
+/// Full block-cache flushes caused by guest writes to code (more than 16
+/// dirtied pages between two checks).
+#[no_mangle]
+pub extern "C" fn debug_block_full_flushes() -> u64 {
+    cpu::stat_dirty_flushes()
+}
+
+/// Per-page block invalidations caused by guest writes to code.
+#[no_mangle]
+pub extern "C" fn debug_block_page_flushes() -> u64 {
+    cpu::stat_dirty_page_flushes()
+}
+
 #[no_mangle]
 pub extern "C" fn debug_jalr_execs() -> u64 {
     cpu::stat_jalr_execs()
@@ -651,4 +664,12 @@ pub unsafe extern "C" fn vm_blocks_ptr() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn vm_blocks_size() -> u32 {
     crate::cpu::blocks_bytes()
+}
+
+/// After writing a saved block cache back (vm_blocks_ptr): re-mark the code
+/// pages its blocks come from, which the restore reset cleared, so a later
+/// guest write to that code still invalidates the blocks.
+#[no_mangle]
+pub unsafe extern "C" fn vm_blocks_remark() {
+    crate::cpu::remark_code_pages()
 }

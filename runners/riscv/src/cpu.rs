@@ -99,6 +99,9 @@ static mut BASELINE_INSNS: u64 = 0;   // instructions executed in the baseline l
 static mut JALR_EXECS: u64 = 0;       // baseline indirect jumps (JALR) — calls/returns/dispatch
 static mut JALFWD_EXECS: u64 = 0;     // baseline forward JAL (direct calls)
 static mut BRFWD_EXECS: u64 = 0;      // baseline forward taken branches
+// A2: self-modifying-code invalidations.
+static mut DIRTY_FLUSHES: u64 = 0;      // full block-cache flushes (dirty-page overflow)
+static mut DIRTY_PAGE_FLUSHES: u64 = 0; // per-page invalidations
 
 #[inline(always)]
 pub fn stat_block_hits() -> u64 { unsafe { BLOCK_HITS } }
@@ -114,6 +117,10 @@ pub fn stat_jalr_execs() -> u64 { unsafe { JALR_EXECS } }
 pub fn stat_jalfwd_execs() -> u64 { unsafe { JALFWD_EXECS } }
 #[inline(always)]
 pub fn stat_brfwd_execs() -> u64 { unsafe { BRFWD_EXECS } }
+#[inline(always)]
+pub fn stat_dirty_flushes() -> u64 { unsafe { DIRTY_FLUSHES } }
+#[inline(always)]
+pub fn stat_dirty_page_flushes() -> u64 { unsafe { DIRTY_PAGE_FLUSHES } }
 
 /// Reset instrumentation counters.
 pub fn reset_stats() {
@@ -125,6 +132,8 @@ pub fn reset_stats() {
         JALR_EXECS = 0;
         JALFWD_EXECS = 0;
         BRFWD_EXECS = 0;
+        DIRTY_FLUSHES = 0;
+        DIRTY_PAGE_FLUSHES = 0;
     }
 }
 
@@ -133,6 +142,56 @@ pub fn reset_stats() {
 unsafe fn clear_block_tags() {
     for i in 0..BLOCK_CACHE_SIZE {
         BLOCKS[i].start_pc = 0;
+    }
+}
+
+/// A block decoded at `start_pc` may extend into the next page (blocks are at
+/// most MAX_BLOCK_OPS 4-byte instructions; build_block marks both pages).
+#[inline(always)]
+fn block_may_cross(start_pc: u64) -> bool {
+    (start_pc & 0xfff) > 0x1000 - (MAX_BLOCK_OPS as u64 * 4)
+}
+
+/// A2: drop the blocks decoded from pages a store has dirtied since the last
+/// check: one scan of the cache instead of a full flush, so the hot blocks of
+/// untouched pages survive a JIT writing its code buffers. Overflow (more than
+/// mem::DIRTY_MAX pages) falls back to the full flush.
+#[cold]
+unsafe fn invalidate_dirty_blocks() {
+    let Some((pages, n)) = mem::take_dirty_pages() else {
+        clear_block_tags();
+        DIRTY_FLUSHES += 1;
+        return;
+    };
+    for i in 0..BLOCK_CACHE_SIZE {
+        let s = BLOCKS[i].start_pc;
+        if s == 0 {
+            continue;
+        }
+        let p0 = mem::code_page_of(s);
+        let cross = block_may_cross(s);
+        for &d in &pages[..n] {
+            if d == p0 || (cross && d == p0.wrapping_add(1)) {
+                BLOCKS[i].start_pc = 0;
+                break;
+            }
+        }
+    }
+    DIRTY_PAGE_FLUSHES += 1;
+}
+
+/// Re-mark the code pages of every cached block (after the host writes a saved
+/// block cache back, whose page marks the restore reset cleared): a guest
+/// write to restored code must still invalidate it.
+pub unsafe fn remark_code_pages() {
+    for i in 0..BLOCK_CACHE_SIZE {
+        let s = BLOCKS[i].start_pc;
+        if s != 0 {
+            mem::mark_code_page(s);
+            if block_may_cross(s) {
+                mem::mark_code_page(s + 0x1000);
+            }
+        }
     }
 }
 
@@ -762,8 +821,8 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         }
 
         // === A2: invalidate stale blocks if guest code was written since last check ===
-        if mem::take_code_dirty() {
-            clear_block_tags();
+        if mem::code_dirty() {
+            invalidate_dirty_blocks();
         }
 
         // === A1: block dispatch at the top of the loop ===

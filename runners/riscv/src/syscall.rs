@@ -2870,10 +2870,15 @@ unsafe fn wake_epoll_threads(vm: &mut Vm) {
     }
 }
 
-/// Log a context switch. Tag 0x0F: low byte = from, next byte = to, next byte = reason
+/// Log a context switch for the trace stream. Tag 0x0F: low byte = from, next
+/// byte = to, next byte = reason. Compiled out of non-trace builds, where it
+/// used to cost a host call per switch.
 #[inline(always)]
 unsafe fn log_switch(from: usize, to: usize, reason: u8) {
+    #[cfg(feature = "trace")]
     host::debug_log(0x0F000000 | (from as i32 & 0xFF) | ((to as i32 & 0xFF) << 8) | ((reason as i32) << 16));
+    #[cfg(not(feature = "trace"))]
+    let _ = (from, to, reason);
 }
 
 /// Context-switch from current_thread to target slot.

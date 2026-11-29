@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-80 exports, from `runners/riscv/src/*.rs`.
+83 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -47,6 +47,7 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 |---|---|---|
 | `vm_abi_version` | `() -> u32` | — |
 | `vm_blocks_ptr` | `() -> u32` | Address + byte size of the decoded-block cache. The host snapshots it with guest RAM and writes it back after the restore reset, so a warm-restored VM keeps its warm blocks instead of re-decoding everything cold (the dominant cost of a serve warm-restore). |
+| `vm_blocks_remark` | `()` | After writing a saved block cache back (vm_blocks_ptr): re-mark the code pages its blocks come from, which the restore reset cleared, so a later guest write to that code still invalidates the blocks. |
 | `vm_blocks_size` | `() -> u32` | — |
 | `vm_bundled_busybox_ptr` | `() -> i32` | — |
 | `vm_bundled_busybox_size` | `() -> i32` | — |
@@ -122,8 +123,10 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 |---|---|---|
 | `debug_baseline_insns` | `() -> u64` | — |
 | `debug_block_builds` | `() -> u64` | — |
+| `debug_block_full_flushes` | `() -> u64` | Full block-cache flushes caused by guest writes to code (more than 16 dirtied pages between two checks). |
 | `debug_block_hits` | `() -> u64` | — |
 | `debug_block_insns` | `() -> u64` | — |
+| `debug_block_page_flushes` | `() -> u64` | Per-page block invalidations caused by guest writes to code. |
 | `debug_brfwd_execs` | `() -> u64` | — |
 | `debug_fault_addr` | `(vm_ptr: u32) -> u64` | — |
 | `debug_fault_pc` | `(vm_ptr: u32) -> u64` | — |

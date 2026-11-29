@@ -76,6 +76,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   are build outputs, no longer tracked.
 
 ### Fixed
+- Self-modifying code invalidates only the blocks decoded from the written pages, instead of
+  flushing the whole decoded-block cache on any write to a code page. After a warm snapshot
+  restore, writes to restored code are detected again.
+- WASI `fd_readdir` treats its cookie as a u64: a cookie of -1 threw out of the shim.
 - brk/mmap/mremap: bounded regions, no stale memory on growth, no mmap into the stack.
 - The virtual server recycles connection slots, streams large requests and bounds its
   backlog. A request over 32 KB used to overwrite the wasm heap.

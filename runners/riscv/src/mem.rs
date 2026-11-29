@@ -7,12 +7,43 @@
 //
 // The guest (V8) emits no `fence.i`, so we watch guest stores instead. Pages the
 // interpreter has built a block from are marked in CODE_PAGES; a store into a
-// marked page sets CODE_DIRTY, and the exec loop invalidates stale blocks before
-// running the next one. Sized to cover the 2GB max guest address space.
+// marked page unmarks it, queues its page number in DIRTY_PAGES and sets
+// CODE_DIRTY, and the exec loop drops just the blocks decoded from the queued
+// pages before running the next one (cpu::invalidate_dirty_blocks). More than
+// DIRTY_MAX distinct pages between two checks overflow into a full flush.
+// Unmarking at the store means later data stores into a page that once held
+// code (V8 mixes both) cost nothing until a block is decoded from it again.
+// Sized to cover the 2GB max guest address space.
 // =====================================================================
 const NUM_CODE_PAGES: usize = 1 << 19; // 524288 * 4KB = 2GB
 static mut CODE_PAGES: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
 static mut CODE_DIRTY: bool = false;
+/// Pages queued for invalidation; DIRTY_COUNT > DIRTY_MAX = overflowed.
+pub const DIRTY_MAX: usize = 16;
+static mut DIRTY_PAGES: [u32; DIRTY_MAX] = [0; DIRTY_MAX];
+static mut DIRTY_COUNT: usize = 0;
+
+/// Page index of a guest address in CODE_PAGES (and DIRTY_PAGES).
+#[inline(always)]
+pub fn code_page_of(guest_addr: u64) -> u32 {
+    ((guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1)) as u32
+}
+
+/// A store hit marked page `pg`: unmark it and queue it for invalidation.
+/// Out of line and cold: every guest store inlines only the CODE_PAGES test,
+/// and keeping that path small keeps exec() fast.
+#[cold]
+#[inline(never)]
+unsafe fn dirty_page(pg: usize) {
+    CODE_PAGES[pg] = 0;
+    CODE_DIRTY = true;
+    if DIRTY_COUNT < DIRTY_MAX {
+        DIRTY_PAGES[DIRTY_COUNT] = pg as u32;
+        DIRTY_COUNT += 1;
+    } else {
+        DIRTY_COUNT = DIRTY_MAX + 1;
+    }
+}
 
 /// Mark the 4KB page containing `guest_addr` as holding cached code.
 #[inline(always)]
@@ -23,8 +54,9 @@ pub unsafe fn mark_code_page(guest_addr: u64) {
 /// Note a guest store: flag dirty if it lands in a page that holds cached code.
 #[inline(always)]
 unsafe fn note_store(guest_addr: u64) {
-    if CODE_PAGES[(guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1)] != 0 {
-        CODE_DIRTY = true;
+    let pg = (guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1);
+    if CODE_PAGES[pg] != 0 {
+        dirty_page(pg);
     }
 }
 
@@ -41,9 +73,9 @@ pub unsafe fn note_store_range(addr: u64, len: u64) {
     let last = addr.saturating_add(len - 1) >> 12;
     let mut pg = first;
     while pg <= last {
-        if CODE_PAGES[pg as usize & (NUM_CODE_PAGES - 1)] != 0 {
-            CODE_DIRTY = true;
-            return;
+        let i = pg as usize & (NUM_CODE_PAGES - 1);
+        if CODE_PAGES[i] != 0 {
+            dirty_page(i);
         }
         pg += 1;
     }
@@ -170,18 +202,26 @@ pub unsafe fn ea(base: u32, addr: u64) -> u32 {
     if addr < RAM_LIMIT { base.wrapping_add(addr as u32) } else { sink }
 }
 
-/// Take-and-clear the code-dirty flag (polled at the exec loop top).
+/// Whether a store hit cached code since the last take_dirty_pages (polled at
+/// the exec loop top: one load).
 #[inline(always)]
-pub unsafe fn take_code_dirty() -> bool {
-    let d = CODE_DIRTY;
+pub unsafe fn code_dirty() -> bool {
+    CODE_DIRTY
+}
+
+/// The queued dirty pages (None = overflowed: flush everything), cleared.
+pub unsafe fn take_dirty_pages() -> Option<([u32; DIRTY_MAX], usize)> {
+    let n = DIRTY_COUNT;
     CODE_DIRTY = false;
-    d
+    DIRTY_COUNT = 0;
+    if n > DIRTY_MAX { None } else { Some((DIRTY_PAGES, n)) }
 }
 
 /// Clear all code-page marks (on program load / snapshot restore).
 pub unsafe fn clear_code_pages() {
     core::ptr::write_bytes(CODE_PAGES.as_mut_ptr(), 0, NUM_CODE_PAGES);
     CODE_DIRTY = false;
+    DIRTY_COUNT = 0;
 }
 
 // Opt-in diagnostic (cargo feature `memcheck`, off by default → zero cost):

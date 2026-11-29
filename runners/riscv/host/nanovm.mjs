@@ -1473,7 +1473,10 @@ class NanoVM {
       mem.set(fit.evloop, X.vm_evloop_dump());
       X.vm_evloop_load();
     }
-    if (fit.blocks) mem.set(fit.blocks, X.vm_blocks_ptr());
+    if (fit.blocks) {
+      mem.set(fit.blocks, X.vm_blocks_ptr());
+      X.vm_blocks_remark?.(); // the reset cleared their code-page marks
+    }
 
     // 2. Restore VM struct; its RAM base is this instance's, not the writer's.
     mem.set(snap.vmStruct, v);

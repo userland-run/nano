@@ -926,7 +926,8 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
       const baseIns = Number(X.debug_baseline_insns());
       const tot = bIns + baseIns;
       const covPct = tot > 0 ? (100 * bIns / tot).toFixed(1) : "0.0";
-      console.error(`  [blockstats] coverage=${covPct}%  block_insns=${bIns}  baseline_insns=${baseIns}  hits=${Number(X.debug_block_hits())}  builds=${Number(X.debug_block_builds())}`);
+      console.error(`  [blockstats] coverage=${covPct}%  block_insns=${bIns}  baseline_insns=${baseIns}  hits=${Number(X.debug_block_hits())}  builds=${Number(X.debug_block_builds())}` +
+        (X.debug_block_page_flushes ? `  smc_page_flushes=${Number(X.debug_block_page_flushes())}  smc_full_flushes=${Number(X.debug_block_full_flushes())}` : ""));
       if (X.debug_jalr_execs) {
         const jalr = Number(X.debug_jalr_execs());
         const jalf = Number(X.debug_jalfwd_execs());
