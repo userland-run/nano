@@ -391,7 +391,7 @@ function fdClear(dv, gfd) {
 }
 
 function fdAlloc(dv) {
-  for (let i = 3; i < MAX_FDS; i++) {
+  for (let i = 0; i < MAX_FDS; i++) { // the lowest free fd (POSIX)
     const o = vmPtr + FD_TABLE_OFF + i * FD_ENTRY_SIZE;
     if (dv.getInt32(o, true) === FD_TYPE_NONE) return i;
   }

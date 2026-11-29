@@ -10,7 +10,22 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Added
+- Concurrent guest processes, opt-in: with `NanoVM.create({ fork: "instances" })` (or
+  `NANO_FORK=instances`), every fork is a new wasm instance and a scheduler runs them in
+  turn.
+  - Pipes are bounded (64 KiB) and block; `wait4` waits for a running child; signals
+    interrupt a blocked call.
+  - `yes | head -1` terminates, and fork+exec is about 17× faster.
+  - Processes holding sockets still fork serialized. See `docs/concurrency.md`.
+- `vm_interrupt_pending` export.
+
 ### Fixed
+- `open()` returns the lowest free fd, including 0–2. The host allocated from 3, so a
+  background job (`cmd &`, whose stdin ash reopens as fd 0) failed with
+  `can't open '/dev/null'`.
+- Signals the host raises during a syscall (SIGPIPE, SIGCHLD, another process's kill) are
+  delivered before the guest runs again, instead of after its next budget slice.
 - LR/SC: an SC succeeds only on the address of a standing LR reservation, and every SC
   consumes it; an ecall clears it. SC used to always succeed. riscv-tests ISA conformance is
   now 152/152.

@@ -186,6 +186,10 @@ await test("chmod makes a generated file executable", async () => {
 });
 
 await test("fork → execve(other image at the parent's resume pc) → parent resumes its own code", async () => {
+  // Serialized fork only: it hooks _forkSnapshot, and the hazard (a child's
+  // decoded blocks left in the parent's instance) can't occur when the child
+  // is its own instance (fork: "instances").
+  if (vm._forkMode === "instances") return;
   // The child execs an image whose code lives at the exact pc the parent
   // resumes at after clone(). Decoded blocks are keyed by address, so unless
   // the block cache is dropped when the parent is restored, the parent would
@@ -611,6 +615,16 @@ await test("/dev/zero reads zeros (read, pread, a pipe) and discards writes", as
   assertEqual(lines[2].replace(/\s+/g, " "), "00 00 00 00 00 00 00 00", "zero bytes");
   assertEqual(lines[3], "written", "writes are discarded");
   assertEqual(vm.readFileString("/dev/zero"), "", "/dev/zero stays empty");
+});
+
+await test("open() returns the lowest free fd, 0 included (a background job's stdin)", async () => {
+  // ash runs `close(0); open("/dev/null")` for a non-interactive background
+  // job and requires fd 0 back; the host allocated from 3, so `cmd &` failed
+  // with "can't open '/dev/null'".
+  const { code, out } = await sh("sleep 0.1 & wait; echo ok");
+  assertEqual(code, 0, "exit code");
+  assert(!out.includes("can't open"), `no open failure (out=${JSON.stringify(out)})`);
+  assertEqual(out, "ok\n", "output");
 });
 
 console.log(`\n=== shipped host: ${passed} passed, ${failed} failed ===`);

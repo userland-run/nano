@@ -61,6 +61,16 @@ pub unsafe extern "C" fn vm_step(vm_ptr: u32, budget: i32) -> i32 {
         return -1;
     }
     vm.status = STATUS_RUNNING;
+    // Signals raised while the guest was out of exec — by the host during a
+    // syscall (SIGPIPE on a broken pipe, SIGCHLD, another process's kill) —
+    // are delivered before it runs again, as Linux does on the return to user
+    // mode; otherwise the guest would run a whole budget slice first.
+    if crate::syscall::signal_deliverable(vm) {
+        crate::syscall::deliver_signals(vm);
+        if vm.status != STATUS_RUNNING {
+            return budget; // terminated by the signal: nothing executed
+        }
+    }
     let result = cpu::exec(vm, budget);
     // An illegal instruction / breakpoint with a handler installed runs it.
     if vm.status == STATUS_FAULT {
@@ -266,6 +276,20 @@ pub unsafe extern "C" fn vm_stdin_set_interactive(_vm_ptr: u32, on: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn vm_stdin_eof(_vm_ptr: u32) {
     crate::tty::set_eof();
+}
+
+/// A syscall the HOST parked (a blocking pipe read or write, wait4: the
+/// request stays FS_PENDING while the host waits on another process): if a
+/// deliverable signal is pending, complete it with EINTR (or restart it under
+/// SA_RESTART) and deliver the signal. Returns 1 if it did, 0 to keep waiting.
+#[no_mangle]
+pub unsafe extern "C" fn vm_interrupt_pending(vm_ptr: u32) -> i32 {
+    let vm = &mut *(vm_ptr as *mut Vm);
+    if vm.status != STATUS_FS_PENDING {
+        return 0;
+    }
+    crate::syscall::check_timers(vm);
+    crate::syscall::interrupt_parked(vm) as i32
 }
 
 /// Re-attempt a parked stdin read/ppoll. Returns 1 if completed (a0 + status

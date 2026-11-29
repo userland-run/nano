@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-83 exports, from `runners/riscv/src/*.rs`.
+84 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -70,6 +70,7 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_fs_path2_ptr` | `() -> u32` | Linear-memory address of the full second FS request path (rename target). |
 | `vm_fs_request_ptr` | `(vm_ptr: u32) -> u32` | — |
 | `vm_fs_response_ptr` | `(vm_ptr: u32) -> u32` | — |
+| `vm_interrupt_pending` | `(vm_ptr: u32) -> i32` | A syscall the HOST parked (a blocking pipe read or write, wait4: the request stays FS_PENDING while the host waits on another process): if a deliverable signal is pending, complete it with EINTR (or restart it under SA_RESTART) and deliver the signal. Returns 1 if it did, 0 to keep waiting. |
 | `vm_io_retry` | `(vm_ptr: u32) -> i32` | Re-attempt a parked stdin read/ppoll. Returns 1 if completed (a0 + status set), 0 if it must keep waiting for input. |
 | `vm_load_elf` | `(vm_ptr: u32, elf_offset: u32, elf_size: u32) -> i32` | Load an ELF binary from guest memory |
 | `vm_load_elf_interp` | `(vm_ptr: u32, main_off: u32, main_size: u32, interp_off: u32, interp_size: u32) -> i32` | Load a dynamically linked program: the program image staged at guest `main_off`, and its PT_INTERP interpreter (e.g. ld-musl) staged at `interp_off` (away from where either lands). The interpreter goes at the start of the mmap region; execution starts at its entry, with AT_BASE = its base and AT_PHDR/AT_ENTRY describing the program, as Linux does. |

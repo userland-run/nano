@@ -89,6 +89,15 @@ export const fsDispatch = {
       return;
     }
 
+    if (syscallNr === SYS_CLONE && this._forkMode === "instances" && !this._holdsKernelObjects(dv)) {
+      // fork / vfork as a new wasm instance (WS-4 Stage A): created by the run
+      // loop (instantiation is async), which then completes both sides.
+      const parentPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+      if (!this._cur.pid) this._cur.pid = parentPid;
+      this._pendingFork = { childPid: this._nextPid++, parentPid, stack: arg3, vfork: (arg1 & 0x4000) !== 0 };
+      return;
+    }
+
     if (syscallNr === SYS_CLONE) {
       // Serialized fork (and vfork): snapshot the parent and run the child
       // first (clone returns 0 to the child). The parent is restored when the
@@ -116,6 +125,14 @@ export const fsDispatch = {
       // queued, raised when it resumes; anything else doesn't exist.
       const target = Math.abs(arg1 | 0), sig = arg2 | 0;
       if (this._zombies.some((z) => z.pid === target)) return done(0);
+      // Another running instance (fork: "instances"): raise it there; a parked
+      // syscall of its is interrupted on its next turn.
+      const proc = this._procs.find((p) => p !== this._cur && p.pid === target);
+      if (proc) {
+        const from = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+        if (sig && proc.exports.vm_raise_signal_info) proc.exports.vm_raise_signal_info(this._vmPtr, sig, 0, from, 0);
+        return done(0);
+      }
       for (const frame of this._forkStack || []) {
         const t = frame.snap.vmStruct;
         const pid = new DataView(t.buffer, t.byteOffset).getInt32(VM_PID_OFF, true) || 1;
@@ -131,11 +148,22 @@ export const fsDispatch = {
     if (syscallNr === SYS_WAIT4) {
       const wpid = arg1 | 0; // -1 / 0 = any child
       const statusPtr = arg2 >>> 0;
+      const myPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+      const mine = (z) => z.ppid === undefined || z.ppid === myPid || !z.ppid;
       let zi = -1;
       for (let i = 0; i < this._zombies.length; i++) {
-        if (wpid <= 0 || this._zombies[i].pid === wpid) { zi = i; break; }
+        if ((wpid <= 0 || this._zombies[i].pid === wpid) && mine(this._zombies[i])) { zi = i; break; }
       }
-      if (zi < 0) return done(-ERRNO.ECHILD);
+      if (zi < 0) {
+        // fork: "instances" — a child still running: WNOHANG says so, otherwise wait.
+        const live = this._procs.some((p) => p.ppid === myPid && (wpid <= 0 || p.pid === wpid));
+        if (live) {
+          if (arg3 & 1) return done(0); // WNOHANG
+          if (this._parkCurrent()) return;
+          return; // interrupted: vm_interrupt_pending completed it
+        }
+        return done(-ERRNO.ECHILD);
+      }
       if (statusPtr && !this._guestOk(statusPtr, 4)) return done(-ERRNO.EFAULT);
       const z = this._zombies.splice(zi, 1)[0];
       // wait status: WEXITSTATUS = (status >> 8) & 0xff.
@@ -360,7 +388,10 @@ export const fsDispatch = {
           // blocking read would wait — under serialized fork that writer can
           // only be this process or a suspended parent, so EOF stands in
           // (WS-4 makes pipes block); O_NONBLOCK gets the honest EAGAIN.
-          if (result === 0 && count > 0 && (fe.flags & O_NONBLOCK) && this._pipeEnds(fe.host_fd, true) > 0) result = -ERRNO.EAGAIN;
+          if (result === 0 && count > 0 && this._pipeEnds(fe.host_fd, true) > 0) {
+            if (fe.flags & O_NONBLOCK) result = -ERRNO.EAGAIN;
+            else if (this._forkMode === "instances") { this._parkCurrent(); return; }
+          }
           if (result > 0) this._noteWrite(bufPtr, result);
           break;
         }
@@ -391,7 +422,12 @@ export const fsDispatch = {
         const write = syscallNr === SYS_WRITEV || syscallNr === SYS_PWRITEV;
         const positional = syscallNr === SYS_PREADV || syscallNr === SYS_PWRITEV;
         if (fe.fd_type === FD_TYPE_PIPE && write && !positional) {
-          result = this._pipeBroken(fe.host_fd) ? -32
+          if (this._forkMode === "instances" && this._pipeFull(fe.host_fd)) {
+            if (fe.flags & O_NONBLOCK) { result = -ERRNO.EAGAIN; break; }
+            this._parkCurrent();
+            return;
+          }
+          result = this._pipeBroken(fe.host_fd) ? -ERRNO.EPIPE
             : vectoredIo(dv, ramPtr, bufPtr, arg1, 0, (p, len) => this._pipeWrite(fe.host_fd, p, len));
           break;
         }
@@ -453,6 +489,11 @@ export const fsDispatch = {
         const count = bufLen || arg1;
         if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         if (fe.fd_type === FD_TYPE_PIPE) {
+          if (this._forkMode === "instances" && this._pipeFull(fe.host_fd)) {
+            if (fe.flags & O_NONBLOCK) { result = -ERRNO.EAGAIN; break; }
+            this._parkCurrent();
+            return;
+          }
           result = this._pipeBroken(fe.host_fd) ? -ERRNO.EPIPE : this._pipeWrite(fe.host_fd, ramPtr + bufPtr, count);
           break;
         }

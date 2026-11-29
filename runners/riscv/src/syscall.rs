@@ -3569,6 +3569,39 @@ unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
 /// Re-attempt a parked stdin read/ppoll against the tty ring. Returns 1 when the
 /// op completed (a0 + status already set), 0 while it must keep waiting. Called
 /// by the host (`vm_io_retry`) each loop iteration while status is FS_PENDING.
+/// A parked syscall (FS_PENDING) with a deliverable signal pending: complete
+/// it with EINTR, or rewind it to the ecall under SA_RESTART, and deliver the
+/// signal (its handler runs, or a default-fatal signal terminates the VM).
+/// Returns false, leaving the request parked, when no signal would interrupt
+/// it; an ignored signal doesn't (next_signal drops it).
+pub unsafe fn interrupt_parked(vm: &mut Vm) -> bool {
+    let nr = vm.fs_request.syscall_nr as u64;
+    let sig = next_signal(vm);
+    if sig == 0 {
+        return false;
+    }
+    // SA_RESTART re-issues a restartable call after the handler instead of
+    // failing it with EINTR (sleeps, poll waits and sigsuspend never restart).
+    let restart = SIG_HANDLERS[sig as usize] > 1
+        && SIG_FLAGS[sig as usize] & SA_RESTART != 0
+        && matches!(nr, SYS_READ | SYS_READV | SYS_WRITE | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM);
+    if restart {
+        vm.pc = vm.pc.wrapping_sub(4); // back to the ecall; a0..a7 are intact
+        vm.status = STATUS_OK;
+        deliver_signals(vm);
+        return true;
+    }
+    if (nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP) && SLEEP_REM != 0 {
+        let left = (SLEEP_UNTIL_MS - host::host_now_ms()).max(0.0);
+        mem::write_u64(vm.ram_base, SLEEP_REM, (left / 1000.0) as u64);
+        mem::write_u64(vm.ram_base, SLEEP_REM + 8, ((left % 1000.0) * 1e6) as u64);
+    }
+    vm.x[10] = (-4i64) as u64; // a0 = -EINTR
+    vm.status = STATUS_OK;
+    deliver_signals(vm);
+    true
+}
+
 pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
     // A pending signal interrupts the blocked stdin op with EINTR, then the
     // signal is delivered (its handler runs, or a default-fatal signal
@@ -3584,28 +3617,7 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
             return 1;
         }
     }
-    // A signal that would be ignored doesn't interrupt (next_signal drops it).
-    let sig = next_signal(vm);
-    if sig != 0 {
-        // SA_RESTART re-issues a restartable call after the handler instead of
-        // failing it with EINTR (sleeps, poll waits and sigsuspend never restart).
-        let restart = SIG_HANDLERS[sig as usize] > 1
-            && SIG_FLAGS[sig as usize] & SA_RESTART != 0
-            && matches!(nr, SYS_READ | SYS_READV | SYS_WRITE | SYS_WAIT4 | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM);
-        if restart {
-            vm.pc = vm.pc.wrapping_sub(4); // back to the ecall; a0..a7 are intact
-            vm.status = STATUS_OK;
-            deliver_signals(vm);
-            return 1;
-        }
-        if (nr == SYS_NANOSLEEP || nr == SYS_CLOCK_NANOSLEEP) && SLEEP_REM != 0 {
-            let left = (SLEEP_UNTIL_MS - host::host_now_ms()).max(0.0);
-            mem::write_u64(vm.ram_base, SLEEP_REM, (left / 1000.0) as u64);
-            mem::write_u64(vm.ram_base, SLEEP_REM + 8, ((left % 1000.0) * 1e6) as u64);
-        }
-        vm.x[10] = (-4i64) as u64; // a0 = -EINTR
-        vm.status = STATUS_OK;
-        deliver_signals(vm);
+    if interrupt_parked(vm) {
         return 1;
     }
     match vm.fs_request.syscall_nr as u64 {

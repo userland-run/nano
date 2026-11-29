@@ -1,8 +1,49 @@
 # Concurrency (WS-4): design and spike results
 
-Status: Stage A in progress. Today the RISC-V runner runs one guest process at a time
-("serialized fork"). This page records the measurements that gate the change and the design
-being implemented.
+Status: Stage A is implemented as an opt-in, `NanoVM.create({ fork: "instances" })` (or
+`NANO_FORK=instances`). The default is still one guest process at a time ("serialized
+fork"). This page records the measurements that gate the change, the design, and what the
+implementation does today.
+
+## Stage A today (opt-in)
+
+| | serialized (default) | `fork: "instances"` |
+|---|---|---|
+| `yes \| head -1` | never terminates | 0.3 s, prints `y` |
+| fork+exec ×50 (`/bin/true` in a loop) | 6.5 s | 0.4 s |
+| `seq 1 2000 \| grep 7 \| wc -l`, a 1 MB pipe, `cmd &` + `wait`, `kill` of a running child | n/a or serialized | concurrent |
+| shipped-host suite | 26/26 | 26/26 |
+
+In CI, `test/test_concurrency.mjs` runs the cases only concurrency can pass, and the
+shipped-host suite runs in both modes.
+
+What it does, in the host (`runners/riscv/host/nanovm.mjs`, `fs-dispatch.mjs`):
+
+- **The process table.** A fork creates a process record with its own instance and memory;
+  the host switches `_exports` / `_memory` per process.
+- **fork** copies the parent's used memory into a new instance; the decoded-block cache is
+  not copied. **vfork** is handled as fork, with the parent waiting until the child execs or
+  exits.
+- **The scheduler** gives each process one 100,000-instruction slice in turn. When every
+  process is parked, it sleeps 1 ms.
+- **Parking.** Reading an empty pipe that still has a writer, writing a full pipe (64 KiB)
+  and `wait4` with a live child all park the request (it stays FS_PENDING). The request is
+  retried on the process's next turn. A pending signal interrupts it with EINTR, or restarts
+  it under SA_RESTART (`vm_interrupt_pending`).
+- **Signals.** Pending signals raised by the host (SIGPIPE, SIGCHLD, a `kill` from another
+  process) are delivered before the guest runs again, in both modes. A child's exit leaves a
+  zombie for its parent and raises SIGCHLD.
+
+Limits, and what the default switch needs:
+
+- **Kernel objects.** A process holding sockets, epoll, eventfd or timerfd fds still forks
+  serialized: that state lives in Rust statics, so a copy would split it between parent and
+  child. Forking servers (busybox httpd) work this way. Moving the socket table to a shared
+  owner removes the fallback.
+- **Memory.** A fork copies the parent's used memory in full, about 78 MiB RSS for a shell.
+  Copying only non-zero pages is the next step, before this becomes the default (and
+  before iOS).
+- **Threads.** CLONE_VM threads are still cooperative inside one instance (Stage C).
 
 ## Today: serialized fork
 

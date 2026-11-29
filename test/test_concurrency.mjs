@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+//
+// WS-4 Stage A: concurrent guest processes (fork: "instances",
+// docs/concurrency.md). Each fork is a new wasm instance; a scheduler runs
+// them in turn; pipes are bounded (64 KiB) and block; wait4 waits. These
+// cases can't pass under serialized fork (yes | head never terminates).
+
+import { readFileSync, existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const wasmPath = process.env.NANOVM_WASM || resolve(root, "wasm/nano.wasm");
+const bbPath = resolve(root, "runners/riscv/images/busybox");
+if (!existsSync(wasmPath) || !existsSync(bbPath) || readFileSync(bbPath).subarray(0, 4).toString("latin1") !== "\x7fELF") {
+  console.log("SKIP: needs wasm/nano.wasm and the BusyBox image (git lfs pull)");
+  process.exit(77);
+}
+const { NanoVM } = await import("../runners/riscv/host/nanovm.mjs");
+
+let passed = 0, failed = 0;
+async function test(name, fn) {
+  try { await fn(); passed++; console.log(`  PASS: ${name}`); }
+  catch (e) { failed++; console.log(`  FAIL: ${name} - ${e.message}`); }
+}
+const eq = (a, b, what) => { if (a !== b) throw new Error(`${what}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
+
+const vm = await NanoVM.create({ ramMB: 512, wasm: readFileSync(wasmPath), fork: "instances" });
+vm.addFile("/bin/busybox", new Uint8Array(readFileSync(bbPath)), 0o755);
+await vm.run("busybox --install -s /bin", { maxSteps: 400_000_000 });
+
+/** Run a shell script; fail if it takes longer than `ms` (a hang under serialized fork). */
+async function sh(script, ms = 30000) {
+  vm.addFile("/tmp/case.sh", script + "\n", 0o755);
+  let timer;
+  const r = await Promise.race([
+    vm.run("sh /tmp/case.sh", { maxSteps: 8_000_000_000 }),
+    new Promise((_, rej) => { timer = setTimeout(() => { vm.cancelRun(); rej(new Error(`no result in ${ms} ms`)); }, ms); }),
+  ]);
+  clearTimeout(timer);
+  return { code: r.exitCode, out: r.stdout };
+}
+
+await test("yes | head -1 terminates (head exits, yes dies of SIGPIPE)", async () => {
+  const { code, out } = await sh("yes | head -1");
+  eq(out, "y\n", "output (no 'Broken pipe': SIGPIPE is delivered before yes runs on)");
+  eq(code, 0, "exit code");
+});
+
+await test("a 3-stage pipeline runs its stages concurrently", async () => {
+  const { out } = await sh("seq 1 2000 | grep 7 | wc -l");
+  eq(out.trim(), "542", "numbers in 1..2000 containing a 7");
+});
+
+await test("1 MB through a 64 KiB pipe (the writer parks while it's full)", async () => {
+  const { out } = await sh("head -c 1000000 /dev/zero | wc -c");
+  eq(out.trim(), "1000000", "bytes");
+});
+
+await test("seq 100000 | tail -1", async () => {
+  const { out } = await sh("seq 100000 | tail -1");
+  eq(out.trim(), "100000", "last line");
+});
+
+await test("a background job runs while the shell goes on; wait collects it", async () => {
+  const { out } = await sh("sleep 0.3 & echo started; wait; echo done");
+  eq(out, "started\ndone\n", "output order");
+});
+
+await test("a child's exit status reaches wait (sh -c 'exit 3')", async () => {
+  const { out } = await sh("sh -c 'exit 3'; echo rc=$?");
+  eq(out.trim(), "rc=3", "status");
+});
+
+await test("kill reaches a running child; wait reports 128+SIGTERM", async () => {
+  const { out } = await sh("sleep 5 & p=$!; kill $p; wait $p; echo rc=$?", 20000);
+  eq(out.trim(), "rc=143", "status");
+});
+
+await test("writer and reader interleave ((echo a; sleep; echo b) | cat)", async () => {
+  const { out } = await sh("(echo a; sleep 0.1; echo b) | cat");
+  eq(out, "a\nb\n", "output");
+});
+
+await test("fork+exec is fast (50 x /bin/true under 3 s)", async () => {
+  const t0 = Date.now();
+  const { out } = await sh("i=0; while [ $i -lt 50 ]; do /bin/true; i=$((i+1)); done; echo done");
+  eq(out.trim(), "done", "output");
+  const ms = Date.now() - t0;
+  if (ms > 3000) throw new Error(`took ${ms} ms`);
+});
+
+console.log(`\n=== concurrency (fork: "instances"): ${passed} passed, ${failed} failed ===`);
+process.exit(failed ? 1 : 0);
