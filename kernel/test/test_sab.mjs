@@ -48,7 +48,7 @@ const sync = new SyncCaller(sab);
 const out = {};
 
 // 1. basic round-trip
-const { fd } = sync.callSync("fs.open", { path: "/sync.txt", flags: 0x41, mode: 0o644 });
+const { fd } = sync.callSync("fs.open", { path: "/sync.txt", flags: 0x42, mode: 0o644 });
 out.wrote = sync.callSync("fs.write", { fd, data: new TextEncoder().encode("sync plane"), pos: 0 }).bytes;
 const r = sync.callSync("fs.read", { fd, len: 64, pos: 0 });
 out.readBack = new TextDecoder().decode(new Uint8Array(r.data));
@@ -63,7 +63,7 @@ catch (e) { out.denied = e.name + ":" + (e.capability ?? "?"); }
 // 3. large payloads through the 256 KiB window (chunked both directions)
 const big = new Uint8Array(1024 * 1024);
 for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
-const { fd: bfd } = sync.callSync("fs.open", { path: "/big.bin", flags: 0x41 });
+const { fd: bfd } = sync.callSync("fs.open", { path: "/big.bin", flags: 0x42 });
 out.bigWrote = sync.callSync("fs.write", { fd: bfd, data: big, pos: 0 }).bytes;
 const br = sync.callSync("fs.read", { fd: bfd, len: big.length, pos: 0 });
 const got = new Uint8Array(br.data);

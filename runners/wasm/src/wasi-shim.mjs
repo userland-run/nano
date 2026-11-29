@@ -296,7 +296,9 @@ function createWasiShim(ctx) {
       if (oflags & OFLAG_CREAT) flags |= L_O_CREAT;
       if (oflags & OFLAG_EXCL) flags |= L_O_EXCL;
       if (oflags & OFLAG_TRUNC) flags |= L_O_TRUNC;
-      if (fdflags & FDFLAG_APPEND) flags |= L_O_APPEND;
+      // FDFLAG_APPEND is implemented here (writes go to the current EOF) so
+      // fd_fdstat_set_flags can turn it off again; the kernel description
+      // must not carry O_APPEND too (it would pin every write to EOF).
       const kfd = sync("fs.open", { path: res.hostPath, flags, mode: 0o644 }).fd;
       const fd = allocFd();
       fds.set(fd, { type: "file", kfd, hostPath: res.hostPath, pos: 0, readonly: res.readonly || !wantWrite, append: (fdflags & FDFLAG_APPEND) !== 0 });

@@ -123,7 +123,15 @@ async function runNode(kernel, opts) {
       if (msg?.type === "exit") finish({ exitCode: msg.code ?? 0, signal: null });
       else if (msg?.type === "fatal") finish({ exitCode: 1, signal: null, error: msg.error });
     });
-    worker.onError((err) => finish({ exitCode: 1, signal: null, error: String(err?.message ?? err) }));
+    // A process that already exited (proc.exit reached the kernel) keeps its
+    // code: teardown after exit — a socket read the kernel rejected on
+    // release, say — can still error the worker before the "exit" message
+    // is seen here.
+    worker.onError((err) => {
+      const p = kernel.proc.get(proc.pid);
+      const code = p && p.state === "zombie" && typeof p.exitCode === "number" ? p.exitCode : 1;
+      finish({ exitCode: code, signal: null, error: String(err?.message ?? err) });
+    });
     if (opts.timeoutMs) {
       const t = setTimeout(() => finish({ exitCode: 124, signal: null, error: "timeout" }), opts.timeoutMs);
       if (t.unref) t.unref();

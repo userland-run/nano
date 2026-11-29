@@ -58,6 +58,7 @@ const O_EXCL      = 0x80;
 const O_TRUNC     = 0x200;
 const O_APPEND    = 0x400;
 const O_DIRECTORY = 0x10000;
+const O_NOFOLLOW  = 0x20000;
 
 // Errors
 const EPERM    = -1;
@@ -65,6 +66,10 @@ const ENOENT   = -2;
 const EBADF    = -9;
 const EEXIST   = -17;
 const ENOTDIR  = -20;
+const EBUSY    = -16;
+const ELOOP    = -40;
+/** Symlinks followed while resolving one path before ELOOP (Linux: 40). */
+const MAX_SYMLINKS = 40;
 const EISDIR   = -21;
 const EINVAL   = -22;
 const EMFILE   = -24;
@@ -117,27 +122,69 @@ class MemFS {
 
   // --- Path resolution ---
 
-  resolve(path, followSymlinks = true, maxDepth = 32) {
+  resolve(path, followSymlinks = true) {
     if (!path || path === "") return null;
-    const parts = path.split("/").filter(Boolean);
-    let node = this.root;
+    const L = this.lookup(path, followSymlinks);
+    return typeof L === "number" ? null : L.node;
+  }
+
+  /**
+   * Resolve `path` the way Linux path walk does (v1.0 WS-5): component by
+   * component, "." and ".." against the directory actually reached (so
+   * "x/.." needs x to exist as a directory), symlinks followed for every
+   * component but the last (that one only when `follow`, or when a trailing
+   * slash forces it), at most MAX_SYMLINKS of them (then ELOOP).
+   * A trailing slash requires a directory.
+   * @returns {{ node: FSNode|null, dir: FSNode, name: string, trailing: boolean }}
+   *   — node null = the final component doesn't exist (dir/name say where it
+   *   would be created: for a dangling symlink, at its target) — or a
+   *   negative errno (ENOENT for a missing directory on the way, ENOTDIR,
+   *   ELOOP).
+   */
+  lookup(path, follow = true, lastLiteral = false) {
+    const s = String(path);
+    const trailing = s.length > 1 && s.endsWith("/");
+    // lastLiteral: create/remove ops (mkdir, symlink, link's new name,
+    // rename, unlink, rmdir, O_CREAT) judge the final entry itself — a
+    // trailing slash doesn't follow it; the op applies its own rule.
+    const r = this._walk(this.root, s, follow || (trailing && !lastLiteral), { hops: MAX_SYMLINKS });
+    if (typeof r === "number") return r;
+    if (trailing && !lastLiteral && r.node && !r.node.isDir) return ENOTDIR;
+    r.trailing = trailing;
+    return r;
+  }
+
+  _walk(start, path, followLast, budget) {
+    const parts = String(path).split("/").filter(Boolean);
+    let dir = String(path).startsWith("/") ? this.root : start;
+    if (!parts.length) return { node: dir, dir: dir.parent || dir, name: "" };
     for (let i = 0; i < parts.length; i++) {
-      if (!node.isDir) return null;
-      const p = parts[i];
-      if (p === ".") continue;
-      if (p === "..") { node = node.parent || node; continue; }
-      if (!node.children.has(p)) return null;
-      node = node.children.get(p);
-      if (node.isSymlink && (followSymlinks || i < parts.length - 1)) {
-        if (maxDepth <= 0) return null;
-        const target = node.target.startsWith("/")
-          ? node.target
-          : this._parentPath(node) + "/" + node.target;
-        node = this.resolve(target, true, maxDepth - 1);
-        if (!node) return null;
+      const seg = parts[i];
+      const last = i === parts.length - 1;
+      if (!dir.isDir) return ENOTDIR;
+      if (seg === "." || seg === "..") {
+        if (seg === "..") dir = dir.parent || dir;
+        if (last) return { node: dir, dir: dir.parent || dir, name: seg };
+        continue;
       }
+      let node = dir.children.get(seg);
+      if (!node) return last ? { node: null, dir, name: seg } : ENOENT;
+      if (node.isSymlink && (!last || followLast)) {
+        if (--budget.hops < 0) return ELOOP;
+        if (!node.target) return ENOENT;
+        const r = this._walk(dir, node.target, true, budget);
+        if (typeof r === "number") return r;
+        // A dangling link: the last component creates its target; a link
+        // on the way is ENOENT. A followed final link reports where its
+        // target lives (realpath, and creating through a dangling link).
+        if (!r.node) return last ? r : ENOENT;
+        if (last) return r;
+        node = r.node;
+      }
+      if (last) return { node, dir, name: seg };
+      dir = node;
     }
-    return node;
+    return ENOENT; // unreachable
   }
 
   /**
@@ -146,13 +193,10 @@ class MemFS {
    * work. Returns { dir, name } (name "" for "/"), or a negative errno.
    */
   _parentOf(path) {
-    const parts = String(path).split("/").filter(Boolean);
-    const name = parts.pop() || "";
-    if (!name) return { dir: this.root, name: "" };
-    const dir = this.resolve("/" + parts.join("/"), true);
-    if (!dir) return ENOENT;
-    if (!dir.isDir) return ENOTDIR;
-    return { dir, name };
+    const L = this.lookup(path, false);
+    if (typeof L === "number") return L;
+    if (!L.name) return { dir: this.root, name: "" };
+    return { dir: L.dir, name: L.name };
   }
 
   /** Canonical path of entry `name` inside directory `dir`. */
@@ -173,28 +217,31 @@ class MemFS {
 
   // --- File operations ---
 
-  open(path, flags, mode, depth = 8) {
-    if ((flags & O_CREAT) && (flags & O_EXCL) && this.resolve(path, false)) return EEXIST;
-    let node = this.resolve(path);
+  open(path, flags, mode) {
+    // O_CREAT|O_EXCL never follows a final symlink (it's EEXIST); O_NOFOLLOW
+    // makes a final symlink ELOOP.
+    const excl = (flags & O_CREAT) && (flags & O_EXCL);
+    // O_CREAT with a trailing slash is EISDIR once the directories on the way
+    // resolve — decided before any final symlink is followed.
+    const str = String(path);
+    if ((flags & O_CREAT) && str.length > 1 && str.endsWith("/")) {
+      const P = this.lookup(path, false, true);
+      return typeof P === "number" ? P : EISDIR;
+    }
+    const L = this.lookup(path, !excl && !(flags & O_NOFOLLOW), !!(flags & O_CREAT));
+    if (typeof L === "number") return L;
+    let node = L.node;
+    if (node && excl) return EEXIST;
+    if (node && node.isSymlink) return ELOOP; // O_NOFOLLOW on a symlink
 
     if (!node) {
       if (!(flags & O_CREAT)) return ENOENT;
-      const where = this._parentOf(path);
-      if (typeof where === "number") return where;
-      const { dir, name } = where;
-      if (!name || name === "." || name === "..") return EISDIR;
-      // Present but unresolvable → a dangling symlink: create its target (as
-      // Linux does), never clobber the link itself.
-      const link = dir.children.get(name);
-      if (link) {
-        if (!link.isSymlink || depth <= 0) return ENOENT;
-        const target = link.target.startsWith("/") ? link.target : this._childPath(dir, link.target);
-        return this.open(target, flags, mode, depth - 1);
-      }
-      node = new FSNode(name, dir, 0o100000 | ((mode & 0o7777) || 0o644), this);
+      if (L.name === "." || L.name === "..") return EISDIR;
+      const dir = L.dir;
+      node = new FSNode(L.name, dir, 0o100000 | ((mode & 0o7777) || 0o644), this);
       node.data = new Uint8Array(0);
       node.size = 0;
-      dir.children.set(name, node);
+      dir.children.set(L.name, node);
       this._notify(this._pathOf(node), "rename");
     }
 
@@ -210,6 +257,7 @@ class MemFS {
       return hostFd;
     }
 
+    // O_TRUNC truncates even with O_RDONLY (unspecified by POSIX; Linux does).
     if ((flags & O_TRUNC) && node.isFile) {
       node.data = new Uint8Array(0);
       node.size = 0;
@@ -232,6 +280,7 @@ class MemFS {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
     if (!e.node.isFile) return EISDIR;
+    if ((e.flags & 3) === O_WRONLY) return EBADF;
     const data = e.node.data || new Uint8Array(0);
     if (offset >= data.length) return 0; // EOF
     const avail = Math.min(count, data.length - offset);
@@ -244,6 +293,7 @@ class MemFS {
   pwrite(hostFd, wasmMem, bufPhys, count, offset) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
+    if ((e.flags & 3) === O_RDONLY) return EBADF; // not open for writing (checked first, as on Linux)
     if (!e.node.isFile) return EISDIR;
     if (!(offset >= 0) || !(count >= 0)) return EINVAL;
     const end = offset + count;
@@ -343,17 +393,17 @@ class MemFS {
   }
 
   stat(path, wasmMem, bufPhys, flags) {
-    const followSymlinks = !(flags & 0x100); // AT_SYMLINK_NOFOLLOW
-    const node = this.resolve(path, followSymlinks);
-    if (!node) return ENOENT;
-    return this._writeStat(node, wasmMem, bufPhys);
+    const L = this.lookup(path, !(flags & 0x100)); // AT_SYMLINK_NOFOLLOW
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    return this._writeStat(L.node, wasmMem, bufPhys);
   }
 
   statx(path, wasmMem, bufPhys, flags) {
-    const followSymlinks = !(flags & 0x100);
-    const node = this.resolve(path, followSymlinks);
-    if (!node) return ENOENT;
-    return this._writeStatx(node, wasmMem, bufPhys);
+    const L = this.lookup(path, !(flags & 0x100));
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    return this._writeStatx(L.node, wasmMem, bufPhys);
   }
 
   // --- Directory entries ---
@@ -406,11 +456,12 @@ class MemFS {
   // --- Symlinks ---
 
   readlink(path, wasmMem, bufPhys, count) {
-    const node = this.resolve(path, false);
+    const L = this.lookup(path, false);
+    if (typeof L === "number") return L;
+    const node = L.node;
     if (!node) return ENOENT;
     if (!node.isSymlink) return EINVAL;
-    const enc = new TextEncoder();
-    const tb = enc.encode(node.target);
+    const tb = new TextEncoder().encode(node.target);
     const len = Math.min(tb.length, count);
     new Uint8Array(wasmMem.buffer, bufPhys, len).set(tb.subarray(0, len));
     return len;
@@ -419,59 +470,64 @@ class MemFS {
   // --- Access / mkdir / unlink / rename ---
 
   access(path) {
-    const node = this.resolve(path);
-    return node ? 0 : ENOENT;
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    return L.node ? 0 : ENOENT;
   }
 
   mkdir(path, mode) {
-    const where = this._parentOf(path);
-    if (typeof where === "number") return where;
-    const { dir, name } = where;
-    // No final component means the path is "/" (root), which already exists;
-    // "." / ".." name an existing directory too. Return EEXIST (not EINVAL) so
-    // `mkdir -p` treats it as a no-op, not fatal.
-    if (!name || name === "." || name === "..") return EEXIST;
-    if (dir.children.has(name)) return EEXIST;
-    const newDir = new FSNode(name, dir, 0o040000 | ((mode & 0o7777) || 0o755), this);
+    const L = this.lookup(path, false, true);
+    if (typeof L === "number") return L;
+    if (L.node || !L.name || L.name === "." || L.name === "..") return EEXIST;
+    const dir = L.dir;
+    const newDir = new FSNode(L.name, dir, 0o040000 | ((mode & 0o7777) || 0o755), this);
     newDir.children = new Map();
     newDir.nlink = 2;
-    dir.children.set(name, newDir);
+    dir.children.set(L.name, newDir);
     this._notify(this._pathOf(newDir), "rename");
     return 0;
   }
 
   unlink(path, flags) {
-    const where = this._parentOf(path);
-    if (typeof where === "number") return where;
-    const { dir, name } = where;
-    if (!name || name === "." || name === "..") return EINVAL;
-    if (!dir.children.has(name)) return ENOENT;
-    const node = dir.children.get(name);
-    const canon = this._childPath(dir, name);
+    const L = this.lookup(path, false, true);
+    if (typeof L === "number") return L;
+    const { node, dir, name } = L;
+    if (L.trailing && !(flags & 0x200)) {
+      // unlink("x/"): ENOENT / EISDIR / ENOTDIR by what x itself is.
+      return !node ? ENOENT : node.isDir ? EISDIR : ENOTDIR;
+    }
     if (flags & 0x200) {
+      // rmdir: "." is EINVAL, ".." / the root are busy or non-empty.
+      if (name === ".") return EINVAL;
+      if (name === "..") return ENOTEMPTY;
+      if (!node) return ENOENT;
       if (!node.isDir) return ENOTDIR;
+      if (node === this.root) return EBUSY;
       if (node.children.size > 0) return ENOTEMPTY;
     } else {
+      if (!node) return ENOENT;
       if (node.isDir) return EISDIR;
       if (node.nlink > 0) node.nlink--;
     }
+    const canon = this._childPath(dir, name);
     dir.children.delete(name);
     this._notify(canon, "rename");
     return 0;
   }
 
   rename(oldpath, newpath) {
-    const src = this._parentOf(oldpath);
+    // Linux order: both parent directories resolve first, then the source
+    // must exist; a trailing slash on either side then requires a directory.
+    const src = this.lookup(oldpath, false, true);
     if (typeof src === "number") return src;
-    if (!src.name || src.name === "." || src.name === "..") return EINVAL;
-    const node = src.dir.children.get(src.name);
-    if (!node) return ENOENT;
-    const dst = this._parentOf(newpath);
+    const dst = this.lookup(newpath, false, true);
     if (typeof dst === "number") return dst;
-    if (!dst.name || dst.name === "." || dst.name === "..") return EINVAL;
+    const node = src.node;
+    if (!node) return ENOENT;
+    if (!src.name || src.name === "." || src.name === "..") return EBUSY;
+    if (!dst.name || dst.name === "." || dst.name === "..") return EBUSY;
+    if ((src.trailing || dst.trailing) && !node.isDir) return ENOTDIR;
 
-    // A directory can't move into itself or its own subtree (that would detach
-    // the subtree into an unreachable cycle).
     if (node.isDir) {
       for (let d = dst.dir; ; d = d.parent) {
         if (d === node) return EINVAL;
@@ -481,6 +537,14 @@ class MemFS {
 
     const existing = dst.dir.children.get(dst.name);
     if (existing === node) return 0; // same entry (or a hardlink alias): no-op
+    // A target that is an ancestor of the source is ENOTEMPTY (Linux checks
+    // this before the file-type rules).
+    if (existing && existing.isDir) {
+      for (let d = src.dir; ; d = d.parent) {
+        if (d === existing) return ENOTEMPTY;
+        if (!d.parent || d.parent === d) break;
+      }
+    }
     if (existing) {
       if (node.isDir) {
         if (!existing.isDir) return ENOTDIR;
@@ -515,7 +579,9 @@ class MemFS {
 
   /** Plain stat object, or negative errno. */
   statObj(path, followSymlinks = true) {
-    const node = this.resolve(path, followSymlinks);
+    const L = this.lookup(path, followSymlinks);
+    if (typeof L === "number") return L;
+    const node = L.node;
     if (!node) return ENOENT;
     return {
       ino: node.ino,
@@ -534,6 +600,7 @@ class MemFS {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
     if (!e.node.isFile) return EISDIR;
+    if ((e.flags & 3) === O_WRONLY) return EBADF;
     const data = e.node.data || new Uint8Array(0);
     if (pos >= data.length) return 0; // EOF
     const avail = Math.min(len, data.length - pos);
@@ -545,7 +612,11 @@ class MemFS {
   writeFrom(hostFd, src, pos) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
+    if ((e.flags & 3) === O_RDONLY) return EBADF; // not open for writing (checked first, as on Linux)
     if (!e.node.isFile) return EISDIR;
+    // O_APPEND: every write lands at end of file, whatever the position
+    // (Linux applies it to pwrite too).
+    if (e.flags & O_APPEND) pos = e.node.size;
     if (!(pos >= 0)) return EINVAL;
     const end = pos + src.length;
     if (end > MAX_FILE_SIZE) return EFBIG;
@@ -559,26 +630,30 @@ class MemFS {
 
   /** Directory entry names (no "."/".."), or negative errno. */
   readdirNames(path) {
-    const node = this.resolve(path);
-    if (!node) return ENOENT;
-    if (!node.isDir) return ENOTDIR;
-    return [...node.children.keys()];
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    if (!L.node.isDir) return ENOTDIR;
+    return [...L.node.children.keys()];
   }
 
   // --- Hardlinks / metadata ops (Kernel extraction, spec §6.1) ---
 
   link(oldPath, newPath) {
-    const node = this.resolve(oldPath, false);
+    // Linux order: the old path must resolve, then the new one's directory,
+    // then the new name must be free — and only then is a directory EPERM.
+    const src = this.lookup(oldPath, false);
+    if (typeof src === "number") return src;
+    const node = src.node;
     if (!node) return ENOENT;
+    const dst = this.lookup(newPath, false, true);
+    if (typeof dst === "number") return dst;
+    if (dst.node || !dst.name || dst.name === "." || dst.name === "..") return EEXIST;
+    if (dst.trailing) return ENOENT;
     if (node.isDir) return EPERM; // hardlinks to directories are not allowed
-    const where = this._parentOf(newPath);
-    if (typeof where === "number") return where;
-    const { dir, name } = where;
-    if (!name || name === "." || name === "..") return EEXIST;
-    if (dir.children.has(name)) return EEXIST;
-    dir.children.set(name, node);
+    dst.dir.children.set(dst.name, node);
     node.nlink++;
-    this._notify(newPath, "rename");
+    this._notify(this._childPath(dst.dir, dst.name), "rename");
     return 0;
   }
 
@@ -589,40 +664,45 @@ class MemFS {
    * parents and replaces entries.)
    */
   symlink(path, target) {
-    const where = this._parentOf(path);
-    if (typeof where === "number") return where;
-    const { dir, name } = where;
-    if (!name || name === "." || name === ".." || dir.children.has(name)) return EEXIST;
-    const node = new FSNode(name, dir, 0o120777, this);
+    const L = this.lookup(path, false, true);
+    if (typeof L === "number") return L;
+    if (L.node || !L.name || L.name === "." || L.name === "..") return EEXIST;
+    if (L.trailing) return ENOENT;
+    const dir = L.dir;
+    const node = new FSNode(L.name, dir, 0o120777, this);
     node.target = target;
     node.size = new TextEncoder().encode(target).length;
-    dir.children.set(name, node);
-    this._notify(this._childPath(dir, name), "rename");
+    dir.children.set(L.name, node);
+    this._notify(this._childPath(dir, L.name), "rename");
     return 0;
   }
 
   /** Canonical path of `path` after following symlinks, or ENOENT. */
   realpath(path) {
-    const node = this.resolve(path);
-    if (!node) return ENOENT;
-    if (node === this.root) return "/";
-    const parent = this._parentPath(node);
-    return parent === "/" ? "/" + node.name : parent + "/" + node.name;
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    // The path the walk took: a hardlinked file is known by the name it was
+    // reached through (its node only remembers its first one).
+    if (L.node.isDir || !L.name || L.name === "." || L.name === "..") return this._pathOf(L.node);
+    return this._childPath(L.dir, L.name);
   }
 
   chmod(path, mode) {
-    const node = this.resolve(path);
-    if (!node) return ENOENT;
-    node.mode = (node.mode & ~0o7777) | (mode & 0o7777);
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    L.node.mode = (L.node.mode & ~0o7777) | (mode & 0o7777);
     this._notify(path, "change");
     return 0;
   }
 
   /** Set mtime (seconds since epoch). atime is not stored. */
   utimes(path, mtimeSec) {
-    const node = this.resolve(path);
-    if (!node) return ENOENT;
-    node.mtime = mtimeSec;
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    L.node.mtime = mtimeSec;
     this._notify(path, "change");
     return 0;
   }
@@ -645,9 +725,10 @@ class MemFS {
   }
 
   truncate(path, length) {
-    const node = this.resolve(path);
-    if (!node) return ENOENT;
-    return this._truncateNode(node, length);
+    const L = this.lookup(path, true);
+    if (typeof L === "number") return L;
+    if (!L.node) return ENOENT;
+    return this._truncateNode(L.node, length);
   }
 
   ftruncate(hostFd, length) {

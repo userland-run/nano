@@ -263,6 +263,52 @@ test("loadTar rejects a negative size field instead of looping forever", () => {
 });
 
 // ============================================================
+// Linux path-walk semantics (WS-5; pinned by test_memfs_diff.mjs on Linux)
+// ============================================================
+
+test("path walk: '..' after a file, trailing slash, ENOTDIR, ELOOP", () => {
+  const fs = new MemFS();
+  fs.createDir("/d");
+  fs.createFile("/d/f", "x");
+  fs.createSymlink("/loop", "loop");
+  fs.createSymlink("/d/up", "..");
+  assertEqual(fs.access("/d/f/.."), -20, "x/.. needs x to be a directory (ENOTDIR)");
+  assertEqual(fs.access("/d/missing/.."), -2, "x/.. needs x to exist (ENOENT)");
+  assertEqual(fs.access("/d/f/"), -20, "a trailing slash on a file is ENOTDIR");
+  assertEqual(fs.access("/d/f/x"), -20, "a file as a directory on the way is ENOTDIR");
+  assertEqual(fs.access("/loop"), -40, "a symlink loop is ELOOP");
+  assertEqual(fs.realpath("/d/up/d/f"), "/d/f", "'..' as a symlink target resolves physically");
+});
+
+test("create/remove ops judge the final entry itself", () => {
+  const fs = new MemFS();
+  fs.createFile("/f", "x");
+  fs.createSymlink("/dangling", "/nowhere/x");
+  assertEqual(fs.mkdir("/f/", 0o755), -17, "mkdir over an existing file (trailing slash) is EEXIST");
+  assertEqual(fs.symlink("/g/", "t"), -2, "symlink to a missing name with a trailing slash is ENOENT");
+  assertEqual(fs.open("/dangling/", 0x41, 0o644), -21, "O_CREAT with a trailing slash is EISDIR");
+  assertEqual(fs.unlink("/f/", 0), -20, "unlink('file/') is ENOTDIR");
+  assertEqual(fs.rename("/f", "/f2/"), -20, "renaming a file to 'name/' is ENOTDIR");
+  fs.createDir("/p");
+  fs.createFile("/p/c", "y");
+  assertEqual(fs.rename("/p/c", "/p"), -39, "a target that is the source's ancestor is ENOTEMPTY");
+});
+
+test("access modes, O_APPEND, hardlink realpath", () => {
+  const fs = new MemFS();
+  fs.createFile("/f", "hello");
+  const ro = fs.open("/f", 0, 0);
+  assertEqual(fs.writeFrom(ro, text("x"), 0), -9, "write on an O_RDONLY fd is EBADF");
+  const wo = fs.open("/f", 1, 0);
+  assertEqual(fs.readInto(wo, new Uint8Array(4), 0, 4, 0), -9, "read on an O_WRONLY fd is EBADF");
+  const ap = fs.open("/f", 1 | 0x400, 0);
+  fs.writeFrom(ap, text("!"), 0);
+  assertEqual(fs.statObj("/f").size, 6, "an O_APPEND write lands at EOF whatever the position");
+  assertEqual(fs.link("/f", "/alias"), 0, "link");
+  assertEqual(fs.realpath("/alias"), "/alias", "realpath names the path walked, not the first link");
+});
+
+// ============================================================
 // Summary
 // ============================================================
 

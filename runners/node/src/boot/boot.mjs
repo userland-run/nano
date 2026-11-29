@@ -568,6 +568,7 @@ async function boot(ctx) {
   function doExit(code) {
     if (exited) return;
     exited = true;
+    globalThis.__nodertExited = true; // async I/O still in flight must stay quiet (no JS runs after exit)
     exitCode = code | 0;
     try { proc.emit("exit", exitCode); } catch {}
     loop.stop(exitCode);

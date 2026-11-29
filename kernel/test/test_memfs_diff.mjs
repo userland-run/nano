@@ -121,7 +121,7 @@ function hostWorld(dir) {
     readlink: (p) => wrap("readlink", () => nfs.readlinkSync(at(p))),
     truncate: (p, n) => wrap("truncate", () => (nfs.truncateSync(at(p), n), 0)),
     access: (p) => wrap("access", () => (nfs.accessSync(at(p)), 0)),
-    realpath: (p) => wrap("realpath", () => { const r = nfs.realpathSync(at(p)); return r === root ? "/" : r.slice(root.length); }),
+    realpath: (p) => wrap("realpath", () => { const r = nfs.realpathSync.native(at(p)); return r === root ? "/" : r.slice(root.length); }),
     tree: () => walk((p) => st(p, false), (p) => nfs.readdirSync(at(p)), (p) => nfs.readFileSync(at(p)).toString("hex"), (p) => nfs.readlinkSync(at(p))),
     dispose() { for (const fd of fds) if (fd >= 0) try { nfs.closeSync(fd); } catch {} },
   };

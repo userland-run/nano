@@ -2023,7 +2023,10 @@ class NanoVM {
         base = this._memfs._pathOf(desc.node);
       }
     }
-    return "/" + (base + "/" + path).split("/").filter((seg) => seg && seg !== ".").join("/");
+    // ".." is left for MemFS (resolved physically, like Linux); a trailing
+    // slash is kept — it means "must be a directory".
+    const joined = "/" + (base + "/" + path).split("/").filter((seg) => seg && seg !== ".").join("/");
+    return joined.length > 1 && path.length > 1 && path.endsWith("/") ? joined + "/" : joined;
   }
 
   // FD table helpers

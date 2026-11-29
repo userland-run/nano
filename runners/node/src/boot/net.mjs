@@ -44,7 +44,10 @@ function makeNet({ sync, busAsync, Buffer, EventEmitter, setImmediate }) {
           }
         }
       } catch (e) {
-        if (!this.destroyed) this.emit("error", e);
+        // After process.exit the kernel releases the process and rejects its
+        // pending reads; nothing may run then (an unhandled "error" would
+        // crash the worker and turn exit 0 into exit 1).
+        if (!this.destroyed && !globalThis.__nodertExited) this.emit("error", e);
       }
     }
     write(chunk, encoding, cb) {

@@ -86,7 +86,7 @@ await test("bad token is rejected before any dispatch", async () => {
 
 await test("fs round-trip over the wire with transferables", async () => {
   const { client } = await boot();
-  const { fd } = await client.call("fs.open", { path: "/bus.txt", flags: 0x41, mode: 0o644 });
+  const { fd } = await client.call("fs.open", { path: "/bus.txt", flags: 0x42, mode: 0o644 });
   const payload = text("hello bus").buffer;
   const { bytes } = await client.call("fs.write", { fd, data: payload, pos: 0 }, [payload]);
   assertEqual(bytes, 9, "write count");

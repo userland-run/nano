@@ -99,16 +99,25 @@ class KernelVfs {
 
   /** @returns {{ prefix: string, backend: MemFS, kind: string, rel: string }} */
   resolveMount(path) {
-    path = KernelVfs.normalize(path);
+    const raw = String(path);
+    const abs = raw.startsWith("/") ? raw : "/" + raw;
+    const norm = KernelVfs.normalize(raw);
+    // The MOUNT is chosen from the normalized path (so "/mnt/../etc/x" can't
+    // land inside /mnt). Within it the backend gets the caller's path as is:
+    // it resolves "..", symlinks and a trailing slash the way Linux path walk
+    // does (MemFS.lookup) — and canonicalize() walks the same raw path, so a
+    // scope check and the op it guards always agree. A path that reaches a
+    // mount only lexically (through "..") is resolved from its normalized form.
     // Match on whole path segments only ("/mnt" owns "/mnt" and "/mnt/…", not "/mntx").
     for (const m of this._mounts) {
-      if (m.prefix === "/") return { ...m, rel: path };
-      if (path === m.prefix || path.startsWith(m.prefix + "/")) {
-        const rel = path.slice(m.prefix.length) || "/";
+      if (m.prefix === "/") return { ...m, rel: abs };
+      if (norm === m.prefix || norm.startsWith(m.prefix + "/")) {
+        const literal = abs === m.prefix || abs.startsWith(m.prefix + "/");
+        const rel = (literal ? abs.slice(m.prefix.length) : norm.slice(m.prefix.length)) || "/";
         return { ...m, rel };
       }
     }
-    return { ...this._mounts[this._mounts.length - 1], rel: path };
+    return { ...this._mounts[this._mounts.length - 1], rel: norm };
   }
 
   mounts() {
@@ -256,10 +265,11 @@ class KernelVfs {
 
   readlinkString(path) {
     const m = this.resolveMount(path);
-    const node = m.backend.resolve(m.rel, false);
-    if (!node) throw new KernelError(ERRNO.ENOENT, undefined, path);
-    if (!node.isSymlink) throw new KernelError(ERRNO.EINVAL, undefined, path);
-    return node.target;
+    const L = typeof m.backend.lookup === "function" ? m.backend.lookup(m.rel, false) : { node: m.backend.resolve(m.rel, false) };
+    if (typeof L === "number") throw KernelError.fromNegative(L, path);
+    if (!L.node) throw new KernelError(ERRNO.ENOENT, undefined, path);
+    if (!L.node.isSymlink) throw new KernelError(ERRNO.EINVAL, undefined, path);
+    return L.node.target;
   }
 
   mkdir(path, mode) { this._num(path, (b, rel) => b.mkdir(rel, mode)); }
