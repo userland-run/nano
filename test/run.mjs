@@ -856,7 +856,8 @@ console.error("--- execution start ---");
 const verbose = process.argv.includes("--verbose") || process.argv.includes("-v");
 const BUDGET   = verbose ? 1 : 100_000;
 const MAX_ITER = verbose ? 50000 : 2_000_000;
-let totalInsns = 0;
+let totalInsns = 0; // since the last [progress] line (for its MIPS)
+let allInsns = 0;   // the whole run (for the exit line)
 let lastReport = Date.now();
 
 for (let iter = 0; iter < MAX_ITER; iter++) {
@@ -890,6 +891,7 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
     process.exit(1);
   }
   totalInsns += BUDGET - Math.max(0, left);
+  allInsns += BUDGET - Math.max(0, left);
 
   // Progress reporting every 5 seconds
   const now = Date.now();
@@ -919,7 +921,7 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
       console.error(`  [SIGNAL ${termSig}] PC=0x${BigInt(X.debug_pc(vmPtr)).toString(16)} fault_pc=0x${faultPc.toString(16)}`);
     }
     console.error("--- execution end ---");
-    console.error(`Exit code ${code}  (~${totalInsns} insns)`);
+    console.error(`Exit code ${code}  (~${allInsns} insns)`);
     if (X.debug_block_insns) {
       // C1: final block-cache coverage / hit-rate summary
       const bIns = Number(X.debug_block_insns());

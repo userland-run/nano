@@ -1,5 +1,33 @@
 # NanoVM Performance Analysis
 
+## Current measurements (2026-11-29)
+
+`node bench/run.mjs` on an Apple M3 Max, host Node.js v24.22.0, the release runtime
+(`NANOVM_WASM=wasm/nano.min.wasm`, 0.3.0 + the v1 work through the per-page SMC
+invalidation) and the RISC-V Node.js v25 guest. Slowdown is NanoVM / native, each
+benchmark's own `BENCH:` timing. MIPS is guest instructions over the emulated run's wall
+time, including VM startup.
+
+| benchmark | native | NanoVM | slowdown | MIPS |
+|---|---:|---:|---:|---:|
+| array-sort | 24 ms | 3,883 ms | 162x | 498 |
+| buffer-ops | 30 ms | 24,427 ms | 814x | 584 |
+| crypto-hash | 7 ms | 1,838 ms | 263x | 259 |
+| fib | 274 ms | 143,330 ms | 523x | 545 |
+| http-throughput | 22 ms | 1,045 ms | 48x | — |
+| json-parse | 73 ms | 5,642 ms | 77x | 364 |
+| loop-compute | 41 ms | 52,400 ms | 1278x | 548 |
+| math-compute | 11 ms | 13,731 ms | 1248x | 543 |
+| object-create | 15 ms | 945 ms | 63x | 424 |
+| react-like | 12 ms | 1,919 ms | 160x | 321 |
+| regex | 28 ms | 6,545 ms | 234x | 496 |
+| string-ops | 10 ms | 988 ms | 99x | 413 |
+
+loop-compute and math-compute were 58.2 s and 15.4 s in the measurement below, and are
+52.4 s and 13.7 s here. The interpreter runs at 250–590 MIPS. CI reruns the benchmarks
+weekly (`.github/workflows/bench.yml`), on the CI runner. The sections below are the
+earlier analysis, kept for its reasoning; their absolute numbers come from older builds.
+
 ## Implemented: block-engine rework (measurement-driven)
 
 The interpreter originally had a basic-block cache that was **only entered on backward
