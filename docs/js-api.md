@@ -49,6 +49,8 @@ The in-memory POSIX filesystem behind the VFS root: inodes with hardlinks, symli
 - `truncate(path: any, length: any): number` — truncate(2): set the length of the file at `path`, zero-filling growth.
 - `ftruncate(hostFd: any, length: any): number` — ftruncate(2): set the length of an open file, zero-filling growth.
 - `serialize(): any[]` — The whole tree as plain entries (paths, modes, contents, times), for snapshots. `MemFS.deserialize` reads it back.
+- `serializeSubtree(path: any): any[]` — `serialize()` of the directory at `path` and everything under it (that directory as the root entry), or null when `path` isn't a directory. `graftSubtree` reads it back.
+- `graftSubtree(path: any, entries: any): number` — Replace the directory at `path` (created if missing, with its parents) by a subtree from `serializeSubtree()`: its entries, modes and times.
 - `loadTarGz(compressedBuffer: any): Promise<void>` — Extract a gzip-compressed (or plain) tar archive into the tree.
 - `loadTar(tarBuffer: any): void` — Extract a tar archive into the tree: regular files (keeping only the executable bit of their mode), directories and symlinks, with GNU long names.
 - `createFile(path: any, content: any, mode: any)` — Create (or replace) a regular file at `path` with `content` (a string or bytes) and `mode`, creating missing parent directories.
@@ -67,6 +69,7 @@ An RV64 Linux userland in WebAssembly: one emulated machine, its processes, and 
 - `readFileString(path: string): string` — A file's contents as UTF-8 text.
 - `listDir(path: string)` — The entries of a directory.
 - `loadTarGz(buffer): Promise<void>` — Extract a .tar.gz (or plain .tar) archive into the VFS root.
+- `persist(path: string, opts?): any` — Keep the directory `path` and everything under it in persistent storage (OPFS in a browser): the saved copy is loaded now, and changes the guest or the host make are written back.
 - `makeDir(path: any): void` — Create a directory (and any missing parents), like `mkdir -p`.
 - `removePath(path: any): void` — Recursively remove a file, symlink, or directory (like `rm -rf`).
 - `renamePath(from: any, to: any): void` — Rename/move a path. Synchronous, direct MemFS. Overwrites an existing destination entry. Refuses to move a directory into its own descendant (which would orphan the subtree into a cycle).
@@ -221,6 +224,8 @@ The kernel VFS every tier shares: a mount table over MemFS backends, kernel fds 
 
 - `static normalize(path: any): string` — Lexically normalize an absolute path: collapse "//", drop ".", and apply ".." (never above "/").
 - `watch` — Change watchers on VFS paths (inotify-style; `watch.watch(path, cb)`).
+- `tap(fn: any): () => any` — Call `fn(path, kind)` after every change anywhere in the VFS (unlike `watch`, which reports one directory level). Returns an untap function. — *(internal: no compatibility promise)*
+- `persist(path: string, opts?)` — Keep the directory `path` and everything under it in persistent storage: the Origin Private File System by default, or `opts.root` (any FileSystemDirectoryHandle).
 - `get rootMem: …` — The root mem backend — the VM's direct MemFS (frozen contract).
 - `replaceRootMem(memfs): void` — Swap the root mem backend (snapshot restore path): rewires the watch hook and invalidates kernel fds that pointed into the old backend.
 - `resolveMount(path: any)` — The mount that owns `path` and the path relative to it.

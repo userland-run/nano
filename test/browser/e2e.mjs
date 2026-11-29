@@ -16,7 +16,8 @@
 // Needs wasm/nano.wasm, wasm/boa.wasm, runners/riscv/images/busybox,
 // test/vserver_echo.elf and apps/core/rg.wasm; SKIPs (77) without Playwright.
 
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { serve } from "./server.mjs";
@@ -41,7 +42,8 @@ for (const f of ["wasm/nano.wasm", "wasm/boa.wasm", "runners/riscv/images/busybo
 
 const isolated = await serve(root);
 const plain = await serve(root, { isolated: false });
-const browser = await pw[engine].launch(process.env.PW_CHANNEL && engine === "chromium" ? { channel: process.env.PW_CHANNEL } : {});
+const launchOpts = process.env.PW_CHANNEL && engine === "chromium" ? { channel: process.env.PW_CHANNEL } : {};
+const browser = await pw[engine].launch(launchOpts);
 let passed = 0, failed = 0;
 
 async function test(name, page, fn, arg) {
@@ -150,6 +152,45 @@ try {
 
   if (pageErrors.length) { failed++; record("no uncaught page errors", "failed"); console.error(`  FAIL: uncaught page errors — ${pageErrors.slice(0, 3).join(" | ")}`); }
   await page.close();
+
+  // KernelVfs.persist() on the real OPFS: a file the guest writes survives
+  // into a fresh kernel (a reload, as far as the VFS can tell). OPFS needs a
+  // real profile: WebKit refuses it in an ephemeral context (what newPage()
+  // gives), as Safari does in Private Browsing.
+  const profileDir = mkdtempSync(join(tmpdir(), "nano-e2e-profile-"));
+  const profile = await pw[engine].launchPersistentContext(profileDir, launchOpts);
+  try {
+    const pp = await profile.newPage();
+    await pp.goto(`${isolated.url}/test/browser/index.html`);
+    await test("persist: a guest-written file survives in OPFS", pp, async () => {
+      const { NanoVM } = await import("/runners/riscv/host/nanovm.mjs");
+      const { Kernel } = await import("/kernel/index.mjs");
+      const root = await navigator.storage.getDirectory();
+      const key = "nano-e2e-" + Math.random().toString(36).slice(2);
+      try {
+        const [wasm, bb] = await Promise.all(["/wasm/nano.wasm", "/runners/riscv/images/busybox"].map((u) => fetch(u).then((r) => r.arrayBuffer())));
+        const k1 = new Kernel();
+        const p1 = await k1.vfs.persist("/data", { root, key });
+        const vm = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(wasm), kernel: k1 });
+        vm.addFile("/bin/busybox", new Uint8Array(bb), 0o755);
+        vm.addFile("/tmp/w.sh", "echo from-the-guest > /data/g.txt\nmkdir -p /data/sub && echo nested > /data/sub/n.txt\n");
+        const r = await vm.run("sh /tmp/w.sh", { maxSteps: 1_000_000_000 });
+        if (r.exitCode !== 0) return "guest write failed: " + JSON.stringify(r);
+        await p1.close();
+        const k2 = new Kernel();
+        const p2 = await k2.vfs.persist("/data", { root, key });
+        const read = (path) => { const n = k2.vfs.rootMem.resolve(path); return n ? new TextDecoder().decode(n.data.subarray(0, n.size)) : null; };
+        const got = [p2.loaded, read("/data/g.txt"), read("/data/sub/n.txt")];
+        await p2.close();
+        return JSON.stringify(got) === JSON.stringify([true, "from-the-guest\n", "nested\n"]) || JSON.stringify(got);
+      } finally {
+        await root.removeEntry(key, { recursive: true }).catch(() => {});
+      }
+    });
+  } finally {
+    await profile.close();
+    rmSync(profileDir, { recursive: true, force: true });
+  }
 
   // Without COOP/COEP there is no SharedArrayBuffer. Chromium still allows
   // shared wasm memory, so the emulator itself must keep working; the worker

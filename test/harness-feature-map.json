@@ -383,6 +383,8 @@
     "browser: non-isolated page: a worker tier fails with an actionable error": "portability behavior, no registry feature yet",
     "browser: non-isolated page logs the isolation warning": "portability behavior, no registry feature yet",
     "browser: no uncaught page errors": "page-health check",
-    "dependency rule": "a source-layout lint (runners import only kernel/), not a product feature"
+    "dependency rule": "a source-layout lint (runners import only kernel/), not a product feature",
+    "kernel/test_persist": "no registry feature yet (VFS persistence to OPFS)",
+    "browser: persist: a guest-written file survives in OPFS": "no registry feature yet (VFS persistence to OPFS)"
   }
 }

@@ -116,8 +116,11 @@ export interface SyncStatus {
 
 /** Options for `new Kernel()`: the mount table, the root capability profile, routing and the CAS. */
 export interface KernelOptions {
-  /** Mount table; default single { "/": { backend: "mem" } }. */
-  mounts?: Record<string, { backend: "mem" | "opfs" | "cas"; key?: string }>;
+  /**
+   * Mount table; default single { "/": { backend: "mem" } }. For a persistent
+   * directory use `await kernel.vfs.persist(path)` (docs/persistence.md).
+   */
+  mounts?: Record<string, { backend: "mem"; key?: string }>;
   /** Root capability profile for the embedder context. */
   caps?: Partial<Capabilities>;
   /** Command basename → tier pins for the spawn router (§12.1). */

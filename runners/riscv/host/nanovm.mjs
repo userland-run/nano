@@ -460,6 +460,18 @@ class NanoVM {
   }
 
   /**
+   * Keep the directory `path` and everything under it in persistent storage
+   * (OPFS in a browser): the saved copy is loaded now, and changes the guest
+   * or the host make are written back. `kernel.vfs.persist()` on this VM's
+   * kernel; docs/persistence.md.
+   * @param {string} path
+   * @param {{ root?: any, key?: string, debounceMs?: number, onError?: (e: Error) => void }} [opts]
+   */
+  persist(path, opts) {
+    return this._kernel.vfs.persist(path, opts);
+  }
+
+  /**
    * Create a directory (and any missing parents), like `mkdir -p`. Synchronous,
    * direct MemFS — takes no VM step, so it is safe while an interactive shell
    * owns the run loop. Idempotent on an existing directory; throws if the path

@@ -11,6 +11,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 ## [Unreleased]
 
 ### Added
+- Persistence: `vm.persist(path)` / `kernel.vfs.persist(path)` keeps a directory across
+  reloads in the Origin Private File System (or any `FileSystemDirectoryHandle`). The
+  saved copy loads into the shared VFS, so every tier sees it, and changes are written
+  back after a quiet period, as whole-directory images in two alternating CRC-checked
+  slots, so a torn write never loses the last good copy. `MemFS.serializeSubtree` /
+  `graftSubtree`; docs/persistence.md.
 - `docs/js-api.md`, the JS host API reference, generated from the JSDoc by
   `tools/gen-js-api.mjs`: every export of every entry point, and every public member of
   the exported classes. CI checks that it's current and that nothing exported is
@@ -66,6 +72,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- `KernelOptions.mounts` types only `"mem"` mounts: `"opfs"` and `"cas"` always threw
+  ENOSYS. The error now points at `kernel.vfs.persist()`.
 - `ERRNO`, `NS`, `ST` and `NATIVE_APPLETS` are frozen.
 - The "vm" spawn delegate (BusyBox as the kernel's cross-tier shell) moved from the node
   runner to the riscv host. `registerVmDelegate` / `createVmDelegate` are exported

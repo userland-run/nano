@@ -14,6 +14,7 @@
 import { MemFS } from "./memfs.mjs";
 import { WatchRegistry } from "./watch.mjs";
 import { ERRNO, KernelError } from "../errno.mjs";
+import { persistSubtree } from "../persist/opfs.mjs";
 
 /** Symlink hops canonicalize() follows before giving up with ELOOP. */
 const MAX_SYMLINK_HOPS = 40;
@@ -47,7 +48,8 @@ class KernelVfs {
       for (const [prefix, spec] of Object.entries(mounts)) {
         if (prefix === "/") continue; // the root mem mount is implicit
         if (spec.backend !== "mem") {
-          throw new KernelError(ERRNO.ENOSYS, undefined, `backend ${spec.backend} lands in K8`);
+          // Persistence is a subtree of the shared root, not a mount: every tier sees it.
+          throw new KernelError(ERRNO.ENOSYS, undefined, `backend ${spec.backend}: only "mem" mounts exist; for a persistent directory use await kernel.vfs.persist(path)`);
         }
         this._addMount(prefix, new MemFS(), spec.backend);
       }
@@ -55,11 +57,42 @@ class KernelVfs {
   }
 
   _addMount(prefix, backend, kind) {
-    backend.onMutate = (path, eventKind) =>
-      this.watch.emit(prefix === "/" ? path : prefix + path, eventKind);
+    backend.onMutate = (path, eventKind) => this._mutated(prefix === "/" ? path : prefix + path, eventKind);
     this._mounts.push({ prefix, backend, kind });
     // Longest prefix first so resolveMount finds the most specific mount.
     this._mounts.sort((a, b) => b.prefix.length - a.prefix.length);
+  }
+
+  _mutated(path, kind) {
+    this.watch.emit(path, kind);
+    if (this._taps) for (const t of this._taps) t(path, kind);
+  }
+
+  /**
+   * Call `fn(path, kind)` after every change anywhere in the VFS (unlike
+   * `watch`, which reports one directory level). Returns an untap function.
+   * @internal
+   */
+  tap(fn) {
+    (this._taps ??= new Set()).add(fn);
+    return () => this._taps.delete(fn);
+  }
+
+  /**
+   * Keep the directory `path` and everything under it in persistent storage:
+   * the Origin Private File System by default, or `opts.root` (any
+   * FileSystemDirectoryHandle). The saved copy, if any, is loaded into the VFS
+   * now, and changes are written back after `opts.debounceMs` (250) of quiet.
+   * It stays an ordinary part of the tree, so every tier sees it.
+   * docs/persistence.md.
+   * @param {string} path
+   * @param {{ root?: any, key?: string, debounceMs?: number }} [opts]
+   *   `key` names the storage directory (default "nano" + path)
+   * @returns {Promise<{ path: string, key: string, loaded: boolean, generation: number,
+   *   flush(): Promise<void>, close(): Promise<void> }>}
+   */
+  persist(path, opts = {}) {
+    return persistSubtree(this, KernelVfs.normalize(path), opts);
   }
 
   /** The root mem backend — the VM's direct MemFS (frozen contract). */
@@ -76,8 +109,9 @@ class KernelVfs {
     const mount = this._mounts.find((m) => m.prefix === "/");
     const old = mount.backend;
     mount.backend = memfs;
-    memfs.onMutate = (path, kind) => this.watch.emit(path, kind);
+    memfs.onMutate = (path, kind) => this._mutated(path, kind);
     if (old) old.onMutate = null;
+    this._mutated("/", "rename"); // a new tree: everything may have changed
     for (const table of this._fdTables.values()) {
       for (const [fd, e] of table) {
         if (e.mount.prefix === "/") table.delete(fd);

@@ -62,6 +62,8 @@ The VFS is in memory. These methods are synchronous and safe while a program run
 - `loadTarGz(bytes)` extracts an archive into the VFS
 - `registerLazyFile(path, { size, mode, resolve })` makes a file fetch its bytes on first
   access, for large files you may never need
+- `await persist(path)` keeps a directory across reloads, in the browser's Origin Private
+  File System ([persistence.md](persistence.md))
 
 ## Output and input
 

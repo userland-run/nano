@@ -941,6 +941,53 @@ class MemFS {
    * `MemFS.deserialize` reads it back.
    */
   serialize() {
+    return this._serializeFrom(this.root);
+  }
+
+  /**
+   * `serialize()` of the directory at `path` and everything under it (that
+   * directory as the root entry), or null when `path` isn't a directory.
+   * `graftSubtree` reads it back.
+   */
+  serializeSubtree(path) {
+    const node = this.resolve(path, true);
+    return node && node.isDir ? this._serializeFrom(node) : null;
+  }
+
+  /**
+   * Replace the directory at `path` (created if missing, with its parents) by
+   * a subtree from `serializeSubtree()`: its entries, modes and times. The
+   * grafted inodes get fresh numbers in this MemFS. Returns 0, or ENOTDIR when
+   * `path` exists and isn't a directory.
+   */
+  graftSubtree(path, entries) {
+    let target = this.resolve(path, true);
+    if (!target) { this.createDir(path); target = this.resolve(path, true); }
+    if (!target.isDir) return ENOTDIR;
+    const sub = MemFS.deserialize(entries);
+    const seen = new Set();
+    const renumber = (node) => {
+      if (seen.has(node)) return;
+      seen.add(node);
+      node.ino = this._nextIno++;
+      if (node.children) for (const c of node.children.values()) renumber(c);
+    };
+    for (const c of sub.root.children.values()) {
+      renumber(c);
+      if (c.parent === sub.root) c.parent = target;
+    }
+    target.children = sub.root.children;
+    target.mode = sub.root.mode;
+    target.nlink = sub.root.nlink;
+    target.mtime = sub.root.mtime;
+    target.mtimeNsec = sub.root.mtimeNsec;
+    target.atime = sub.root.atime;
+    target.atimeNsec = sub.root.atimeNsec;
+    this._notify(this._pathOf(target), "rename");
+    return 0;
+  }
+
+  _serializeFrom(top) {
     const nodes = [];
     const seen = new Set();
     // One entry per directory entry, keyed by the directory-map name — a
@@ -973,7 +1020,7 @@ class MemFS {
         }
       }
     };
-    walk(this.root, this.root.name, 0);
+    walk(top, top === this.root ? this.root.name : "", 0);
     return nodes;
   }
 

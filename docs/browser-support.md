@@ -32,6 +32,11 @@ with shared memory). Two things are required of the page:
 | Safari (WebKit) | tested in CI (Playwright WebKit) |
 | iOS Safari | not in CI; memory-constrained: keep `ramMB` small |
 
+**Persistence** (`vm.persist()` / `kernel.vfs.persist()`, [persistence.md](persistence.md))
+uses the Origin Private File System, which every engine above has in a normal window. Safari
+refuses it in Private Browsing, and so does WebKit in an ephemeral (Playwright) context;
+`persist()` then fails with ENOSYS and the VFS stays in memory.
+
 Run the e2e locally with `make test-browser` (set `PLAYWRIGHT` to a
 `playwright/index.mjs` and `BROWSERS="chromium firefox webkit"` as needed).
 
