@@ -83,6 +83,18 @@ try {
     return r.exitCode === 0 && /xyz\n\s*3\n/.test(r.stdout) || JSON.stringify(r.stdout);
   });
 
+  // WS-4 Stage A in a browser: every fork is a new instance on its own shared
+  // WebAssembly.Memory, so the page holds several at once.
+  await test("concurrent processes (fork: instances): yes | head -1, a job + wait", page, async () => {
+    const { NanoVM } = await import("/runners/riscv/host/nanovm.mjs");
+    const [wasm, bb] = await Promise.all(["/wasm/nano.wasm", "/runners/riscv/images/busybox"].map((u) => fetch(u).then((r) => r.arrayBuffer())));
+    const vm = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(wasm), fork: "instances" });
+    vm.addFile("/bin/busybox", new Uint8Array(bb), 0o755);
+    vm.addFile("/tmp/i.sh", "yes | busybox head -1\nbusybox sleep 0.2 & echo started; wait; echo done\nbusybox seq 1 2000 | busybox grep 7 | busybox wc -l\n");
+    const r = await vm.run("busybox sh /tmp/i.sh", { maxSteps: 4_000_000_000 });
+    return r.exitCode === 0 && /^y\nstarted\ndone\n\s*542\n$/.test(r.stdout) || JSON.stringify(r.stdout);
+  });
+
   await test("guest crash reports a signal, the VM stays usable", page, async () => {
     const vm = self.__vm;
     vm.addFile("/tmp/c.sh", "kill -SEGV $$\n");
