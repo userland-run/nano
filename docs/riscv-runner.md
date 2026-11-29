@@ -126,7 +126,7 @@ Two source files implement the in-VM half of the terminal's model/render split:
 | `runners/riscv/src/decode.rs` | Instruction field extraction helpers |
 | `runners/riscv/src/syscall.rs` | Linux syscall dispatch (~80 syscalls) — see [Syscalls](syscalls.md) |
 | `runners/riscv/src/mem.rs` | Guest memory read/write operations |
-| `runners/riscv/src/elf.rs` | ELF loader (segments, argv/envp/auxv stack setup) |
+| `runners/riscv/src/elf.rs` | ELF loader: static (ET_EXEC) and position-independent (ET_DYN) images, a PT_INTERP interpreter (AT_BASE), argv/envp/auxv stack setup |
 | `runners/riscv/src/types.rs` | VM struct definition (12,680 bytes, `#[repr(C)]`) |
 | `runners/riscv/src/exports.rs` | WASM exports (vm_create, vm_step, vm_load_elf, debug_*, vm_inject_connection, etc.) |
 | `runners/riscv/src/term.rs` | Terminal (VTE) Console model — ANSI parser + cell grid |

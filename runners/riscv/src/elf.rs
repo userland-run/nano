@@ -20,6 +20,7 @@ const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_ENTRY: u64 = 9;
+const AT_BASE: u64 = 7;
 const AT_HWCAP: u64 = 16;
 const AT_CLKTCK: u64 = 17;
 const AT_RANDOM: u64 = 25;
@@ -34,7 +35,24 @@ pub struct ElfLoadResult {
 
 /// Load an ELF64 RISC-V binary into guest memory.
 /// Returns ElfLoadResult with entry point and phdr info, or entry=0 on failure.
+/// Load address of a position-independent (ET_DYN) program; ET_EXEC images
+/// load at their own vaddrs.
+pub const PIE_BASE: u64 = 0x10000;
+
+/// Load the program image staged at elf_addr (sets brk, the mmap base, TLS
+/// and the page-0 policy).
 pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
+    load_image(vm, elf_addr, elf_size, None)
+}
+
+/// Load a program interpreter (PT_INTERP, e.g. ld-musl) staged at elf_addr
+/// -- an ET_DYN image -- at `base`, after the program is in place. The mmap
+/// region continues above it. Returns its (biased) entry, 0 on failure.
+pub unsafe fn load_interp(vm: &mut Vm, elf_addr: u64, elf_size: u32, base: u64) -> u64 {
+    load_image(vm, elf_addr, elf_size, Some(base)).entry
+}
+
+unsafe fn load_image(vm: &mut Vm, elf_addr: u64, elf_size: u32, interp_base: Option<u64>) -> ElfLoadResult {
     let fail = ElfLoadResult { entry: 0, phdr_addr: 0, phentsize: 0, phnum: 0 };
     // Validate ELF header
     if elf_size < 64 {
@@ -62,7 +80,21 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
         return fail;
     }
 
-    let e_entry = mem::read_u64(vm.ram_base, elf_addr + 24);
+    // ET_EXEC loads at its vaddrs; ET_DYN (a PIE program, or an
+    // interpreter) at a load bias added to every vaddr.
+    let e_type = mem::read_u16(vm.ram_base, elf_addr + 16);
+    if e_type != 2 && e_type != 3 {
+        return fail;
+    }
+    let is_main = interp_base.is_none();
+    if !is_main && e_type != 3 {
+        return fail; // an interpreter must be position-independent
+    }
+    let bias = match interp_base {
+        Some(b) => b,
+        None => if e_type == 3 { PIE_BASE } else { 0 },
+    };
+    let e_entry = mem::read_u64(vm.ram_base, elf_addr + 24).wrapping_add(bias);
     let e_phoff = mem::read_u64(vm.ram_base, elf_addr + 32);
     let e_phentsize = mem::read_u16(vm.ram_base, elf_addr + 54) as u64;
     let e_phnum = mem::read_u16(vm.ram_base, elf_addr + 56) as u64;
@@ -95,7 +127,7 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
         let p_type = mem::read_u32(vm.ram_base, ph_off);
         let _p_flags = mem::read_u32(vm.ram_base, ph_off + 4);
         let p_offset = mem::read_u64(vm.ram_base, ph_off + 8);
-        let p_vaddr = mem::read_u64(vm.ram_base, ph_off + 16);
+        let p_vaddr = mem::read_u64(vm.ram_base, ph_off + 16).wrapping_add(bias);
         let p_filesz = mem::read_u64(vm.ram_base, ph_off + 32);
         let p_memsz = mem::read_u64(vm.ram_base, ph_off + 40);
         let _p_align = mem::read_u64(vm.ram_base, ph_off + 48);
@@ -132,7 +164,9 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
     // Simple selection sort by p_offset descending
     // Page 0 faults (SIGSEGV on a null deref) unless the image maps it —
     // a binary linked at address 0 (e.g. this busybox) runs code there.
-    vm.page0_unmapped = if maps_page0 { 0 } else { 1 };
+    if is_main {
+        vm.page0_unmapped = if maps_page0 { 0 } else { 1 };
+    }
 
     let mut loaded = [false; 8];
     let mut pass: usize = 0;
@@ -182,6 +216,17 @@ pub unsafe fn load(vm: &mut Vm, elf_addr: u64, elf_size: u32) -> ElfLoadResult {
 
     // Set up brk at page-aligned boundary above highest segment
     let brk_start = (highest_addr + PAGE_SIZE - 1) & PAGE_MASK;
+    if !is_main {
+        // The interpreter's staging copy (well away from its destination)
+        // and its last page's tail must not surface as fresh memory; the
+        // program's mmap region continues above it.
+        mem::zero_mem(vm.ram_base, elf_addr, elf_size as usize);
+        if brk_start > highest_addr {
+            mem::zero_mem(vm.ram_base, highest_addr, (brk_start - highest_addr) as usize);
+        }
+        vm.mmap_next_addr = brk_start;
+        return ElfLoadResult { entry: e_entry, phdr_addr: phdr_guest_addr, phentsize: e_phentsize, phnum: e_phnum };
+    }
     vm.brk_start = brk_start;
     vm.brk_current = brk_start;
 
@@ -261,6 +306,7 @@ pub unsafe fn setup_stack(
     phdr_addr: u64,
     phent: u64,
     phnum: u64,
+    interp_base: u64,
 ) -> u64 {
     // Stack grows downward. Layout:
     // [random bytes (16)] [padding] [auxvec] [envp NULL] [envp ptrs] [argv NULL] [argv ptrs] [argc]
@@ -279,7 +325,7 @@ pub unsafe fn setup_stack(
     // Auxiliary vector (grows downward, will be reversed)
     // We build auxvec as pairs (type, value) going downward
     // AT_HWCAP for rv64gc: I(8) M(12) A(0) F(5) D(3) C(2) = 0x112D
-    let auxvec: [(u64, u64); 9] = [
+    let auxvec: [(u64, u64); 10] = [
         (AT_NULL, 0),
         (AT_RANDOM, random_addr),
         (AT_CLKTCK, 100),
@@ -289,6 +335,7 @@ pub unsafe fn setup_stack(
         (AT_PHNUM, phnum),
         (AT_PHENT, phent),
         (AT_PHDR, phdr_addr),
+        (AT_BASE, interp_base),
     ];
 
     // Calculate total size needed on stack

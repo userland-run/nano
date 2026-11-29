@@ -96,7 +96,7 @@ The core design principle is a **single monolithic `exec()` function** with dens
 - `runners/riscv/src/decode.rs` — Instruction decode helpers
 - `runners/riscv/src/syscall.rs` — Linux syscall dispatch (handles ~50 syscalls for BusyBox + Node.js)
 - `runners/riscv/src/mem.rs` — Guest memory access. Guest *instructions* (loads/stores/AMOs/fetch) go through `mem::ea_guest()`: page 0 (when the image leaves it unmapped) and anything past RAM map to an address beyond wasm's 2 GiB maximum, so the access traps and the host turns the trap into SIGSEGV. Syscall-side copies use `mem::ea()`: out-of-range → a static sink (they report EFAULT, never a signal). Either way a guest can never touch the Vm struct / Rust statics. Bulk ops are range-checked and mark self-modifying-code pages
-- `runners/riscv/src/elf.rs` — ELF loader (parses segments, sets up stack with argv/envp/auxv)
+- `runners/riscv/src/elf.rs` — ELF loader (ET_EXEC at its vaddrs, ET_DYN at a load bias; a PT_INTERP interpreter via `vm_load_elf_interp` at the start of the mmap region, AT_BASE; stack with argv/envp/auxv)
 - `runners/riscv/src/types.rs` — VM struct layout (12680 bytes, `#[repr(C)]`, compile-time size assertion)
 - `runners/riscv/src/exports.rs` — WASM exports (vm_create, vm_step, vm_load_elf, debug_*, etc.)
 - `runners/riscv/src/alloc.rs` — Bump allocator for WASM linear memory

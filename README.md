@@ -18,8 +18,10 @@ NanoVM emulates an RV64GC RISC-V CPU (plus the Zba/Zbb/Zbs/Zicond bit-manipulati
 - **BusyBox** — echo, cat, ls, sort, grep, head, tail, and more
 - **Node.js v25** — full runtime with `require()`, fs, path, crypto, http, streams, Buffer, EventEmitter, async/await
 - **npm toolchain** — TypeScript compiler, ESLint, Prettier
+- **Dynamically linked programs** — PIE executables with a `PT_INTERP` interpreter, e.g. Alpine Linux's
+  musl userland (its busybox, `apk`) loaded through `ld-musl`
 
-Everything runs inside a single WASM module. The emulator handles memory management (brk/mmap), file I/O (via an in-memory POSIX filesystem), sockets, epoll, timerfds, futex-based threading, and ELF loading. Floating point follows IEEE 754 exactly — every rounding mode, accumulated exception flags, a fused multiply-add — and a crash ends the guest with the right signal status (SIGILL → 132), as on Linux.
+Everything runs inside a single WASM module. The emulator handles memory management (brk/mmap), file I/O (via an in-memory POSIX filesystem), sockets, epoll, timerfds, futex-based threading, POSIX signals with real signal frames, `#!` scripts, and static or dynamic ELF loading. Floating point follows IEEE 754 exactly — every rounding mode, accumulated exception flags, a fused multiply-add — and a crash ends the guest with the right signal status (SIGILL → 132, a null-pointer dereference → SIGSEGV 139), as on Linux.
 
 The default build is **slim** (~2.3 MB, a bare emulator with no bundled binaries): BusyBox, Node.js, and
 the dev tools are not embedded — they install on demand from the signed

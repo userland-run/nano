@@ -114,33 +114,54 @@ pub unsafe extern "C" fn vm_load_elf(vm_ptr: u32, elf_offset: u32, elf_size: u32
     if result.entry == 0 {
         return -1;
     }
+    initial_stack(vm, &result, 0);
+    vm.pc = result.entry;
+    0
+}
 
-    // Set up stack
+/// The placeholder initial stack (argv0 + auxv) the host rebuilds with the
+/// real argv/envp in _setupArgv (it copies this auxv).
+unsafe fn initial_stack(vm: &mut Vm, prog: &elf::ElfLoadResult, interp_base: u64) {
     let stack_top = vm.stack_limit;
     let sp = stack_top - 4096; // Leave some space at top
-
-    // Write argv[0] onto stack area
     let argv0_addr = sp - 64;
     mem::write_bytes(vm.ram_base, argv0_addr, b"busybox\0");
-
     let argv = [argv0_addr];
     let envp: [u64; 0] = [];
-
     let final_sp = elf::setup_stack(
         vm,
         sp - 128,
-        result.entry,
+        prog.entry,
         1,
         &argv,
         &envp,
-        result.phdr_addr,
-        result.phentsize,
-        result.phnum,
+        prog.phdr_addr,
+        prog.phentsize,
+        prog.phnum,
+        interp_base,
     );
-
-    vm.pc = result.entry;
     vm.x[2] = final_sp; // sp = x2
+}
 
+/// Load a dynamically linked program: the program image staged at guest
+/// `main_off`, and its PT_INTERP interpreter (e.g. ld-musl) staged at
+/// `interp_off` (away from where either lands). The interpreter goes at the
+/// start of the mmap region; execution starts at its entry, with AT_BASE = its
+/// base and AT_PHDR/AT_ENTRY describing the program, as Linux does.
+#[no_mangle]
+pub unsafe extern "C" fn vm_load_elf_interp(vm_ptr: u32, main_off: u32, main_size: u32, interp_off: u32, interp_size: u32) -> i32 {
+    let vm = &mut *(vm_ptr as *mut Vm);
+    let prog = elf::load(vm, main_off as u64, main_size);
+    if prog.entry == 0 {
+        return -1;
+    }
+    let base = (vm.mmap_next_addr + 0xFFFF) & !0xFFFF;
+    let entry = elf::load_interp(vm, interp_off as u64, interp_size, base);
+    if entry == 0 {
+        return -1;
+    }
+    initial_stack(vm, &prog, base);
+    vm.pc = entry;
     0
 }
 

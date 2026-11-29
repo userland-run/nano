@@ -15,7 +15,7 @@
 import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { randomFill } from "./random.mjs";
-import { checkElf } from "./elf-check.mjs";
+import { checkElf, elfInterp, elfIsDyn } from "./elf-check.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { Kernel, FetchBridge } from "../../../kernel/index.mjs";
 
@@ -687,6 +687,39 @@ class NanoVM {
     return { exitCode, stdout: this._stdout };
   }
 
+  /**
+   * The PT_INTERP interpreter of `elfBytes` from the guest VFS: its bytes,
+   * null for a static image, or -errno (ENOENT: missing; ENOEXEC: not a
+   * loadable position-independent ELF, or this wasm can't load one).
+   */
+  _interpFor(elfBytes) {
+    const p = elfInterp(elfBytes);
+    if (p === null) return null;
+    if (!p || !this._exports.vm_load_elf_interp) return -8;
+    const node = this._memfs.resolve(p, true);
+    if (!node || !node.isFile || !node.data || !node.data.length) return -2;
+    const b = node.data;
+    if (checkElf(b, this._ramSize) || !elfIsDyn(b) || elfInterp(b) !== null) return -8;
+    return b;
+  }
+
+  /**
+   * Stage `elfBytes` at guest 0 and load it; a dynamic image's interpreter is
+   * staged high in RAM (clear of where both land) and loaded with it.
+   * @returns {number} 0, or the loader's error
+   */
+  _loadImage(elfBytes, interp = this._interpFor(elfBytes)) {
+    if (typeof interp === "number") return interp;
+    const X = this._exports;
+    const mem = new Uint8Array(this._memory.buffer);
+    mem.set(elfBytes, this._ramPtr);
+    if (!interp) return X.vm_load_elf(this._vmPtr, 0, elfBytes.length);
+    const tmp = Math.floor((this._ramSize - 12 * 1024 * 1024 - interp.length) / 65536) * 65536;
+    if (tmp <= elfBytes.length) return -12;
+    mem.set(interp, this._ramPtr + tmp);
+    return X.vm_load_elf_interp(this._vmPtr, 0, elfBytes.length, tmp, interp.length);
+  }
+
   /** Read an installed ELF from the guest VFS (follows symlinks), or null. */
   _readElfFromVfs(path) {
     const node = this._memfs.resolve(path);
@@ -1340,11 +1373,8 @@ class NanoVM {
     this._resetProcessState();
 
     this._resetVM();
-    const mem = new Uint8Array(this._memory.buffer);
-    mem.set(appElf, this._ramPtr);
-
     const X = this._exports;
-    const loadRc = X.vm_load_elf(this._vmPtr, 0, appElf.length);
+    const loadRc = this._loadImage(appElf);
     if (loadRc !== 0) throw new Error(`vm_load_elf failed: ${loadRc}`);
 
     this._setupArgv(argv, env);
@@ -1379,10 +1409,8 @@ class NanoVM {
     this._onStdout = null;
     this._resetProcessState();
     this._resetVM();
-    const mem = new Uint8Array(this._memory.buffer);
-    mem.set(appElf, this._ramPtr);
     const X = this._exports;
-    if (X.vm_load_elf(this._vmPtr, 0, appElf.length) !== 0) throw new Error("vm_load_elf failed");
+    if (this._loadImage(appElf) !== 0) throw new Error("vm_load_elf failed");
     this._setupArgv(argv, env);
 
     // Start the app; the run loop pumps while we probe readiness from the host.
@@ -1493,13 +1521,9 @@ class NanoVM {
     // Reset VM state for a clean run
     this._resetVM();
 
-    // Copy ELF into guest RAM at offset 0
-    const mem = new Uint8Array(this._memory.buffer);
-    mem.set(elfBytes, this._ramPtr);
-
-    // Load ELF
+    // Stage + load the image (and its PT_INTERP interpreter, if dynamic).
     const X = this._exports;
-    const loadRc = X.vm_load_elf(this._vmPtr, 0, elfBytes.length);
+    const loadRc = this._loadImage(elfBytes);
     if (loadRc !== 0) throw new Error(`vm_load_elf failed: ${loadRc}`);
 
     // Set up argv/envp on the stack
@@ -2384,6 +2408,9 @@ class NanoVM {
     // is _resetVM below).
     const bad = elfBytes ? checkElf(elfBytes, this._ramSize) : -8;
     if (bad) return fail(bad);
+    // A dynamic executable's interpreter must exist and be loadable too.
+    const interp = this._interpFor(elfBytes);
+    if (typeof interp === "number") return fail(interp);
 
     // Preserve inherited fds + cwd + tty/termios across the image replacement.
     // Like a real execve, the controlling tty's state (isatty + winsize + the
@@ -2411,8 +2438,7 @@ class NanoVM {
     this._closeFds(new DataView(this._memory.buffer), true);
 
     // Load the new image and set up argv/envp.
-    new Uint8Array(this._memory.buffer).set(elfBytes, this._ramPtr);
-    const loadRc = X.vm_load_elf(v, 0, elfBytes.length);
+    const loadRc = this._loadImage(elfBytes, interp);
     const dv2 = new DataView(this._memory.buffer);
     if (loadRc !== 0) {
       // Past the point of no return there is no image to return to: like

@@ -327,6 +327,11 @@
       "emulator.cpu.decode-rvc",
       "emulator.elf.load",
       "emulator.mem.bounds"
+    ],
+    "Alpine (dynamic musl)": [
+      "emulator.elf.load",
+      "emulator.process.execve",
+      "emulator.syscall.mmap"
     ]
   },
   "unmapped": {

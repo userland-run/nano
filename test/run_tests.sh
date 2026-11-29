@@ -367,6 +367,8 @@ elif [ "$BB_STATE" != "ok" ]; then
     skip "shipped host" "runners/riscv/images/busybox $BB_STATE"
 else
     run_suite "shipped host" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_nanovm_host.mjs"
+    # Dynamically linked programs: Alpine's musl userland (test/alpine/fetch.sh).
+    run_suite "Alpine (dynamic musl)" node "$SCRIPT_DIR/test_alpine.mjs"
     # Snapshot/restore: RAM + registers + VFS round-trip, warm restore resumes
     run_suite "snapshot/restore" node "$SCRIPT_DIR/test_snapshot.mjs"
     # Syscall differential: freestanding programs on nano vs their real-Linux
