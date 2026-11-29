@@ -84,6 +84,22 @@ class Kernel {
   }
 
   /**
+   * Runner-provided facilities other runners use through the kernel instead of
+   * importing each other (the dependency rule): e.g. "scripting", the Boa
+   * runtime (runners/boa/host/boa.mjs registerBoaScripting). Returns an
+   * unregister fn.
+   */
+  provide(name, impl) {
+    (this._providers ??= new Map()).set(name, impl);
+    return () => { if (this._providers.get(name) === impl) this._providers.delete(name); };
+  }
+
+  /** The facility a runner provided under `name`, or null. */
+  provider(name) {
+    return this._providers?.get(name) ?? null;
+  }
+
+  /**
    * Allocate a Syscall Bus channel for a process (spec §5.1). Returns the
    * client's half: transfer `port` into the process's Worker and hand
    * `{pid, token, port}` to its BusClient. The kernel side stays attached

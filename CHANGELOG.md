@@ -62,6 +62,11 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- `NanoVM.scripting()` / `script()` take Boa from the kernel's "scripting" provider: call
+  `registerBoaScripting(kernel)` (from `@userland-run/nano/boa`) and pass that kernel to
+  `NanoVM.create`, or pass `{ runtime: BoaRuntime }`. NanoVM no longer imports the Boa
+  runner, which removes the last exception to the dependency rule. New:
+  `Kernel.provide()` / `provider()`.
 - The devenv and node-riscv images pin every input:
   - base images by digest
   - the Node.js and Linux source tarballs by sha256

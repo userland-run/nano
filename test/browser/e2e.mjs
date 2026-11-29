@@ -136,7 +136,11 @@ try {
   await test("Boa: a sandboxed script runs and sees only what it was given", page, async () => {
     const { NanoVM } = await import("/runners/riscv/host/nanovm.mjs");
     const [wasm, boa] = await Promise.all(["/wasm/nano.wasm", "/wasm/boa.wasm"].map((u) => fetch(u).then((r) => r.arrayBuffer())));
-    const vm = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(wasm), boaWasm: new Uint8Array(boa) });
+    const { Kernel } = await import("/kernel/index.mjs");
+    const { registerBoaScripting } = await import("/runners/boa/host/boa.mjs");
+    const kernel = new Kernel();
+    registerBoaScripting(kernel);
+    const vm = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(wasm), boaWasm: new Uint8Array(boa), kernel });
     vm.addFile("/data/x.txt", "from-memfs\n");
     const v = await vm.script(`nano.fs.readText("/data/x.txt").trim() + ":" + (1 + 2)`, { expose: { fs: "readonly" } });
     let denied = false;

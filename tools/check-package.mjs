@@ -75,7 +75,7 @@ step("every entry point imports under Node; NanoVM boots the packaged wasm", () 
       "@userland-run/nano/kernel": ["Kernel", "KernelVfs", "MemFS", "ERRNO", "PROTOCOL_MAJOR", "SabChannel", "ST", "capProfiles", "spawnWorker"],
       "@userland-run/nano/runners/node": ["runNode", "registerNodertDelegate"],
       "@userland-run/nano/runners/wasm": ["runWasm", "registerWasmDelegate", "createWasiShim"],
-      "@userland-run/nano/boa": ["BoaRuntime", "ScriptError", "default"],
+      "@userland-run/nano/boa": ["BoaRuntime", "ScriptError", "registerBoaScripting", "default"],
       "@userland-run/nano/layout": ["VM", "VM_ABI_VERSION", "VM_STRUCT_SIZE", "FD_ENTRY", "FS_REQUEST"],
     };
     for (const [spec, names] of Object.entries(want)) {

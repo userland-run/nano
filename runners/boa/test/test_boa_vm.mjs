@@ -18,6 +18,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NanoVM } from "../../riscv/host/nanovm.mjs";
+import { Kernel } from "../../../kernel/index.mjs";
+import { registerBoaScripting } from "../host/boa.mjs";
 
 // here = runners/boa/test → the repo root is three levels up.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -47,10 +49,14 @@ function eq(a, b, msg) {
 async function main() {
   const wasmBytes = readFileSync(NANO_WASM);
   const ramMB = Math.max(512, Math.floor(2000 - wasmBytes.length / (1024 * 1024) - 20));
+  // Boa reaches the VM through the kernel (its "scripting" provider), not an import.
+  const kernel = new Kernel();
+  registerBoaScripting(kernel);
   const vm = await NanoVM.create({
     ramMB,
     wasm: wasmBytes,
     boaWasm: readFileSync(BOA_WASM),
+    kernel,
   });
   // The slim build embeds no busybox: install it into the VFS like the catalog does.
   if (!vm._busyboxElf && existsSync(BUSYBOX)) vm.addFile("/bin/busybox", readFileSync(BUSYBOX), 0o755);

@@ -52,8 +52,10 @@ runner specifically.
 - **Apps** (`apps/core/`) target a runner's ABI (`wasm32-wasip1`, `riscv64-elf`) and are
   consumed via the catalog/CAS — they import nothing.
 
-*Known exception:* `runners/riscv/host/nanovm.mjs` lazy-imports `runners/boa/host/boa.mjs`
-for `NanoVM.scripting()` — a pre-existing scripting seam, to be routed through the kernel later.
+A runner that offers a facility to the others registers it with the kernel instead of
+being imported. `registerBoaScripting(kernel)` (`runners/boa/host/boa.mjs`) provides the Boa
+runtime as the kernel's `"scripting"` provider, and `NanoVM.scripting()` takes it from there
+(`kernel.provide(name, impl)` / `kernel.provider(name)`).
 
 ## The kernel
 

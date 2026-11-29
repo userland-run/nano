@@ -91,8 +91,10 @@ const vm = await NanoVM.create({ wasm, kernel }); // the VM and the other tiers 
 await runNode(kernel, { argv: ["node", "-e", "console.log(1)"], source: "console.log(1)" });
 ```
 
-- **Boa scripting** (sandboxed JavaScript) needs `boa.wasm` (`wasm/boa.wasm` in the
-  package), passed to `NanoVM.create({ boaWasm })` or per call as `{ wasm }`.
+- **Boa scripting** (sandboxed JavaScript) needs two things. Register Boa with the kernel
+  (`registerBoaScripting(kernel)` from `@userland-run/nano/boa`, then
+  `NanoVM.create({ kernel, … })`), and supply `boa.wasm` (`wasm/boa.wasm` in the package),
+  either to `NanoVM.create({ boaWasm })` or per call as `{ wasm }`.
   `vm.script(source, { expose })` runs a script once, and `vm.scripting(opts)` gives a
   long-lived engine. The script reaches the VM only
   through `expose` (fs scopes, `run`, `node`), checked against kernel capabilities.

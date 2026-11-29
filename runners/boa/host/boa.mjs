@@ -831,4 +831,14 @@ export class BoaEngine {
   }
 }
 
+/**
+ * Offer Boa to the kernel's other runners: NanoVM.scripting() uses the
+ * kernel's "scripting" provider instead of importing this module.
+ * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
+ * @returns {() => void} unregister
+ */
+export function registerBoaScripting(kernel) {
+  return kernel.provide("scripting", BoaRuntime);
+}
+
 export default BoaRuntime;

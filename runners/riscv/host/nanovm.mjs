@@ -516,7 +516,11 @@ class NanoVM {
    * Create a sandboxed Boa scripting engine that can drive this VM. Loads
    * boa.wasm lazily on first use (so consumers who never script pay nothing).
    *
+   * Boa comes from the kernel's "scripting" provider (registerBoaScripting(kernel)
+   * from @userland-run/nano/boa), or opts.runtime (the BoaRuntime class).
+   *
    * @param {Object} [opts]
+   * @param {{ load(wasm: any): Promise<any> }} [opts.runtime] - the BoaRuntime class (else the kernel's provider)
    * @param {string|ArrayBuffer|Uint8Array} [opts.wasm] - boa.wasm source (defaults to NanoVM.create({boaWasm}))
    * @param {Object} [opts.expose] - capabilities: { fs:"none"|"readonly"|"readwrite", scopes?, run, node, catalog }
    * @param {Object} [opts.caps] - kernel Capabilities for the script (overrides expose; bounded by this VM's)
@@ -533,8 +537,12 @@ class NanoVM {
     }
     // A runtime that trapped (heap cap, stack exhaustion) is unusable: reload.
     if (!this._boa || this._boa.trapped) {
-      const { BoaRuntime } = await import("../../boa/host/boa.mjs");
-      this._boa = await BoaRuntime.load(wasm);
+      const Runtime = opts.runtime ?? this._kernel?.provider?.("scripting");
+      if (!Runtime) {
+        throw new Error("NanoVM.scripting: no Boa runtime. Call registerBoaScripting(kernel) from " +
+          "@userland-run/nano/boa (with the kernel passed to NanoVM.create), or pass opts.runtime");
+      }
+      this._boa = await Runtime.load(wasm);
     }
     return this._boa.createEngine({ host: this._scriptingHost(), ...opts });
   }
