@@ -56,6 +56,9 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - status-hub mapping for every suite
 
 ### Changed
+- The BusyBox guest image is built from source by `build/busybox/` (1.36.1, defconfig +
+  static, Alpine 3.21 toolchain pinned by digest), reproducibly. Each release attaches its
+  GPL corresponding source. The applet set and behavior are unchanged.
 - Floating point is IEEE-correct: static and dynamic rounding modes, a fused `fma`, `fflags`,
   canonical NaNs and saturating conversions.
 - A crashing guest exits by signal (128 + signum) instead of 0.

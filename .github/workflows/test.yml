@@ -184,6 +184,46 @@ jobs:
       - name: Package check
         run: node tools/check-package.mjs
 
+  # Weekly (and on dispatch): rebuild BusyBox from source (build/busybox/,
+  # pinned inputs, riscv64 under QEMU) and check it is byte-identical to the
+  # committed guest image.
+  busybox-reproducible:
+    if: github.workflow == 'test' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Pull the committed BusyBox image
+        run: git lfs pull --include="runners/riscv/images/busybox"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: riscv64
+      - name: Build from source and compare
+        run: |
+          bash build/busybox/build.sh "$RUNNER_TEMP/busybox"
+          cmp "$RUNNER_TEMP/busybox" runners/riscv/images/busybox
+          git diff --exit-code build/busybox/toolchain.txt
+
+  # Every BusyBox applet once through the emulator, no arguments, stdin closed
+  # (test/test_all_applets.sh): a wasm trap, a death by signal or a hang fails.
+  applets:
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Pull the BusyBox guest image
+        run: git lfs pull --include="runners/riscv/images/busybox"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wasm
+          path: wasm
+      - name: All applets
+        run: bash test/test_all_applets.sh
+
   # Every file declares its license (REUSE 3.3): an SPDX header, or an entry in
   # REUSE.toml; the license texts are in LICENSES/.
   reuse:
@@ -196,8 +236,11 @@ jobs:
 
   # Nightly: the JS fuzz smoke at 50x with a fresh seed per run. A failure
   # prints the exact `--seed/--case` repro; add it as a regression test.
+  # Only when this workflow itself is scheduled or dispatched: a fresh random
+  # seed must not gate a release (release.yml calls this workflow, and a called
+  # workflow sees the caller's event).
   fuzz-nightly:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.workflow == 'test' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: build-wasm
     runs-on: ubuntu-latest
     timeout-minutes: 45

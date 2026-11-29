@@ -9,6 +9,7 @@
 #   nano-syscalls.json                                           syscall manifest
 #   userland-run-nano-<v>.tgz                                    the npm package
 #   nano.cdx.json, boa.cdx.json, npm.cdx.json                    CycloneDX SBOMs
+#   busybox-<v>-source.tar.gz                                    BusyBox (GPL-2.0) source
 #   SHA256SUMS                                                   over all of the above
 #
 # Needs: make build-min build-trace build-busybox build-boa, `npm ci`, and
@@ -45,6 +46,10 @@ mv nano.cdx.json "$OUT/nano.cdx.json"
 (cd runners/boa/crate && cargo cyclonedx --format json --target wasm32-unknown-unknown --override-filename boa.cdx >/dev/null)
 mv runners/boa/crate/boa.cdx.json "$OUT/boa.cdx.json"
 npm sbom --sbom-format cyclonedx --omit dev > "$OUT/npm.cdx.json"
+
+# GPL-2.0 corresponding source of the BusyBox guest that nano.busybox.wasm
+# embeds: the pinned upstream tarball + config + build script (build/busybox/).
+bash build/busybox/build.sh --source "$OUT" >/dev/null
 
 # Checksums over every asset (the release attests SHA256SUMS and each asset).
 (cd "$OUT" && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS)

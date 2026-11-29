@@ -40,6 +40,8 @@ published under npm's `next` dist-tag.
   - `nano-syscalls.json`
   - the npm tarball `userland-run-nano-<v>.tgz`
   - CycloneDX SBOMs (`nano.cdx.json`, `boa.cdx.json`, `npm.cdx.json`)
+  - `busybox-1.36.1-source.tar.gz`: the GPL corresponding source of the embedded BusyBox
+    (`build/busybox/`)
   - `SHA256SUMS`
 - A build provenance attestation for every asset, Sigstore-signed. Nothing is uploaded to
   a release that already exists.

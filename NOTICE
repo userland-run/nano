@@ -20,11 +20,13 @@ Compiled from NanoVM's Rust sources with:
 
 ## nano.busybox.wasm
 
-The emulator above plus an embedded, unmodified **BusyBox 1.36.1** guest binary
+The emulator above plus an embedded **BusyBox 1.36.1** guest binary
 (runners/riscv/images/busybox): **GPL-2.0-only**, https://busybox.net. BusyBox
 runs as a separate guest program under emulation (mere aggregation); its
-license does not extend to NanoVM, nor NanoVM's to it. The corresponding source
-is BusyBox 1.36.1 from https://busybox.net/downloads/busybox-1.36.1.tar.bz2.
+license does not extend to NanoVM, nor NanoVM's to it. It is built from the
+unmodified upstream release by build/busybox/ (config, pinned toolchain,
+reproducible). Each release attaches the complete corresponding source as
+busybox-1.36.1-source.tar.gz.
 
 ## boa.wasm (the scripting engine)
 

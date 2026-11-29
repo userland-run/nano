@@ -1,0 +1,6 @@
+binutils-2.43.1-r3
+build-base-0.5-r3
+gcc-14.2.0-r4
+linux-headers-6.6-r1
+musl-1.2.5-r12
+musl-dev-1.2.5-r12

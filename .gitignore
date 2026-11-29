@@ -43,3 +43,4 @@ types/
 *.tgz
 *.cdx.json
 /dist/
+build/busybox/.cache/
