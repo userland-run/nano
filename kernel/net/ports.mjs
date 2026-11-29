@@ -11,6 +11,7 @@ import { ERRNO, KernelError } from "../errno.mjs";
 const EPHEMERAL_START = 49152;
 const EPHEMERAL_END = 65535;
 
+/** Loopback ports processes listen on, and which process owns each. */
 class PortTable {
   constructor() {
     /** @type {Map<number, { port: number, ownerPid: number, kind: string, acceptor: any }>} */
@@ -45,10 +46,12 @@ class PortTable {
     return port;
   }
 
+  /** The listener on `port`, or null. */
   lookup(port) {
     return this._ports.get(port) ?? null;
   }
 
+  /** Stop listening on `port`; only its owner may (else EINVAL). */
   close(ownerPid, port) {
     const e = this._ports.get(port);
     if (!e || e.ownerPid !== ownerPid) {
@@ -64,6 +67,7 @@ class PortTable {
     }
   }
 
+  /** Every listener: `{ port, ownerPid, kind }`. */
   list() {
     return [...this._ports.values()].map(({ port, ownerPid, kind }) => ({ port, ownerPid, kind }));
   }

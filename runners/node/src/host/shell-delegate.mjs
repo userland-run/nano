@@ -16,6 +16,10 @@
 
 import { splitStatements, tokenize, expand, shQuote, basename, BUILTINS, runBuiltin } from "../../../../kernel/proc/sh-lite.mjs";
 
+/**
+ * Register a lean headless `sh` as the "vm" spawn delegate, for running npm lifecycle scripts
+ * without a VM (DIV-SH-LEAN). `registerVmDelegate` is the BusyBox one.
+ */
 function registerShellDelegate(kernel) {
   return kernel.router.registerDelegate("vm", async (req) => {
     const { argv, cwd, env, caps, parent, wait } = req;

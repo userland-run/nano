@@ -72,6 +72,7 @@ function envCovers(parent, child) {
 }
 
 /**
+ * The first capability facet in which `child` exceeds `parent`, or null when child ⊆ parent.
  * @param {import("../types.d.mts").Capabilities} child
  * @param {import("../types.d.mts").Capabilities} parent
  * @returns {string | null} the violated facet, or null if child ⊆ parent
@@ -93,6 +94,7 @@ function capsSubsetViolation(child, parent) {
   return null;
 }
 
+/** Whether `child` grants nothing `parent` doesn't. */
 const capsIsSubset = (child, parent) => capsSubsetViolation(child, parent) === null;
 
 function intersectScopes(a, b) {

@@ -9,7 +9,8 @@
 // integers; the bus carries them positive inside KernelError. Keep both
 // conventions convertible through this single table.
 
-const ERRNO = {
+/** Linux errno numbers by name (ENOENT: 2, …), used across every tier. */
+const ERRNO = Object.freeze({
   EPERM: 1,
   ENOENT: 2,
   ESRCH: 3,
@@ -89,9 +90,10 @@ const ERRNO = {
   ECANCELED: 125,
   EOWNERDEAD: 130,
   ENOTRECOVERABLE: 131,
-};
+});
 
 // errno number → symbolic name (first name wins for aliases like ENOTSUP).
+/** errno number → its symbolic name. */
 const ERRNO_NAMES = {};
 for (const [name, num] of Object.entries(ERRNO)) {
   if (!(num in ERRNO_NAMES)) ERRNO_NAMES[num] = name;
@@ -113,13 +115,22 @@ class KernelError extends Error {
    */
   constructor(errno, name, message, capability) {
     super(message || name || ERRNO_NAMES[errno] || `errno ${errno}`);
+    /** The positive Linux errno. */
     this.errno = errno;
+    /** The symbolic name ("ENOENT"), or an override such as "ERR_CAP_DENIED". */
     this.name = name || ERRNO_NAMES[errno] || `E${errno}`;
     // Node's errors expose `.code` (the string errno name, e.g. "ENOENT");
     // libraries branch on it (y18n, graceful-fs, …). Mirror it so guest code
     // treating a Kernel error like a Node error works.
+    /** The same as `name`, as Node errors expose it. */
     this.code = this.name;
-    if (capability !== undefined) this.capability = capability;
+    if (capability !== undefined) {
+      /**
+       * Set on a capability denial: the capability facet that denied the operation.
+       * @type {string | undefined}
+       */
+      this.capability = capability;
+    }
   }
 
   /** Negative-integer convention used by MemFS/the VM a0 register. */
@@ -145,7 +156,10 @@ class KernelError extends Error {
     return o;
   }
 
-  /** @param {{errno:number,name?:string,message?:string,capability?:string}} o */
+  /**
+   * A KernelError rebuilt from its wire form (`toJSON()`).
+   * @param {{errno:number,name?:string,message?:string,capability?:string}} o
+   */
   static fromJSON(o) {
     return new KernelError(o.errno, o.name, o.message, o.capability);
   }

@@ -48,14 +48,15 @@ const MAX_PAYLOAD = 256 * 1024 * 1024;
 /** Kernel heartbeat period while a request is in dispatch (< any sane client window). */
 const HEARTBEAT_MS = 100;
 
-const ST = {
+/** Sync-plane status words (the runtime values of `SyncStatus`). */
+const ST = Object.freeze({
   IDLE: 0,
   REQUEST: 1,
   RESPONSE: 2,
   RESPONSE_CHUNK: 3,
   ERROR: 4,
   REQUEST_CHUNK: 5,
-};
+});
 
 const OFF = { status: 0, op: 4, flags: 6, seq: 8, payloadLen: 12, chunkOff: 16, jsonLen: 20, blobLen: 24, heartbeat: 28 };
 
@@ -169,6 +170,11 @@ function endDispatch(ch) {
 // Kernel side — non-blocking servicing
 // ============================================================
 
+/**
+ * The sync plane of the bus: a SharedArrayBuffer request/response window the kernel serves for a
+ * worker that blocks on Atomics.wait.
+ * @internal
+ */
 class SabChannel {
   /**
    * @param {import("./hub.mjs").SyscallBusHub} hub
@@ -341,6 +347,10 @@ class SabChannel {
 // Client side — blocks the calling thread (workers only)
 // ============================================================
 
+/**
+ * A worker's side of SabChannel: blocking calls into the kernel.
+ * @internal
+ */
 class SyncCaller {
   /**
    * @param {SharedArrayBuffer} sab
@@ -508,7 +518,15 @@ class SyncCaller {
   }
 }
 
+/**
+ * The sync window size in bytes.
+ * @internal
+ */
 const SYNC_WINDOW = DEFAULT_WINDOW;
+/**
+ * The sync window header layout (byte offsets).
+ * @internal
+ */
 const SYNC_HEADER = HEADER;
 
 export { SabChannel, SyncCaller, SYNC_WINDOW, SYNC_HEADER, ST };

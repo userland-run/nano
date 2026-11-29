@@ -30,6 +30,8 @@ import { runNode } from "./runtime.mjs";
 const UNSUPPORTED = "ERR_NODE_HOST_UNSUPPORTED";
 
 /**
+ * Choose where `node` runs per invocation: on the host JS engine (nodert), in the VM's RISC-V
+ * Node.js, or `auto` (host, falling back to the VM for what nodert can't run).
  * @param {import("../../../../kernel/kernel.mjs").Kernel} kernel
  * @param {{
  *   engine?: "vm"|"host"|"auto",

@@ -16,7 +16,11 @@
 // nanoinfer.internal, see kernel/net/fetch-bridge.mjs); like every facet it is
 // deny-by-default, and normalizeCaps carries it through with the rest of `net`.
 
-/** @returns {import("../types.d.mts").Capabilities} */
+/**
+ * Full access: read-write fs, every network facet, every spawn tier, all services, the inherited
+ * env, and signals to its descendants. The default for shell-spawned vm and node processes.
+ * @returns {import("../types.d.mts").Capabilities}
+ */
 function trustedDev() {
   return {
     fs: { mode: "readwrite" },
@@ -29,7 +33,11 @@ function trustedDev() {
   };
 }
 
-/** @returns {import("../types.d.mts").Capabilities} */
+/**
+ * Deny by default: no fs, network, spawning, services or env, piped stdio. The default for Boa
+ * scripts.
+ * @returns {import("../types.d.mts").Capabilities}
+ */
 function boaDefault() {
   return {
     fs: { mode: "none" },
@@ -42,7 +50,10 @@ function boaDefault() {
   };
 }
 
-/** @returns {import("../types.d.mts").Capabilities} */
+/**
+ * No capabilities (the same as `boaDefault()`).
+ * @returns {import("../types.d.mts").Capabilities}
+ */
 function none() {
   return boaDefault();
 }

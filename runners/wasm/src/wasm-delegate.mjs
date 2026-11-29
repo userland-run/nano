@@ -11,6 +11,8 @@
 import { runWasm } from "./wasm-runtime.mjs";
 
 /**
+ * Register the "wasm" spawn delegate: a spawned path ending in `.wasm` runs as a wasm32-wasip1
+ * process, its bytes read from the VFS.
  * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
  * @returns {() => void} unregister
  */

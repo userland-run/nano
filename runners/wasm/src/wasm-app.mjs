@@ -19,6 +19,7 @@
 
 import { runWasm, scopesToPreopens } from "./wasm-runtime.mjs";
 
+/** The spawn tier name of wasm apps registered with `createWasmAppRunner`. */
 const TIER = "wasm-app";
 /** Default wall-clock limit for one app run — generous: batch image/PDF jobs. */
 const DEFAULT_TIMEOUT_MS = 15 * 60 * 1000;
@@ -47,6 +48,8 @@ function normCwd(cwd) {
 }
 
 /**
+ * Register named wasm32-wasip1 commands (the `wasm-app` tier): each `register(name, bytes)` makes
+ * `name` spawnable from any tier.
  * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
  * @returns {{ register: (name: string, wasmBytes: Uint8Array) => () => void, apps: Map<string, Uint8Array> }}
  */

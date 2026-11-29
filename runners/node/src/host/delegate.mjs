@@ -15,6 +15,8 @@
 import { runNode } from "./runtime.mjs";
 
 /**
+ * Register nodert as the kernel's "node" spawn delegate, so `node …` spawned from any tier runs on
+ * the host JS engine.
  * @param {import("../../../../kernel/kernel.mjs").Kernel} kernel
  * @param {{ services?: string[] }} [opts]
  * @returns {() => void} unregister

@@ -11,6 +11,8 @@
 import { ERRNO, KernelError } from "../errno.mjs";
 
 /**
+ * Install packages into `projectDir/node_modules` by hardlinking their files from the CAS (the pnpm
+ * model): shared inodes, no copies.
  * @param {import("../kernel.mjs").Kernel} kernel
  * @param {string} projectDir  e.g. "/app"
  * @param {Record<string, { files: Record<string, { bytes?: Uint8Array, key?: string, mode?: number, integrity?: string }>, packageJson?: object }>} packages

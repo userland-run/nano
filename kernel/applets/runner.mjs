@@ -19,6 +19,8 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 /**
+ * Register the native applets as the "kernel" tier, and pin `opts.enable` to it, so those commands
+ * run in JS instead of a VM.
  * @param {import("../kernel.mjs").Kernel} kernel
  * @param {{ enable?: string[] }} [opts]  applets to pin to the kernel tier
  * @returns {() => void} unregister

@@ -11,6 +11,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 ## [Unreleased]
 
 ### Added
+- `docs/js-api.md`, the JS host API reference, generated from the JSDoc by
+  `tools/gen-js-api.mjs`: every export of every entry point, and every public member of
+  the exported classes. CI checks that it's current and that nothing exported is
+  undocumented. Plumbing the runners share is tagged `@internal`.
 - Concurrent guest processes, opt-in: with `NanoVM.create({ fork: "instances" })` (or
   `NANO_FORK=instances`), every fork is a new wasm instance and a scheduler runs them in
   turn.
@@ -62,6 +66,7 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- `ERRNO`, `NS`, `ST` and `NATIVE_APPLETS` are frozen.
 - The "vm" spawn delegate (BusyBox as the kernel's cross-tier shell) moved from the node
   runner to the riscv host. `registerVmDelegate` / `createVmDelegate` are exported
   from `@userland-run/nano`, not `@userland-run/nano/runners/node`, and `createVmDelegate`

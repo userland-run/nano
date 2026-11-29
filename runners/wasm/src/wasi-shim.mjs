@@ -110,7 +110,14 @@ for (const [name, num] of Object.entries(ERRNO)) {
 }
 const toWasiErrno = (err, fallback = WASI_EIO) => LINUX_TO_WASI[err?.errno] ?? fallback;
 
-class WasiExit extends Error { constructor(code) { super("wasi exit"); this.code = code; } }
+/** Thrown by the WASI shim's `proc_exit` to unwind the module; `code` is the exit status. */
+class WasiExit extends Error {
+  constructor(code) {
+    super("wasi exit");
+    /** The exit status passed to `proc_exit`. */
+    this.code = code;
+  }
+}
 
 /** Lexically normalize an absolute path ("." dropped, ".." clamped at "/"). */
 function normAbs(p) {
@@ -124,6 +131,8 @@ function normAbs(p) {
 const parentOf = (p) => { const i = p.lastIndexOf("/"); return i <= 0 ? "/" : p.slice(0, i); };
 
 /**
+ * Build the `wasi_snapshot_preview1` import object for one module instance, with fds, preopens and
+ * the clock over the kernel bus.
  * @param {{ argv: string[], env: Record<string,string>,
  *           preopens: Array<{guestPath:string, hostPath:string, readonly:boolean, rootFallback?:boolean}>,
  *           sync: (op:string,args?:object)=>object, getMemory: ()=>WebAssembly.Memory,

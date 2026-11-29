@@ -32,13 +32,19 @@ const b64url = (u8) => {
   return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 };
 
+/**
+ * The content-addressed store (under `/.cas`): objects keyed by digest, verified against npm
+ * integrity, read-only in the store and copy-on-write through their links.
+ */
 class CasStore {
   /**
    * @param {import("../vfs/vfs.mjs").KernelVfs} vfs
    * @param {{ root?: string }} [opts]
    */
   constructor(vfs, opts = {}) {
+    /** The VFS the store lives in. */
     this.vfs = vfs;
+    /** The store directory (default `/.cas`). */
     this.root = opts.root ?? "/.cas";
     this._pinned = new Set(); // integrity strings referenced by a live lockfile
     this._ensureDir(this.root);
@@ -78,7 +84,9 @@ class CasStore {
     return { key: `${algo}/${h}`, algo, hex: h, integrity: `${algo}-${b64url(digest)}`, existed };
   }
 
+  /** Whether an object with `key` is stored. */
   has(key) { return this.vfs.rootMem.resolve(`${this.root}/${key}`) !== null; }
+  /** The bytes of the object `key`, or null. */
   read(key) { const node = this.vfs.rootMem.resolve(`${this.root}/${key}`); return node?.data ?? null; }
 
   /**
@@ -111,6 +119,7 @@ class CasStore {
 
   /** Pin an integrity so eviction never removes it (lockfile-referenced). */
   pin(integrity) { this._pinned.add(integrity); }
+  /** Whether `integrity` is pinned (kept by eviction). */
   isPinned(integrity) { return this._pinned.has(integrity); }
 
   /** Stats for introspection. */

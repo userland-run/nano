@@ -15,20 +15,36 @@ import { ERRNO } from "../errno.mjs";
 // deserializing a snapshot cannot clash with other live instances.
 let _nextIno = 1;
 
+/**
+ * One inode of a MemFS: a directory, a regular file or a symlink. Several directory entries share
+ * one node when it has hardlinks.
+ */
 class FSNode {
   constructor(name, parent, mode, owner) {
+    /** The name of the entry this node was created under. */
     this.name = name;
+    /** The containing directory node (the root is its own parent). */
     this.parent = parent;
+    /** `st_mode`: the file type bits (S_IFDIR, S_IFREG, S_IFLNK) and the permission bits. */
     this.mode = mode;        // full mode including type bits (S_IFDIR, S_IFREG, etc.)
     this._buf = null;        // file backing store; capacity may exceed `size`
+    /** A directory's entries: name → FSNode (null for other types). */
     this.children = null;    // Map<string, FSNode> for directories
+    /** A symlink's target path (null for other types). */
     this.target = null;      // string for symlinks
+    /** The inode number, unique within its MemFS. */
     this.ino = owner ? owner._nextIno++ : _nextIno++;
+    /** The hard-link count. */
     this.nlink = 1;
+    /** The file length in bytes. */
     this.size = 0;           // logical file length
+    /** Modification time, in seconds since the epoch (null: reads as now). */
     this.mtime = null;       // seconds since epoch; null = report "now" in stat
+    /** The sub-second part of `mtime`, in nanoseconds. */
     this.mtimeNsec = 0;      // sub-second part of mtime (0..999999999)
+    /** Access time, in seconds since the epoch (null: reads as `mtime`). */
     this.atime = null;       // seconds since epoch; null = not tracked, reads as mtime
+    /** The sub-second part of `atime`, in nanoseconds. */
     this.atimeNsec = 0;      // sub-second part of atime
   }
 
@@ -57,8 +73,11 @@ class FSNode {
     if (v) this.size = v.length;
   }
 
+  /** Whether this is a directory. */
   get isDir()     { return (this.mode & 0o170000) === 0o040000; }
+  /** Whether this is a regular file. */
   get isFile()    { return (this.mode & 0o170000) === 0o100000; }
+  /** Whether this is a symlink. */
   get isSymlink() { return (this.mode & 0o170000) === 0o120000; }
 }
 
@@ -126,9 +145,15 @@ function ensureCapacity(node, end) {
   node._buf = nb; // size unchanged: the new tail is zero
 }
 
+/**
+ * The in-memory POSIX filesystem behind the VFS root: inodes with hardlinks, symlinks, and
+ * open-file descriptions that dup'd and forked fds share. Path methods return 0 or a negative
+ * errno, like the syscalls they serve.
+ */
 class MemFS {
   constructor() {
     this._nextIno = 1;
+    /** The root directory node. */
     this.root = new FSNode("", null, 0o040755, this);
     this.root.children = new Map();
     this.root.parent = this.root;
@@ -136,11 +161,17 @@ class MemFS {
     // The VM's guest fds point at these: dup'd / forked fds share ONE entry, so
     // they share the file offset and status flags (POSIX semantics). The VM
     // host closes an entry only once no guest fd references it any more.
+    /**
+     * Open-file descriptions by host fd: `{ node, flags, offset }`. Guest fds that were dup'd or
+     * forked share one entry, so they share the offset and status flags.
+     */
     this.openFiles = new Map();
+    /** The next host fd `open()` hands out. */
     this.nextHostFd = 100;
     // Nullable mutation hook installed by KernelVfs: (path, kind) with kind
     // "rename" (create/delete/move) or "change" (content/metadata) — the
     // fs.watch event vocabulary. MemFS itself stays dependency-free.
+    /** Called with the path after each change to the tree (watchers, persistence), or null. */
     this.onMutate = null;
   }
 
@@ -157,6 +188,7 @@ class MemFS {
 
   // --- Path resolution ---
 
+  /** The node at `path` (following a final symlink unless `followSymlinks` is false), or null. */
   resolve(path, followSymlinks = true) {
     if (!path || path === "") return null;
     const L = this.lookup(path, followSymlinks);
@@ -279,6 +311,10 @@ class MemFS {
     return copy;
   }
 
+  /**
+   * open(2): an open-file description for `path` with Linux `flags` and create `mode`. Returns the
+   * host fd, or a negative errno.
+   */
   open(path, flags, mode) {
     // O_CREAT|O_EXCL never follows a final symlink (it's EEXIST); O_NOFOLLOW
     // makes a final symlink ELOOP.
@@ -340,12 +376,17 @@ class MemFS {
     return hostFd;
   }
 
+  /** Release an open-file description. Returns 0, or EBADF. */
   close(hostFd) {
     if (!this.openFiles.has(hostFd)) return EBADF;
     this.openFiles.delete(hostFd);
     return 0;
   }
 
+  /**
+   * Read up to `count` bytes at `offset` of an open file into guest memory at `bufPhys`. Returns
+   * the byte count, or a negative errno.
+   */
   pread(hostFd, wasmMem, bufPhys, count, offset) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
@@ -360,6 +401,10 @@ class MemFS {
     return avail;
   }
 
+  /**
+   * Write `count` bytes from guest memory at `bufPhys` to an open file at `offset`, growing it.
+   * Returns the byte count, or a negative errno.
+   */
   pwrite(hostFd, wasmMem, bufPhys, count, offset) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
@@ -456,12 +501,20 @@ class MemFS {
     return 0;
   }
 
+  /**
+   * fstat(2) of an open file, as a Linux `struct stat` (VM syscall backend: copies into guest
+   * memory at `bufPhys`.)
+   */
   fstat(hostFd, wasmMem, bufPhys) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
     return this._writeStat(e.node, wasmMem, bufPhys);
   }
 
+  /**
+   * stat(2)/lstat(2) of `path`, as a Linux `struct stat` (VM syscall backend: copies into guest
+   * memory at `bufPhys`.)
+   */
   stat(path, wasmMem, bufPhys, flags) {
     const L = this.lookup(path, !(flags & 0x100)); // AT_SYMLINK_NOFOLLOW
     if (typeof L === "number") return L;
@@ -469,6 +522,7 @@ class MemFS {
     return this._writeStat(L.node, wasmMem, bufPhys);
   }
 
+  /** statx(2) of `path` (VM syscall backend: copies into guest memory at `bufPhys`.) */
   statx(path, wasmMem, bufPhys, flags) {
     const L = this.lookup(path, !(flags & 0x100));
     if (typeof L === "number") return L;
@@ -478,6 +532,10 @@ class MemFS {
 
   // --- Directory entries ---
 
+  /**
+   * getdents64(2): the directory entries of an open directory from `cookie` on, as many as fit in
+   * `bufSize` (VM syscall backend: copies into guest memory at `bufPhys`.)
+   */
   getdents(hostFd, wasmMem, bufPhys, bufSize, cookie) {
     const e = this.openFiles.get(hostFd);
     if (!e || !e.node.isDir) return ENOTDIR;
@@ -525,6 +583,10 @@ class MemFS {
 
   // --- Symlinks ---
 
+  /**
+   * readlink(2): the target of the symlink at `path`, up to `count` bytes (VM syscall backend:
+   * copies into guest memory at `bufPhys`.)
+   */
   readlink(path, wasmMem, bufPhys, count) {
     const L = this.lookup(path, false);
     if (typeof L === "number") return L;
@@ -539,12 +601,14 @@ class MemFS {
 
   // --- Access / mkdir / unlink / rename ---
 
+  /** Whether `path` exists (after following symlinks): 0, or a negative errno. */
   access(path) {
     const L = this.lookup(path, true);
     if (typeof L === "number") return L;
     return L.node ? 0 : ENOENT;
   }
 
+  /** mkdir(2): create the directory `path` with `mode`. */
   mkdir(path, mode) {
     const L = this.lookup(path, false, true);
     if (typeof L === "number") return L;
@@ -559,6 +623,7 @@ class MemFS {
     return 0;
   }
 
+  /** unlink(2), or rmdir(2) when `flags` has AT_REMOVEDIR (0x200). */
   unlink(path, flags) {
     const L = this.lookup(path, false, true);
     if (typeof L === "number") return L;
@@ -586,6 +651,7 @@ class MemFS {
     return 0;
   }
 
+  /** rename(2): move `oldpath` to `newpath`, replacing a compatible destination. */
   rename(oldpath, newpath) {
     // Linux order: both parent directories resolve first, then the source
     // must exist; a trailing slash on either side then requires a directory.
@@ -638,6 +704,7 @@ class MemFS {
     return 0;
   }
 
+  /** The size of the file behind an open host fd (for SEEK_END), or EBADF. */
   lseekSize(hostFd) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
@@ -728,6 +795,7 @@ class MemFS {
 
   // --- Hardlinks / metadata ops (Kernel extraction, spec §6.1) ---
 
+  /** link(2): a new directory entry `newPath` for the node at `oldPath`. */
   link(oldPath, newPath) {
     // Linux order: the old path must resolve, then the new one's directory,
     // then the new name must be free — and only then is a directory EPERM.
@@ -778,6 +846,7 @@ class MemFS {
     return this._childPath(L.dir, L.name);
   }
 
+  /** chmod(2): set the permission bits of `path`. */
   chmod(path, mode) {
     let L = this.lookup(path, true);
     if (typeof L === "number") return L;
@@ -849,6 +918,7 @@ class MemFS {
     return 0;
   }
 
+  /** truncate(2): set the length of the file at `path`, zero-filling growth. */
   truncate(path, length) {
     let L = this.lookup(path, true);
     if (typeof L === "number") return L;
@@ -857,6 +927,7 @@ class MemFS {
     return this._truncateNode(L.node, length);
   }
 
+  /** ftruncate(2): set the length of an open file, zero-filling growth. */
   ftruncate(hostFd, length) {
     const e = this.openFiles.get(hostFd);
     if (!e) return EBADF;
@@ -865,6 +936,10 @@ class MemFS {
 
   // --- Snapshot serialization ---
 
+  /**
+   * The whole tree as plain entries (paths, modes, contents, times), for snapshots.
+   * `MemFS.deserialize` reads it back.
+   */
   serialize() {
     const nodes = [];
     const seen = new Set();
@@ -902,6 +977,7 @@ class MemFS {
     return nodes;
   }
 
+  /** A MemFS rebuilt from `serialize()` output. */
   static deserialize(data) {
     const fs = new MemFS();
     // Pass 1: create all nodes by ino. A hardlinked node appears once per
@@ -949,6 +1025,7 @@ class MemFS {
 
   // --- Tar.gz extraction ---
 
+  /** Extract a gzip-compressed (or plain) tar archive into the tree. */
   async loadTarGz(compressedBuffer) {
     const ds = new DecompressionStream("gzip");
     const writer = ds.writable.getWriter();
@@ -982,6 +1059,10 @@ class MemFS {
     this._parseTar(tar);
   }
 
+  /**
+   * Extract a tar archive into the tree: regular files (keeping only the executable bit
+   * of their mode), directories and symlinks, with GNU long names.
+   */
   loadTar(tarBuffer) {
     this._parseTar(tarBuffer instanceof Uint8Array ? tarBuffer : new Uint8Array(tarBuffer));
   }
@@ -1062,6 +1143,10 @@ class MemFS {
 
   // --- Seed helpers ---
 
+  /**
+   * Create (or replace) a regular file at `path` with `content` (a string or bytes) and `mode`,
+   * creating missing parent directories.
+   */
   createFile(path, content, mode) {
     const parts = path.split("/").filter(Boolean);
     const name = parts.pop();
@@ -1090,12 +1175,14 @@ class MemFS {
     return node;
   }
 
+  /** Create a file with mode 0o755. */
   createExecutable(path, content) {
     const node = this.createFile(path, content || "");
     node.mode = 0o100755;
     return node;
   }
 
+  /** Create the directory `path` and any missing parents (like `mkdir -p`). */
   createDir(path) {
     const parts = path.split("/").filter(Boolean);
     let dir = this.root;
@@ -1113,6 +1200,7 @@ class MemFS {
     return dir;
   }
 
+  /** Create a symlink at `path` pointing to `target`, creating missing parent directories. */
   createSymlink(path, target) {
     const parts = path.split("/").filter(Boolean);
     const name = parts.pop();

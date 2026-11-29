@@ -26,6 +26,10 @@ import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
 // NanoVM class
 // ============================================================
 
+/**
+ * An RV64 Linux userland in WebAssembly: one emulated machine, its processes, and their in-memory
+ * filesystem. Create one with `NanoVM.create()`.
+ */
 class NanoVM {
   constructor() {
     this._exports = null;
@@ -63,6 +67,10 @@ class NanoVM {
    * @param {string} [opts.nodeUrl] - URL to a node ELF (if not bundled)
    * @param {string|ArrayBuffer|Uint8Array} [opts.boaWasm] - boa.wasm for the scripting layer (lazy)
    * @param {import("../../../kernel/kernel.mjs").Kernel} [opts.kernel] - share an existing Kernel (else a private one)
+   * @param {"serialized"|"instances"} [opts.fork="serialized"] - how fork works: "serialized" runs
+   *   a child to completion inside the parent's instance; "instances" makes every process its own
+   *   wasm instance, run concurrently (docs/concurrency.md). Default: the NANO_FORK environment
+   *   variable, else "serialized"
    * @returns {Promise<NanoVM>}
    */
   static async create(opts = {}) {
@@ -1668,8 +1676,11 @@ class NanoVM {
   }
 
   // Getters for runtime.ts compatibility
+  /** The current process's wasm instance exports (the raw ABI in docs/host-api.md). */
   get exports() { return this._exports; }
+  /** The current process's shared `WebAssembly.Memory`: the Vm struct and guest RAM. */
   get memory() { return this._memory; }
+  /** The HTTP bridge to servers listening in the guest (docs/virtual-server.md). */
   get virtualServer() { return this._virtualServer; }
 
   // ============================================================
@@ -2735,6 +2746,10 @@ class NanoVM {
     } catch { /* EADDRINUSE from a stale sniff — injection still works */ }
   }
 
+  /**
+   * Configure the guest's outbound network: `disabled: true` refuses every request; `corsProxyUrl`
+   * routes requests through an opt-in proxy, which never gets credentials.
+   */
   setNetwork({ corsProxyUrl = null, disabled = false } = {}) {
     this._netDisabled = !!disabled;
     this._netBridge.configure({ corsProxyUrl, disabled });

@@ -3,10 +3,14 @@
 //   NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout
 // Do not edit; CI fails if it drifts from the Rust layout.
 
+/** The wasm ABI these offsets belong to: a `nano.wasm` whose `vm_abi_version()` differs has another layout. */
 export const VM_ABI_VERSION = 1;
+/** The size of the Vm struct in bytes (`vm_struct_size()`). */
 export const VM_STRUCT_SIZE = 12680;
+/** The number of guest fd slots in `VM.fd_table`. */
 export const MAX_FDS = 64;
 
+/** Byte offsets of the Vm struct's fields from the Vm pointer (`vm_create()`), and its `size`. */
 export const VM = Object.freeze({
   size: 12680,
   x: 0,
@@ -64,6 +68,7 @@ export const VM = Object.freeze({
   thread_area: 3972,
 });
 
+/** Byte offsets within one `VM.fd_table` entry, and the entry `size`. */
 export const FD_ENTRY = Object.freeze({
   size: 24,
   fd_type: 0,
@@ -73,6 +78,7 @@ export const FD_ENTRY = Object.freeze({
   fd_flags: 20,
 });
 
+/** Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`. */
 export const FS_REQUEST = Object.freeze({
   size: 552,
   syscall_nr: 0,
@@ -86,6 +92,7 @@ export const FS_REQUEST = Object.freeze({
   path2: 296,
 });
 
+/** Byte offsets within the FS_PENDING response block, and its `size`. */
 export const FS_RESPONSE = Object.freeze({
   size: 24,
   result: 0,

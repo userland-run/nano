@@ -157,7 +157,10 @@ function splitKeepNl(text) {
 function resolve(io, p) { return p.startsWith("/") ? p : join(io.cwd, p); }
 function join(a, b) { return (a.endsWith("/") ? a : a + "/") + b; }
 
-const NATIVE_APPLETS = { cat, echo, wc, head, tail, ls, true: truebin, false: falsebin };
+/**
+ * The applets the kernel runs natively in JS (cat, echo, wc, head, tail, ls, true, false), by name.
+ */
+const NATIVE_APPLETS = Object.freeze({ cat, echo, wc, head, tail, ls, true: truebin, false: falsebin });
 
 /** Would every flag in argv be handled by this applet? (S2 fallback gate.) */
 function flagsSupported(name, argv) {

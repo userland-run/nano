@@ -20,6 +20,10 @@ const MAX_SYMLINK_HOPS = 40;
 /** fd-table owner for host-side (trusted embedder) callers that pass no pid. */
 const HOST_OWNER = 0;
 
+/**
+ * The kernel VFS every tier shares: a mount table over MemFS backends, kernel fds per owner, and
+ * the path canonicalization capability checks use.
+ */
 class KernelVfs {
   /**
    * @param {import("../types.d.mts").KernelOptions["mounts"]} [mounts]
@@ -27,6 +31,7 @@ class KernelVfs {
   constructor(mounts) {
     /** @type {Array<{ prefix: string, backend: MemFS, kind: string }>} sorted longest-prefix-first */
     this._mounts = [];
+    /** Change watchers on VFS paths (inotify-style; `watch.watch(path, cb)`). */
     this.watch = new WatchRegistry();
     // Per-process fd tables: owner pid (HOST_OWNER for host callers) → kernel
     // fd → entry. A process only reaches fds in its own table, so another
@@ -97,7 +102,10 @@ class KernelVfs {
     return "/" + out.join("/");
   }
 
-  /** @returns {{ prefix: string, backend: MemFS, kind: string, rel: string }} */
+  /**
+   * The mount that owns `path` and the path relative to it.
+   * @returns {{ prefix: string, backend: MemFS, kind: string, rel: string }}
+   */
   resolveMount(path) {
     const raw = String(path);
     const abs = raw.startsWith("/") ? raw : "/" + raw;
@@ -120,6 +128,7 @@ class KernelVfs {
     return { ...this._mounts[this._mounts.length - 1], rel: norm };
   }
 
+  /** The mount table: `{ prefix, kind }` per mount. */
   mounts() {
     return this._mounts.map((m) => ({ prefix: m.prefix, kind: m.kind }));
   }
@@ -167,7 +176,11 @@ class KernelVfs {
   // `owner` is the calling process's pid (the bus hub passes it). Host-side
   // callers omit it and use their own HOST_OWNER table.
 
-  /** @returns {number} kernel fd, or throws KernelError */
+  /**
+   * Open `path` with Linux `flags` and create `mode` on behalf of `owner` (a pid; the host by
+   * default). Returns a kernel fd; throws a KernelError.
+   * @returns {number} kernel fd, or throws KernelError
+   */
   open(path, flags, mode, owner = HOST_OWNER) {
     const m = this.resolveMount(path);
     const backendFd = m.backend.open(m.rel, flags, mode);
@@ -179,6 +192,7 @@ class KernelVfs {
     return fd;
   }
 
+  /** Close a kernel fd `owner` holds. */
   close(fd, owner = HOST_OWNER) {
     const e = this._takeFd(fd, owner);
     const r = e.mount.backend.close(e.backendFd);
@@ -225,6 +239,10 @@ class KernelVfs {
 
   // --- path-based surface (bus clients); throws KernelError on failure ---
 
+  /**
+   * A stat object for `path` (following a final symlink unless `followSymlinks` is false); throws a
+   * KernelError.
+   */
   stat(path, followSymlinks = true) {
     const m = this.resolveMount(path);
     const r = m.backend.statObj(m.rel, followSymlinks);
@@ -265,6 +283,7 @@ class KernelVfs {
     }
   }
 
+  /** The entry names of the directory `path` (no "." or ".."). */
   readdir(path) {
     const m = this.resolveMount(path);
     const r = m.backend.readdirNames(m.rel);
@@ -289,6 +308,7 @@ class KernelVfs {
     return out;
   }
 
+  /** The canonical path of `path`, with every symlink resolved. */
   realpath(path) {
     const m = this.resolveMount(path);
     const r = m.backend.realpath(m.rel);
@@ -296,6 +316,7 @@ class KernelVfs {
     return m.prefix === "/" ? r : m.prefix + (r === "/" ? "" : r);
   }
 
+  /** The target of the symlink at `path`. */
   readlinkString(path) {
     const m = this.resolveMount(path);
     const L = typeof m.backend.lookup === "function" ? m.backend.lookup(m.rel, false) : { node: m.backend.resolve(m.rel, false) };
@@ -305,8 +326,11 @@ class KernelVfs {
     return L.node.target;
   }
 
+  /** mkdir(2) of `path` with `mode`; throws a KernelError. */
   mkdir(path, mode) { this._num(path, (b, rel) => b.mkdir(rel, mode)); }
+  /** unlink(2), or rmdir(2) with AT_REMOVEDIR (0x200) in `flags`. */
   unlink(path, flags = 0) { this._num(path, (b, rel) => b.unlink(rel, flags)); }
+  /** link(2): a new name `newPath` for `oldPath`, within one mount (else EXDEV). */
   link(oldPath, newPath) {
     // Cross-mount hardlinks are EXDEV, as on Linux.
     const a = this.resolveMount(oldPath);
@@ -314,18 +338,22 @@ class KernelVfs {
     if (a.prefix !== b.prefix) throw new KernelError(ERRNO.EXDEV);
     this._num(oldPath, (backend) => backend.link(a.rel, b.rel));
   }
+  /** rename(2), within one mount (else EXDEV). */
   rename(oldPath, newPath) {
     const a = this.resolveMount(oldPath);
     const b = this.resolveMount(newPath);
     if (a.prefix !== b.prefix) throw new KernelError(ERRNO.EXDEV);
     this._num(oldPath, (backend) => backend.rename(a.rel, b.rel));
   }
+  /** symlink(2): create `path` pointing to `target`. */
   symlink(target, path) {
     // POSIX semantics (EEXIST, ENOENT/ENOTDIR parent) where the backend has
     // them; createSymlink would clobber and invent parent directories.
     this._num(path, (b, rel) => (typeof b.symlink === "function" ? b.symlink(rel, target) : (b.createSymlink(rel, target), 0)));
   }
+  /** chmod(2): set the permission bits of `path`. */
   chmod(path, mode) { this._num(path, (b, rel) => b.chmod(rel, mode)); }
+  /** Set the mtime of `path` (seconds since the epoch). */
   utimes(path, mtimeSec) { this._num(path, (b, rel) => b.utimes(rel, mtimeSec)); }
   /**
    * utimensat(2) semantics: `atime` / `mtime` are null (leave unchanged),
@@ -335,6 +363,7 @@ class KernelVfs {
     this._num(path, (b, rel) => (typeof b.utimens === "function" ? b.utimens(rel, atime, mtime, follow)
       : mtime == null ? 0 : b.utimes(rel, typeof mtime === "number" ? mtime : mtime.sec)));
   }
+  /** truncate(2): set the length of the file at `path`. */
   truncate(path, length) { this._num(path, (b, rel) => b.truncate(rel, length)); }
 
   _num(path, fn) {

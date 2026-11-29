@@ -17,6 +17,10 @@
 
 import { ERRNO, KernelError } from "../errno.mjs";
 
+/**
+ * Kernel services (zlib, swc type-strip, duckdb, …): stateless `invoke` calls and per-process
+ * sessions, reachable from every tier over the bus.
+ */
 class ServiceRegistry {
   constructor() {
     /** @type {Map<string, any>} id → service */
@@ -33,10 +37,12 @@ class ServiceRegistry {
     return () => this._services.delete(service.id);
   }
 
+  /** The service registered as `id`, or null. */
   get(id) {
     return this._services.get(id) ?? null;
   }
 
+  /** The registered services: `{ id, version, kind, methods }`. */
   list() {
     return [...this._services.values()].map((s) => ({
       id: s.id,
@@ -47,6 +53,7 @@ class ServiceRegistry {
     }));
   }
 
+  /** Call `method` of service `id` with `payload`. */
   async invoke(id, method, payload) {
     const svc = this._services.get(id);
     if (!svc) throw new KernelError(ERRNO.ENOSYS, undefined, `no service '${id}'`);
@@ -56,6 +63,7 @@ class ServiceRegistry {
     return svc.invoke(method, payload);
   }
 
+  /** Open a session on service `id` for process `ownerPid`. Returns its session id. */
   openSession(id, config, ownerPid) {
     const svc = this._services.get(id);
     if (!svc) throw new KernelError(ERRNO.ENOSYS, undefined, `no service '${id}'`);
@@ -67,6 +75,7 @@ class ServiceRegistry {
     return sessionId;
   }
 
+  /** Call `method` in a session; only its owner may. */
   async sessionCall(sessionId, method, payload, callerPid) {
     const s = this._sessions.get(sessionId);
     if (!s) throw new KernelError(ERRNO.EINVAL, undefined, `no session ${sessionId}`);
@@ -76,6 +85,7 @@ class ServiceRegistry {
     return s.service.call(s.sessionId, method, payload);
   }
 
+  /** Close a session; only its owner may. */
   closeSession(sessionId, callerPid) {
     const s = this._sessions.get(sessionId);
     if (!s) return;

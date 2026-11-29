@@ -9,6 +9,7 @@
 /** Process kinds (§7.1). */
 export type ProcessKind = "vm-init" | "vm" | "node" | "boa" | "service" | "wasm";
 
+/** A process's lifecycle state: running, exited but not yet waited for (zombie), or reaped. */
 export type ProcessState = "running" | "zombie" | "reaped";
 
 /** Capability record (§7.3). A child's caps MUST be a subset of its parent's. */
@@ -83,6 +84,7 @@ export interface BusRequest {
   op: number;
   args: unknown;
 }
+/** The kernel's answer to a BusRequest with the same id: a result (`ok`) or an error (`err`). */
 export type BusResponse =
   | { id: number; ok: unknown }
   | { id: number; err: KernelErrorJSON };
@@ -112,6 +114,7 @@ export interface SyncStatus {
   REQUEST_CHUNK: 5;
 }
 
+/** Options for `new Kernel()`: the mount table, the root capability profile, routing and the CAS. */
 export interface KernelOptions {
   /** Mount table; default single { "/": { backend: "mem" } }. */
   mounts?: Record<string, { backend: "mem" | "opfs" | "cas"; key?: string }>;

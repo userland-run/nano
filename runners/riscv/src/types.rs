@@ -322,8 +322,8 @@ mod layout_gen {
         ($t:ty; $($f:ident),* $(,)?) => { vec![$((stringify!($f), offset_of!($t, $f))),*] };
     }
 
-    fn table(name: &str, size: usize, fields: Vec<(&str, usize)>) -> String {
-        let mut out = format!("export const {name} = Object.freeze({{\n  size: {size},\n");
+    fn table(name: &str, doc: &str, size: usize, fields: Vec<(&str, usize)>) -> String {
+        let mut out = format!("/** {doc} */\nexport const {name} = Object.freeze({{\n  size: {size},\n");
         for (f, o) in fields {
             out.push_str(&format!("  {f}: {o},\n"));
         }
@@ -338,10 +338,13 @@ mod layout_gen {
              //   NANO_UPDATE_LAYOUT=1 cargo test --lib vm_layout\n\
              // Do not edit; CI fails if it drifts from the Rust layout.\n\n",
         );
+        js.push_str("/** The wasm ABI these offsets belong to: a `nano.wasm` whose `vm_abi_version()` differs has another layout. */\n");
         js.push_str(&format!("export const VM_ABI_VERSION = {VM_ABI_VERSION};\n"));
+        js.push_str("/** The size of the Vm struct in bytes (`vm_struct_size()`). */\n");
         js.push_str(&format!("export const VM_STRUCT_SIZE = {};\n", size_of::<Vm>()));
+        js.push_str("/** The number of guest fd slots in `VM.fd_table`. */\n");
         js.push_str(&format!("export const MAX_FDS = {MAX_FDS};\n\n"));
-        js.push_str(&table("VM", size_of::<Vm>(), fields!(Vm;
+        js.push_str(&table("VM", "Byte offsets of the Vm struct's fields from the Vm pointer (`vm_create()`), and its `size`.", size_of::<Vm>(), fields!(Vm;
             x, pc, f, fcsr, status, exit_code, insn_budget, fault_pc, fault_addr,
             brk_start, brk_current, pid, ppid, stack_limit, fd_table, fd_count, fd_configs,
             fs_request, fs_response, mmap_next_addr, sig_mask, sig_pending,
@@ -352,11 +355,11 @@ mod layout_gen {
             ram_base, ram_size, heap_ptr, thread_area,
         )));
         js.push('\n');
-        js.push_str(&table("FD_ENTRY", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, offset, flags, fd_flags)));
+        js.push_str(&table("FD_ENTRY", "Byte offsets within one `VM.fd_table` entry, and the entry `size`.", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, offset, flags, fd_flags)));
         js.push('\n');
-        js.push_str(&table("FS_REQUEST", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len, path, path2)));
+        js.push_str(&table("FS_REQUEST", "Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`.", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len, path, path2)));
         js.push('\n');
-        js.push_str(&table("FS_RESPONSE", size_of::<FsResponse>(), fields!(FsResponse; result, error, data_len)));
+        js.push_str(&table("FS_RESPONSE", "Byte offsets within the FS_PENDING response block, and its `size`.", size_of::<FsResponse>(), fields!(FsResponse; result, error, data_len)));
         js
     }
 

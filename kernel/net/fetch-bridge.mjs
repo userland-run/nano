@@ -33,6 +33,7 @@
 //     Authorization / Proxy-Authorization / Cookie.
 //   - `disabled` refuses every request.
 
+/** The largest request body a guest may send through the bridge, in bytes. */
 const NET_BUFFER_MAX = 256 * 1024;
 /** Unread bytes a streaming response may queue before its pump pauses. */
 const NET_QUEUE_MAX = 4 * NET_BUFFER_MAX;
@@ -85,13 +86,21 @@ function discardBody(resp) {
   } catch { /* already consumed / not a stream */ }
 }
 
+/**
+ * The guest's outbound HTTP(S): requests from the VM and nodert go through the host's `fetch`,
+ * under each process's fetch policy, with the opt-in CORS proxy and the LLM bridge.
+ */
 class FetchBridge {
   constructor() {
+    /** The opt-in CORS proxy URL, or null (no proxy). */
     this.corsProxyUrl = null;
+    /** When true, every request is refused. */
     this.disabled = false;
+    /** The handler for `nanoinfer.internal` requests (an in-page LLM), or null. */
     this.llmBridge = null;
   }
 
+  /** Set `corsProxyUrl` and `disabled`. */
   configure({ corsProxyUrl = null, disabled = false } = {}) {
     if (corsProxyUrl) {
       let u = null;
@@ -104,6 +113,7 @@ class FetchBridge {
     this.disabled = !!disabled;
   }
 
+  /** Install the handler for requests to `nanoinfer.internal` (null removes it). */
   setLlmBridge(handler) {
     this.llmBridge = handler || null;
   }
@@ -223,6 +233,10 @@ class FetchBridge {
   // Turn a fetch()-style Response into a net stream. Small responses with a
   // known Content-Length keep the legacy fully-buffered framing (byte-identical
   // to the pre-streaming bridge); everything else streams and ends with EOF.
+  /**
+   * Response framing for the net stream protocol (the hub and the VM net device use it).
+   * @internal
+   */
   async respToStream(resp) {
     const hdrs = {}; resp.headers.forEach((v, k) => { hdrs[k] = v; });
     const cl = parseInt(resp.headers.get("content-length") ?? "", 10);
@@ -234,6 +248,10 @@ class FetchBridge {
   }
 
   // Normalize an LLM-bridge handler result into a net stream.
+  /**
+   * Response framing for the net stream protocol (the hub and the VM net device use it).
+   * @internal
+   */
   async llmResultToStream(r) {
     if (typeof Response !== "undefined" && r instanceof Response) return this.respToStream(r);
     if (!r) return this.bufferedStream(this.httpResp(502, "Bad Gateway", {}, "nano-net: empty LLM bridge result"));
@@ -250,6 +268,10 @@ class FetchBridge {
   }
 
   // A net stream whose full framed response is already in memory (legacy path).
+  /**
+   * Response framing for the net stream protocol (the hub and the VM net device use it).
+   * @internal
+   */
   bufferedStream(bytes) {
     return { chunks: [bytes], pos: 0, ended: true, error: null, reader: null,
              served: false, eofDelivered: false, waker: null, queued: bytes.length, resume: null };
@@ -260,6 +282,10 @@ class FetchBridge {
   // from `reader` into the queue in the background, waking any parked read.
   // The pump pauses while NET_QUEUE_MAX unread bytes are queued (backpressure
   // reaches the origin through the reader) and resumes as the consumer drains.
+  /**
+   * Response framing for the net stream protocol (the hub and the VM net device use it).
+   * @internal
+   */
   pumpStream(status, statusText, headers, reader) {
     const st = { chunks: [], pos: 0, ended: false, error: null, reader,
                  served: false, eofDelivered: false, waker: null, queued: 0, resume: null };
@@ -353,6 +379,10 @@ class FetchBridge {
   }
 
   // Frame a host response as HTTP/1.1 (status line + headers + body).
+  /**
+   * Response framing for the net stream protocol (the hub and the VM net device use it).
+   * @internal
+   */
   httpResp(status, statusText, headers, body) {
     const bodyBytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
     let head = `HTTP/1.1 ${status} ${statusText}\r\n`;

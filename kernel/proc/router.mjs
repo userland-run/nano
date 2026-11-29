@@ -8,6 +8,10 @@
 // non-vm delegate exists every route resolves to "vm", which keeps the
 // execve seam a behavior no-op (K7).
 
+/**
+ * Decides which tier runs a spawned command (vm, node, wasm, …): rules, pins and per-tier
+ * delegates.
+ */
 class SpawnRouter {
   /** @param {Record<string, string>} [pins] command basename → tier */
   constructor(pins = {}) {
@@ -42,6 +46,7 @@ class SpawnRouter {
     return () => this._delegates.delete(tier);
   }
 
+  /** The delegate registered for `tier`, or null. */
   delegateFor(tier) {
     return this._delegates.get(tier) ?? null;
   }

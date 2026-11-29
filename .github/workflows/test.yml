@@ -183,6 +183,9 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Package check
         run: node tools/check-package.mjs
+      # docs/js-api.md is generated from the declarations; every export documented.
+      - name: JS API reference is current
+        run: npm run types && node tools/gen-js-api.mjs --check --max-undocumented 0
 
   # Weekly (and on dispatch): rebuild BusyBox from source (build/busybox/,
   # pinned inputs, riscv64 under QEMU) and check it is byte-identical to the

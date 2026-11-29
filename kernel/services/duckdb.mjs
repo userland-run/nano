@@ -18,6 +18,8 @@
 // only runs under Node), so a browser build doesn't try to resolve "node:*".
 const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
 /**
+ * The "duckdb" service: SQL sessions over an injected backend (DuckDB-wasm), node:sqlite under
+ * Node, or a small smoke evaluator.
  * @param {{ backend?: { connect(path: string): any } }} [opts] - an injected
  *   SQL backend (DuckDB-wasm via loadDuckDbWasmBackend); default: the host's
  *   node:sqlite under Node, the mini smoke evaluator elsewhere

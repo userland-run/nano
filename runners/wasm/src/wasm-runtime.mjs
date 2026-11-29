@@ -35,9 +35,12 @@ async function compileCached(bytes, _label) {
   else entry.hits++;
   return { module: entry.module, cached: entry.hits > 0 };
 }
+/** The compiled-module cache (keyed by content digest): its size and keys. */
 function moduleCacheStats() { return { size: moduleCache.size, keys: [...moduleCache.keys()] }; }
 
 /**
+ * Run a wasm32-wasip1 module as a kernel process (kind "wasm") to completion, with stdio over
+ * kernel pipes and its capabilities as WASI preopens.
  * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
  * @param {{ wasmBytes: Uint8Array, argv: string[], env?: object, cwd?: string,
  *           caps?: object, ppid?: number, preopens?: Array<{guestPath,hostPath,readonly}>,
@@ -131,6 +134,7 @@ function joinChunks(chunks) {
   return out;
 }
 
+/** Map a process's fs capability scopes to WASI preopens (none, readonly or readwrite). */
 function scopesToPreopens(caps) {
   const readonly = caps.fs.mode === "readonly";
   if (caps.fs.mode === "none") return [];

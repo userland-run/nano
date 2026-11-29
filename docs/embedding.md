@@ -77,7 +77,8 @@ The VFS is in memory. These methods are synchronous and safe while a program run
 ## Other tiers
 
 The VM is one of four runners on a shared kernel; see [architecture.md](architecture.md) for
-what each is and [trust-model.md](trust-model.md) for what each one isolates.
+what each is and [trust-model.md](trust-model.md) for what each one isolates. Every export
+of every entry point is listed in [js-api.md](js-api.md).
 
 ```js
 import { Kernel } from "@userland-run/nano/kernel";

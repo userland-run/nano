@@ -9,6 +9,8 @@
 // imports/exports and a lean section walk for memory limits + custom sections.
 
 /**
+ * Describe a wasm module without running it: imports, exports, memory limits, WASI version,
+ * threads, custom sections.
  * @param {Uint8Array|ArrayBuffer} bytes
  * @returns {{ imports, exports, memory, wasiVersion, threads, customSections, hasStart }}
  */

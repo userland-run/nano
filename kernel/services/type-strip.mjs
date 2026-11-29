@@ -14,6 +14,7 @@
 // @swc/wasm backend can drop in behind the same `id: "swc"` registration if
 // byte-exact SWC parity is ever required (declared in DIVERGENCES).
 
+/** The "swc" service: TypeScript type stripping that keeps byte offsets. */
 function createTypeStripService() {
   return {
     id: "swc",
@@ -40,6 +41,10 @@ function createTypeStripService() {
 // `as`/`satisfies` expressions, generic parameter lists, `!` non-null, and
 // type-only imports/exports. Equal-length whitespace keeps byte offsets so
 // blob-URL source maps need no column shifts (§9.2 step 2).
+/**
+ * Erase TypeScript type syntax from `src`, replacing it with equal-length whitespace so offsets
+ * don't move.
+ */
 function stripTypes(src) {
   const out = src.split("");
   const n = src.length;

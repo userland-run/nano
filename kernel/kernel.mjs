@@ -31,24 +31,41 @@ import { CasStore } from "./persist/cas-store.mjs";
 import * as caps from "./caps/caps.mjs";
 import * as profiles from "./caps/profiles.mjs";
 
+/**
+ * The shared OS layer every runner uses: processes and capabilities, the VFS, pipes, signals, the
+ * spawn router, the syscall bus, the network bridge and services.
+ */
 class Kernel {
   /** @param {import("./types.d.mts").KernelOptions} [opts] */
   constructor(opts = {}) {
+    /** The options this kernel was created with. */
     this.opts = opts;
+    /** The bus protocol version this kernel speaks: `{ major, minor }`. */
     this.protocol = { major: PROTOCOL_MAJOR, minor: PROTOCOL_MINOR };
 
+    /** The virtual filesystem (mount table over MemFS) every tier shares. */
     this.vfs = new KernelVfs(opts.mounts);
+    /** The process table: pids, parents, states and capabilities. */
     this.proc = new ProcessTable(opts.caps);
+    /** The capability helpers (kernel/caps/caps.mjs): intersect, subset checks, path scopes. */
     this.caps = caps;
+    /** The capability profiles (trustedDev, boaDefault, …). */
     this.profiles = profiles;
+    /** The syscall bus hub: dispatches bus requests from every process to the kernel. */
     this.hub = new SyscallBusHub(this);
     /** @type {Map<number, PortChannel>} pid → kernel-side channel */
     this._channels = new Map();
+    /** Loopback network ports processes listen on. */
     this.ports = new PortTable();
+    /** The outbound HTTP bridge (the host's fetch, under the fetch policy). */
     this.fetchBridge = new FetchBridge();
+    /** The kernel pipe registry (stdio between processes and tiers). */
     this.pipes = new PipeRegistry();
+    /** Cross-tier signal routing (kill, SIGKILL settling runs). */
     this.signals = new SignalRouter(this);
+    /** The spawn router: which tier runs a command, and its delegates. */
     this.router = new SpawnRouter(opts.routing);
+    /** The kernel service registry (zlib, swc type-strip, duckdb, …). */
     this.services = new ServiceRegistry();
     // Content-addressable store for package artifacts (spec §6.4); node_modules
     // is hardlink-materialized from it (pnpm model). Opt-in so a bare Kernel

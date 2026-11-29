@@ -11,7 +11,7 @@ release, and patch and minor releases never do.
 
 | Surface | Where it is defined | Its own version |
 |---|---|---|
-| JS host API | the package entry points (`@userland-run/nano`, `/kernel`, `/runners/node`, `/runners/wasm`, `/boa`) and their TypeScript declarations | the package version |
+| JS host API | the package entry points (`@userland-run/nano`, `/kernel`, `/runners/node`, `/runners/wasm`, `/boa`, `/layout`) and their TypeScript declarations, listed in [js-api.md](js-api.md) | the package version |
 | wasm ABI | the imports and exports of `nano.wasm`, in the generated tables of [host-api.md](host-api.md), plus the struct layout in `runners/riscv/host/vm-layout.generated.mjs` | `vm_abi_version()` (currently 1) |
 | Kernel bus IDL | the opcodes and argument shapes in `kernel/bus/opcodes.mjs` and `kernel/types.d.mts` | `PROTOCOL_MAJOR.PROTOCOL_MINOR` (currently 1.1) |
 | Syscall manifest | the `nano-syscalls.json` schema (`nano_version`, `source`, `supported`, `names`) | the package version |
@@ -21,7 +21,9 @@ release, and patch and minor releases never do.
 
 - Public means exported from an entry point and documented. Members whose names start with
   `_` are private even when reachable, and so are modules outside the `exports` map, which
-  Node and bundlers refuse to import anyway.
+  Node and bundlers refuse to import anyway. Exports tagged `@internal` (plumbing the
+  runners share, such as the sync-plane channel) carry no promise either;
+  [js-api.md](js-api.md) marks them.
 - Adding exports, methods, options or result fields is a minor change. Removing or renaming
   them, or changing their meaning, is a major change.
 - The TypeScript declarations are generated from the JSDoc and follow the same rules. A

@@ -72,9 +72,17 @@ export const SC_LEDGER = (() => {
  * with a warning — its layout is unchanged.
  */
 let warnedLegacyAbi = false;
+/**
+ * The version string a `nano.wasm` reports (`vm_version_ptr/len`), or null for a wasm without one.
+ */
 export function nanoWasmVersion(X, memory) {
   try { return new TextDecoder().decode(new Uint8Array(memory.buffer, X.vm_version_ptr(), X.vm_version_len()).slice()); } catch { return null; }
 }
+/**
+ * Refuse a `nano.wasm` built for another ABI or struct layout (a pre-handshake wasm is accepted
+ * with a warning).
+ * @internal
+ */
 export function checkAbi(X, memory) {
   const version = () => {
     if (!X.vm_version_ptr || !X.vm_version_len || !memory) return "?";

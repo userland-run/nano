@@ -11,21 +11,25 @@
 // Adding an opcode requires: an entry here, a capability mapping in
 // kernel/caps/caps.mjs, a handler in the hub, and a conformance test.
 
+/** The bus protocol major version: a client with another major is refused at the handshake. */
 const PROTOCOL_MAJOR = 1;
+/** The bus protocol minor version: bumped for each added opcode or optional field. */
 const PROTOCOL_MINOR = 1; // 1: fs.fstat and fs.copyfile answer (they were ENOSYS)
 
-const NS = {
+/** Opcode namespaces (fs, proc, net, svc, sys, …): the high byte of an opcode. */
+const NS = Object.freeze({
   fs: 0x01,
   proc: 0x02,
   net: 0x03,
   svc: 0x04,
   env: 0x05,
   sys: 0x06,
-};
+});
 
 /** @param {number} ns @param {number} op */
 const code = (ns, op) => (ns << 8) | op;
 
+/** Bus opcodes by dotted name ("fs.open", …). */
 const OP = {
   // fs.* — §5.2
   "fs.open": code(NS.fs, 0x01),
@@ -102,10 +106,14 @@ const OP = {
 };
 
 // opcode number → dotted name
+/** Opcode number → its dotted name. */
 const OP_NAMES = {};
 for (const [name, num] of Object.entries(OP)) OP_NAMES[num] = name;
 
-/** @param {number} opcode */
+/**
+ * An opcode's namespace (its high byte).
+ * @param {number} opcode
+ */
 const opNamespace = (opcode) => opcode >> 8;
 
 export { PROTOCOL_MAJOR, PROTOCOL_MINOR, NS, OP, OP_NAMES, opNamespace };

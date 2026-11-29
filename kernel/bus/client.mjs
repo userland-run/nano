@@ -9,11 +9,16 @@
 import { KernelError } from "../errno.mjs";
 import { OP, PROTOCOL_MAJOR, PROTOCOL_MINOR } from "./opcodes.mjs";
 
+/**
+ * A process's end of the syscall bus: async calls over its MessagePort (and the sync plane through
+ * SabChannel).
+ */
 class BusClient {
   /**
    * @param {{ pid: number, token: string, asyncPort: MessagePort, syncView?: DataView }} init
    */
   constructor(init) {
+    /** The pid this client speaks for. */
     this.pid = init.pid;
     this._token = init.token;
     this._port = init.asyncPort;
@@ -56,6 +61,7 @@ class BusClient {
     return () => this._eventListeners.delete(listener);
   }
 
+  /** Close the channel; pending calls fail. */
   close() {
     this._port.onmessage = null;
     this._port.close?.();

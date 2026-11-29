@@ -236,6 +236,10 @@ function guardExports(raw, rt) {
 // BoaRuntime — one wasm instance, many engines/contexts
 // ============================================================
 
+/**
+ * The Boa JavaScript engine compiled to wasm: `BoaRuntime.load(wasm)` once, then `createEngine()`
+ * per sandbox.
+ */
 export class BoaRuntime {
   /**
    * Compile + instantiate boa.wasm. `source` is bytes, ArrayBuffer, or URL/path.
@@ -631,6 +635,10 @@ export class BoaRuntime {
 // BoaEngine — one Boa context
 // ============================================================
 
+/**
+ * One sandboxed script context: evaluate code that reaches the host only through the `expose`d
+ * capabilities, checked by the kernel.
+ */
 export class BoaEngine {
   constructor(runtime, ctx, { timeoutMs = 0, syncOnly = false } = {}) {
     this._runtime = runtime;
@@ -718,6 +726,7 @@ export class BoaEngine {
     return this;
   }
 
+  /** Free the engine and its heap in the runtime; the engine is unusable afterwards. */
   dispose() {
     if (this._disposed) return;
     this._disposed = true;

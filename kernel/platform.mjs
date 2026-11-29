@@ -9,6 +9,10 @@
 // In the browser this module is replaced at build time by a Web Worker
 // implementation; the API surface is identical.
 
+/**
+ * True under Node.js.
+ * @internal
+ */
 const isNode = typeof process !== "undefined" && process.versions?.node;
 
 let nodeWorker = null;
@@ -85,6 +89,11 @@ async function workerContext() {
 // browser uses blob: URLs (flat, short references); Node has no
 // URL.createObjectURL, so it uses data: URLs (imports must be inlined
 // bottom-up by the caller). Returns { url, revoke }.
+/**
+ * A URL `import()` can load `source` from: a blob: URL in a browser, a data: or temp-file URL under
+ * Node. Returns `{ url, revoke }`.
+ * @internal
+ */
 function createModuleUrl(source) {
   if (!isNode && typeof URL !== "undefined" && URL.createObjectURL) {
     const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
@@ -103,6 +112,10 @@ function createModuleUrl(source) {
   return { url, revoke: () => {} };
 }
 
+/**
+ * Whether this host can make blob: URLs.
+ * @internal
+ */
 const supportsBlobUrls = () => !isNode && typeof URL !== "undefined" && !!URL.createObjectURL;
 
 /**

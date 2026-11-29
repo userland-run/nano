@@ -19,6 +19,8 @@
 import { splitStatements, tokenize, expand, basename as shBasename, BUILTINS, runBuiltin } from "../../../kernel/proc/sh-lite.mjs";
 
 /**
+ * Register a live NanoVM as the kernel's "vm" spawn delegate: a cross-tier shell that runs BusyBox
+ * commands in the VM and routes `node …` statements to the node tier, over the shared VFS.
  * @param {import("../../../kernel/kernel.mjs").Kernel} kernel
  * @param {any} vm  a NanoVM constructed with { kernel } so it shares the VFS
  * @param {{ maxSteps?: number }} [opts]
@@ -107,6 +109,7 @@ function basename(p) { return String(p).slice(String(p).lastIndexOf("/") + 1); }
 function shQuote(s) { return /[\s"'$`\\]/.test(s) ? `'${String(s).replace(/'/g, "'\\''")}'` : s; }
 
 /**
+ * Create a NanoVM on `kernel`, install BusyBox into its VFS, and register it as the "vm" delegate.
  * Convenience: create a NanoVM sharing `kernel`, install the busybox ELF into
  * the shared VFS, and register it as the vm delegate. Returns { vm, unregister }.
  * @param {import("../../../kernel/kernel.mjs").Kernel} kernel

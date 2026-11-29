@@ -12,6 +12,7 @@
 // Node built-ins through a computed specifier: bundlers leave it alone (it
 // only runs under Node), so a browser build doesn't try to resolve "node:*".
 const nodeImport = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ "node:" + name);
+/** The zlib service: deflate, gzip and brotli over node:zlib or the browser's CompressionStream. */
 async function createZlibService() {
   const impl = await pickBackend();
   return {

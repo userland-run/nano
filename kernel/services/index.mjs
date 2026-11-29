@@ -13,6 +13,7 @@ import { createDuckDbService } from "./duckdb.mjs";
 import { createRspackService } from "./rspack.mjs";
 
 /**
+ * Register the built-in services (zlib, swc, duckdb, rspack; `opts.include` selects).
  * @param {import("../kernel.mjs").Kernel} kernel
  * @param {{ duckdbBackend?: any, rspackBackend?: any, include?: string[] }} [opts]
  */

@@ -14,6 +14,7 @@
 // ============================================================
 const _SNAP_MAGIC = [0x4e, 0x53, 0x4e, 0x31]; // "NSN1"
 
+/** Encode a `vm.snapshot()` as bytes (format v2, with the ABI and build that wrote it). */
 function serializeSnapshot(snap) {
   const emptyU8 = new Uint8Array(0);
   const regions = [snap.vmStruct, snap.lowRAM, snap.stackRAM, snap.sockets || emptyU8, snap.evloop || emptyU8, snap.blocks || emptyU8];
