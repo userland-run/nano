@@ -306,6 +306,10 @@ pub unsafe extern "C" fn vm_set_pid(vm_ptr: u32, pid: i32, ppid: i32) {
     let vm = &mut *(vm_ptr as *mut Vm);
     vm.pid = pid;
     vm.ppid = ppid;
+    // A forked instance starts with a copy of its parent's pipe-id counter, so
+    // both would hand out the same ids; the host keys pipe buffers by id. Each
+    // pid allocates from its own range instead (kept across execve).
+    crate::syscall::pipe_ids_for_pid(pid);
     let slot = vm._tid_extra as usize;
     if slot < vm.thread_tids.len() {
         vm.thread_tids[slot] = pid;

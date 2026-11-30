@@ -84,6 +84,13 @@ await test("writer and reader interleave ((echo a; sleep; echo b) | cat)", async
   eq(out, "a\nb\n", "output");
 });
 
+await test("two background pipelines don't share a pipe (per-process pipe ids)", async () => {
+  // Each subshell is its own instance with a copy of the parent's pipe-id
+  // counter; both used to create the same id and share one host buffer.
+  const { out } = await sh("(seq 1 2000 | wc -l > /tmp/pa) & (seq 1 3000 | wc -l > /tmp/pb) & wait; cat /tmp/pa /tmp/pb");
+  eq(out.trim().split("\n").map((l) => l.trim()).join(","), "2000,3000", "line counts");
+});
+
 // A guard against a pathological slowdown, not a benchmark: 0.4 s on an M3,
 // 6.5 s under serialized fork. Coverage instrumentation (c8) is far slower.
 await test("fork+exec is fast (50 x /bin/true)", async () => {

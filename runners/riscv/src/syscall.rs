@@ -266,6 +266,17 @@ static mut EVENTFD_FREE: u32 = 0;
 // per-pipe buffers by this id and clears them between top-level runs.
 static mut PIPE_NEXT_ID: i32 = 1;
 
+/// Pipe ids are global to the host (it keys pipe buffers by id), but each
+/// process instance has its own copy of this counter (fork: "instances"
+/// copies the parent's). So pid P allocates ids in its own range:
+/// (P << 16) | n, n in 1..=65535 (wrapping). An execve keeps the range, and
+/// with it the ids of pipes inherited across the exec.
+pub unsafe fn pipe_ids_for_pid(pid: i32) {
+    if pid > 0 && (PIPE_NEXT_ID >> 16) != (pid & 0x7fff) {
+        PIPE_NEXT_ID = ((pid & 0x7fff) << 16) | 1;
+    }
+}
+
 // ============================================================
 // Timerfd state — stores expiry time in ms (from host_now_ms)
 // ============================================================
@@ -3396,7 +3407,9 @@ unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
     // Both ends share a host-buffer id so writes to the write end are visible to
     // reads on the read end (and survive dup/dup2 of either end).
     let id = PIPE_NEXT_ID;
-    PIPE_NEXT_ID = PIPE_NEXT_ID.wrapping_add(1).max(1);
+    // The next id in this process's range (pipe_ids_for_pid), never 0.
+    let next = (id & 0xffff) + 1;
+    PIPE_NEXT_ID = (id & !0xffff) | if next > 0xffff { 1 } else { next };
     let st = flags & O_NONBLOCK;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
     vm.fd_table[fd0] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, offset: 0, flags: st, fd_flags: fdf }; // read end

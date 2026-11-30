@@ -10,6 +10,13 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Fixed
+- Concurrent processes could share a pipe: each forked instance started with a copy of its
+  parent's pipe-id counter, so two subshells that each created a pipe got the same id and
+  shared one host buffer. For example `(seq 2000 | wc -l) & (seq 3000 | wc -l) & wait`
+  printed 4998 and 2. Each pid now allocates pipe ids from its own range. Affects 0.5.0 and
+  0.6.0, where concurrent processes are the default.
+
 ## [0.6.0] - 2026-11-30
 
 ### Breaking
