@@ -10,6 +10,21 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Breaking
+- **wasm ABI 2** (`vm_abi_version()` = 2). The host refuses an ABI 1 `nano.wasm`, and a
+  wasm without the handshake, which 0.4 still accepted with a warning. Use the host and the
+  wasm from the same release; a host that drives `nano.wasm` itself takes the new offsets
+  from `@userland-run/nano/layout` (or the release asset `vm-layout.mjs`). ABI 1 snapshots
+  don't restore.
+  - The fd table holds 1024 descriptors (64 before), so the RLIMIT_NOFILE nano reports
+    (1024) is real. A program could open only 64 files at once.
+  - The working directory holds a PATH_MAX path: `chdir` into a path of 256 bytes or more
+    failed with ENAMETOOLONG.
+  - Dead fields are gone: the reserved mmap table, the debug pc ring, `fd_count` /
+    `fd_configs`, and FsRequest's 255-byte `path` / `path2` copies. The request's paths
+    are only at `vm_fs_path_ptr()` / `vm_fs_path2_ptr()`.
+  - The layout adds `CWD_SIZE`; the Vm struct is 38400 bytes.
+
 ## [0.5.0] - 2026-11-30
 
 ### Breaking

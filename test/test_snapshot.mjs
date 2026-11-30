@@ -13,6 +13,7 @@
  *   node test/test_snapshot.mjs --node             # Include Node.js warm-start test (needs bundled WASM)
  */
 import { MemFS } from "../runners/riscv/host/memfs.mjs";
+import { VM_STRUCT_SIZE } from "../runners/riscv/host/vm-layout.generated.mjs";
 
 let passed = 0;
 let failed = 0;
@@ -232,7 +233,7 @@ if (runVM) {
 
       // 2. Test that snapshot() captures state
       const snap = vm.snapshot();
-      assert(snap.vmStruct.length === 12680, "VM struct size");
+      assert(snap.vmStruct.length === VM_STRUCT_SIZE, "VM struct size");
       assert(snap.lowRAM.length > 0, "low RAM (heap/mmap) captured");
       assert(snap.stackRAM.length > 0, "stack RAM captured");
       assert(snap.memfs.length > 0, "MemFS serialized");
@@ -354,7 +355,7 @@ if (process.argv.includes("--node")) {
       const snap = await vm.nodeSnapshot();
       const snapMs = performance.now() - snapStart;
 
-      assert(snap.vmStruct.length === 12680, "VM struct captured");
+      assert(snap.vmStruct.length === VM_STRUCT_SIZE, "VM struct captured");
       assert(snap.lowRAM.length > 1024 * 1024, "substantial low RAM captured");
       assert(snap.stackRAM.length > 0, "stack RAM captured");
       const totalSnap = snap.lowRAM.length + snap.stackRAM.length;

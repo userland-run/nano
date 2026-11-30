@@ -29,17 +29,17 @@ pub const FD_TYPE_TIMERFD: i32 = 11;
 pub const PAGE_SIZE: u64 = 4096;
 pub const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
 
-// Max file descriptors
 /// Version of the host ↔ wasm ABI: the Vm struct layout (generated into
 /// runners/riscv/host/vm-layout.generated.mjs), the FS_PENDING protocol, and
 /// the import/export set. Bump on any incompatible change; the host refuses a
 /// wasm whose `vm_abi_version()` differs from the one it was generated for.
-pub const VM_ABI_VERSION: u32 = 1;
+pub const VM_ABI_VERSION: u32 = 2;
 
-pub const MAX_FDS: usize = 64;
+/// Guest fd slots: the RLIMIT_NOFILE prlimit64 reports (Linux's default soft limit).
+pub const MAX_FDS: usize = 1024;
 
-// Thread FS request offset within VM struct
-pub const THREAD_FS_OFFSET: u32 = 3972;
+/// Bytes for the NUL-terminated cwd (PATH_MAX).
+pub const CWD_SIZE: usize = 4096;
 
 /// FD_CLOEXEC bit in FdEntry::fd_flags (per-descriptor, not shared by dups).
 pub const FD_CLOEXEC: i32 = 1;
@@ -61,12 +61,12 @@ pub struct FdEntry {
     pub fd_flags: i32,    // 20: descriptor flags (FD_CLOEXEC)
 }
 
-/// FS request block (552 bytes)
+/// FS request block (40 bytes)
 ///
-/// `path`/`path2` hold at most 255 bytes and are kept only for older hosts. The
-/// full NUL-terminated paths (up to PATH_MAX = 4096) are copied into static
+/// A request's paths (NUL-terminated, up to PATH_MAX = 4096) are in static
 /// buffers exposed via vm_fs_path_ptr()/vm_fs_path2_ptr(); a path that does not
-/// fit fails with ENAMETOOLONG instead of being silently truncated.
+/// fit fails with ENAMETOOLONG instead of being silently truncated. (ABI 1 also
+/// kept 255-byte copies here, for hosts that predate those exports.)
 #[repr(C)]
 pub struct FsRequest {
     pub syscall_nr: i32,      // 0
@@ -76,8 +76,6 @@ pub struct FsRequest {
     pub arg3: i64,            // 24
     pub buf_ptr: u32,         // 32
     pub buf_len: u32,         // 36
-    pub path: [u8; 256],      // 40..296
-    pub path2: [u8; 256],     // 296..552
 }
 
 /// FS response block (24 bytes)
@@ -90,63 +88,49 @@ pub struct FsResponse {
     pub _pad2: u32,           // 20
 }
 
-/// Main VM struct - 12680 bytes total
-/// Offsets match reference nano.wasm binary for JS host compatibility.
+/// The Vm struct (ABI 2): one guest process's CPU and kernel-side state, shared
+/// with the JS host. `#[repr(C)]`; the host takes every offset from the
+/// generated runners/riscv/host/vm-layout.generated.mjs, never a literal.
 ///
-/// Layout:
-///   0..560     CPU state (x, pc, f, fcsr, status, fault info)
-///   560..600   brk/stack (brk_start, brk_current, stack_limit)
-///   600..2136  fd_table[64] (64 * 24 bytes)
-///   2136..2144 fd_count + padding
-///   2144..2216 fd_configs (std stream metadata, 3 * 24 bytes)
-///   2216..3680 process state (fs_request, fs_response, mmap, signals, tls, misc)
-///   3680..3936 cwd[256]
-///   3936..3972 run state (tid, run_status, ram_base, ram_size, heap_ptr)
-///   3972..12680 thread area (thread FS requests + thread CPU slots)
+/// Layout, in order: CPU state (x, pc, f, fcsr, status, exit, budget, fault
+/// info); brk / pid / stack; fd_table[MAX_FDS]; the FS request / response
+/// blocks; mmap frontier; signals; TLS / thread bookkeeping; tty / termios;
+/// cwd[CWD_SIZE]; run state; RAM pointers; the thread area (16 thread CPU
+/// slots). ABI 2 grew the fd table (64 → 1024) and the cwd (256 → 4096) and
+/// dropped ABI 1's dead fields: the reserved mmap table, the debug pc ring,
+/// fd_count / fd_configs and FsRequest's legacy path copies.
 #[repr(C)]
 pub struct Vm {
-    // === CPU state (offset 0, 560 bytes) ===
-    pub x: [u64; 32],            // 0..256: integer registers (x0 hardwired to 0)
-    pub pc: u64,                 // 256..264: program counter
-    pub f: [u64; 32],           // 264..520: FP registers (as f64 bits)
-    pub fcsr: u32,               // 520..524: FP control/status register
-    pub _fp_pad: u32,            // 524..528
-    pub status: i32,             // 528..532: VM status code
-    pub exit_code: i32,          // 532..536: process exit code
-    pub insn_budget: i32,        // 536..540: instructions remaining
-    pub _budget_pad: i32,        // 540..544
-    pub fault_pc: u64,           // 544..552
-    pub fault_addr: u64,         // 552..560
+    // === CPU state ===
+    pub x: [u64; 32],            // integer registers (x0 hardwired to 0)
+    pub pc: u64,                 // program counter
+    pub f: [u64; 32],            // FP registers (as f64 bits)
+    pub fcsr: u32,               // FP control/status register
+    pub _fp_pad: u32,
+    pub status: i32,             // VM status code
+    pub exit_code: i32,          // process exit code
+    pub insn_budget: i32,        // instructions remaining
+    pub _budget_pad: i32,
+    pub fault_pc: u64,
+    pub fault_addr: u64,
 
-    // === brk/memory (offset 560, 40 bytes) ===
-    pub brk_start: u64,          // 560..568 (init: u64::MAX sentinel)
-    pub brk_current: u64,        // 568..576 (init: 0)
-    pub pid: i32,                // 576..580 (init: 1) — set by the host after fork
-    pub ppid: i32,               // 580..584 (init: 0)
-    pub _reserved584: u64,       // 584..592
-    pub stack_limit: u64,        // 592..600
+    // === brk / process / stack ===
+    pub brk_start: u64,          // init: u64::MAX sentinel
+    pub brk_current: u64,        // init: 0
+    pub pid: i32,                // init: 1 — set by the host after fork
+    pub ppid: i32,               // init: 0
+    pub stack_limit: u64,
 
-    // === FD table (offset 600, 1536 bytes) ===
-    pub fd_table: [FdEntry; MAX_FDS], // 600..2136 (64 * 24 = 1536)
+    // === FD table ===
+    pub fd_table: [FdEntry; MAX_FDS],
 
-    // === FD metadata (offset 2136, 8 bytes) ===
-    pub fd_count: i32,           // 2136..2140
-    pub _fd_pad: i32,            // 2140..2144
+    // === FS request/response ===
+    pub fs_request: FsRequest,
+    pub fs_response: FsResponse,
 
-    // === Std FD configs (offset 2144, 72 bytes) ===
-    pub fd_configs: [FdEntry; 3], // 2144..2216 (stdin/stdout/stderr metadata)
+    pub mmap_next_addr: u64,
 
-    // === FS request/response (offset 2216) ===
-    pub fs_request: FsRequest,   // 2216..2768 (552 bytes)
-    pub fs_response: FsResponse, // 2768..2792 (24 bytes)
-
-    // === formerly the (write-only, never read) mmap table; kept as reserved
-    // space so every later offset the JS host hardcodes stays put ===
-    pub _reserved_mmap: [u8; 516], // 2792..3308
-    pub _mmap_pad: i32,          // 3308..3312
-    pub mmap_next_addr: u64,     // 3312..3320
-
-    // === Signal state (offset 3320) ===
+    // === Signal state ===
     pub sig_mask: u64,           // 3320..3328
     pub sig_pending: u64,        // 3328..3336
     pub sigaltstack_sp: u64,     // 3336..3344
@@ -165,11 +149,6 @@ pub struct Vm {
     pub pipe_write_fd: i32,      // 3388..3392
     pub eventfd_val: u32,        // 3392..3396
     pub shared_efd: AtomicI32,   // 3396..3400
-
-    // === Debug: last 4 PCs ring buffer (offset 3400..3432 = 32 bytes) ===
-    pub pc_trace: [u64; 4],      // 3400..3432
-    pub pc_trace_idx: u32,       // 3432..3436
-    pub _pc_trace_pad: u32,      // 3436..3440
 
     // === Per-thread state (offset 3440..3632 = 192 bytes) ===
     pub thread_tids: [i32; 16],   // 3440..3504 - TID per thread slot
@@ -191,8 +170,8 @@ pub struct Vm {
     pub c_line: u8,              // 3675: line discipline
     pub _pre_cwd_pad: [u8; 4],   // 3676..3680
 
-    // === Current working directory (offset 3680, 256 bytes) ===
-    pub cwd: [u8; 256],          // 3680..3936
+    // === Current working directory (NUL-terminated) ===
+    pub cwd: [u8; CWD_SIZE],
 
     // === Run state (offset 3936) ===
     pub tid: i32,                // 3936..3940 (init: 1)
@@ -211,44 +190,49 @@ pub struct Vm {
 
     // === Thread area (offset 3972, 8704 bytes) ===
     /// Contains per-thread CPU state slots (544 bytes each × 16 slots).
-    /// Thread FS request starts at offset 3972 (THREAD_FS_OFFSET).
     /// Initialized to zero by vm_create.
     pub thread_area: [u8; 8708], // 3972..12680 (16 slots × 544 + 4 padding)
 }
 
 // Compile-time size verification
-const _: () = assert!(core::mem::size_of::<Vm>() == 12680);
+/// sizeof(Vm) in ABI 2 (vm_struct_size(); VM_STRUCT_SIZE in the generated layout).
+pub const VM_SIZE: usize = 38400;
+const _: () = assert!(core::mem::size_of::<Vm>() == VM_SIZE);
 
 #[cfg(test)]
 mod tests {
-    // The Vm layout is a contract with the JS host (hardcoded offsets). These
-    // tests lock the offsets the host boundary depends on so a struct change can
-    // never silently drift. test/feature-map.json maps `types::tests::` to
-    // the registry feature emulator.types.layout.
+    // The Vm layout is a contract with the JS host, which takes every offset
+    // from the generated vm-layout.generated.mjs (layout_gen below keeps it
+    // current). These tests lock ABI 2's shape so a struct change is a
+    // deliberate ABI bump, never a silent drift. test/feature-map.json maps
+    // `types::tests::` to the registry feature emulator.types.layout.
     use super::*;
     use core::mem::{offset_of, size_of};
 
     #[test]
     fn vm_size_is_locked() {
-        assert_eq!(size_of::<Vm>(), 12680);
+        assert_eq!(VM_ABI_VERSION, 2, "a layout change needs an ABI bump (and this test updated)");
+        assert_eq!(size_of::<Vm>(), 38400);
     }
 
     #[test]
-    fn host_shared_offsets_are_stable() {
+    fn abi2_layout() {
+        // The CPU head is unchanged from ABI 1.
         assert_eq!(offset_of!(Vm, x), 0);
         assert_eq!(offset_of!(Vm, pc), 256);
         assert_eq!(offset_of!(Vm, status), 528);
-        assert_eq!(offset_of!(Vm, fs_request), 2216);
-        assert_eq!(offset_of!(Vm, cwd), 3680);
-        assert_eq!(offset_of!(Vm, ram_base), 3960);
-        // Also hardcoded by the host: fd table, brk/mmap frontier (fork
-        // snapshots), and the per-fd descriptor-flags word (FD_CLOEXEC).
-        assert_eq!(offset_of!(Vm, fd_table), 600);
         assert_eq!(offset_of!(Vm, brk_current), 568);
-        assert_eq!(offset_of!(Vm, mmap_next_addr), 3312);
+        // MAX_FDS (1024) fd slots right after the stack limit, then the FS blocks.
+        assert_eq!(offset_of!(Vm, fd_table), 592);
+        assert_eq!(offset_of!(Vm, fs_request), 592 + MAX_FDS * 24);
         assert_eq!(size_of::<FdEntry>(), 24);
         assert_eq!(offset_of!(FdEntry, flags), 16);
         assert_eq!(offset_of!(FdEntry, fd_flags), 20);
+        assert_eq!(size_of::<FsRequest>(), 40);
+        // A PATH_MAX cwd.
+        assert_eq!(size_of::<[u8; CWD_SIZE]>(), 4096);
+        assert_eq!(offset_of!(Vm, cwd), 25560);
+        assert_eq!(offset_of!(Vm, thread_area), 29692);
     }
 
     #[test]
@@ -258,12 +242,6 @@ mod tests {
         assert_eq!(offset_of!(Vm, x) + 2 * 8, 16);
     }
 
-    #[test]
-    fn fsrequest_path_buffers_are_256() {
-        // FsRequest.path @ +40 (256), path2 @ +296 (256) — node_modules paths.
-        assert_eq!(offset_of!(FsRequest, path), 40);
-        assert_eq!(offset_of!(FsRequest, path2), 296);
-    }
 }
 
 impl Vm {
@@ -286,12 +264,6 @@ impl Vm {
         self.fd_table[1].host_fd = 1;
         self.fd_table[2].fd_type = FD_TYPE_STDERR;
         self.fd_table[2].host_fd = 2;
-        self.fd_count = 3;
-
-        // Set up FD config entries (matching reference binary)
-        self.fd_configs[0].fd_type = FD_TYPE_STDIN;
-        self.fd_configs[1].fd_type = FD_TYPE_STDOUT;
-        self.fd_configs[2].fd_type = FD_TYPE_STDERR;
 
         // CWD = "/"
         self.cwd[0] = b'/';
@@ -343,10 +315,12 @@ mod layout_gen {
         js.push_str("/** The size of the Vm struct in bytes (`vm_struct_size()`). */\n");
         js.push_str(&format!("export const VM_STRUCT_SIZE = {};\n", size_of::<Vm>()));
         js.push_str("/** The number of guest fd slots in `VM.fd_table`. */\n");
-        js.push_str(&format!("export const MAX_FDS = {MAX_FDS};\n\n"));
+        js.push_str(&format!("export const MAX_FDS = {MAX_FDS};\n"));
+        js.push_str("/** Bytes of `VM.cwd`, the NUL-terminated working directory. */\n");
+        js.push_str(&format!("export const CWD_SIZE = {CWD_SIZE};\n\n"));
         js.push_str(&table("VM", "Byte offsets of the Vm struct's fields from the Vm pointer (`vm_create()`), and its `size`.", size_of::<Vm>(), fields!(Vm;
             x, pc, f, fcsr, status, exit_code, insn_budget, fault_pc, fault_addr,
-            brk_start, brk_current, pid, ppid, stack_limit, fd_table, fd_count, fd_configs,
+            brk_start, brk_current, pid, ppid, stack_limit, fd_table,
             fs_request, fs_response, mmap_next_addr, sig_mask, sig_pending,
             sigaltstack_sp, sigaltstack_size, sigaltstack_flags, tls_base, clear_child_tid,
             parent_vm, thread_count, pipe_read_fd, pipe_write_fd, eventfd_val, shared_efd,
@@ -357,7 +331,7 @@ mod layout_gen {
         js.push('\n');
         js.push_str(&table("FD_ENTRY", "Byte offsets within one `VM.fd_table` entry, and the entry `size`.", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, offset, flags, fd_flags)));
         js.push('\n');
-        js.push_str(&table("FS_REQUEST", "Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`.", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len, path, path2)));
+        js.push_str(&table("FS_REQUEST", "Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`.", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len)));
         js.push('\n');
         js.push_str(&table("FS_RESPONSE", "Byte offsets within the FS_PENDING response block, and its `size`.", size_of::<FsResponse>(), fields!(FsResponse; result, error, data_len)));
         js

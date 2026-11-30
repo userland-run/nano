@@ -12,7 +12,7 @@ import { runNode, registerNodertDelegate } from "@userland-run/nano/runners/node
 import { runWasm, registerWasmDelegate, inspectWasm } from "@userland-run/nano/runners/wasm";
 import { BoaRuntime, ScriptError } from "@userland-run/nano/boa";
 import type { Capabilities, KernelOptions, BusEvent } from "@userland-run/nano/kernel";
-import { VM, VM_ABI_VERSION, FS_REQUEST } from "@userland-run/nano/layout";
+import { VM, VM_ABI_VERSION, FS_REQUEST, CWD_SIZE } from "@userland-run/nano/layout";
 
 const kernel = new Kernel({ mounts: { "/": { backend: "mem" } } } satisfies KernelOptions);
 const vm: NanoVM = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(0), kernel });
@@ -36,8 +36,9 @@ const status: number = ST.REQUEST;
 const ev: BusEvent = { ev: "wake", token: 1 };
 const isErr = (e: unknown) => e instanceof KernelError || e instanceof ScriptError;
 const statusOffset: number = VM.status;
-const pathOffset: number = FS_REQUEST.path;
-const abi: 1 = VM_ABI_VERSION; // the generated layout pins the ABI as a literal type
+const bufLenOffset: number = FS_REQUEST.buf_len;
+const cwdBytes: number = CWD_SIZE;
+const abi: 2 = VM_ABI_VERSION; // the generated layout pins the ABI as a literal type
 
 void [MemFS, KernelVfs, ERRNO.ENOENT, PROTOCOL_MAJOR, registerNodertDelegate, registerWasmDelegate,
-  inspectWasm, text, firstType, r, nodeExit, wasmOut, boa, caps, status, ev, isErr, statusOffset, pathOffset, abi];
+  inspectWasm, text, firstType, r, nodeExit, wasmOut, boa, caps, status, ev, isErr, statusOffset, bufLenOffset, cwdBytes, abi];

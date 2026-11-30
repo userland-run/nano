@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 
 export const fsDispatch = {
   _processFsRequestInner() {
@@ -68,14 +68,9 @@ export const fsDispatch = {
       dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
     };
 
-    // Paths: the full (PATH_MAX) copies when the wasm exports them, else the
-    // legacy 256-byte FsRequest fields (+40 / +296).
-    const rawPath = X.vm_fs_path_ptr
-      ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap())
-      : this._readPathAt(reqPtr + FS_REQUEST.path, 256);
-    const rawPath2 = () => X.vm_fs_path2_ptr
-      ? this._readPathAt(X.vm_fs_path2_ptr(), X.vm_fs_path_cap())
-      : this._readPathAt(reqPtr + FS_REQUEST.path2, 256);
+    // The request's paths (PATH_MAX, NUL-terminated) in the wasm's path buffers.
+    const rawPath = this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap());
+    const rawPath2 = () => this._readPathAt(X.vm_fs_path2_ptr(), X.vm_fs_path_cap());
 
     // Path-taking *at() syscalls resolve relative paths against their dirfd
     // (the request's fd field); execve/chdir and the rest use the cwd.
@@ -184,8 +179,8 @@ export const fsDispatch = {
       if (!node.isDir) return done(-ERRNO.ENOTDIR);
       // Store the canonical (physical) path, like the kernel's getcwd().
       const canon = new TextEncoder().encode(memfs._pathOf(node));
-      if (canon.length >= 256) return done(-ERRNO.ENAMETOOLONG); // vm.cwd is 256 bytes
-      const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
+      if (canon.length >= CWD_SIZE) return done(-ERRNO.ENAMETOOLONG); // Vm.cwd holds CWD_SIZE bytes, NUL included
+      const cwd = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, CWD_SIZE);
       cwd.fill(0);
       cwd.set(canon);
       return done(0);

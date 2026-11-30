@@ -7,7 +7,7 @@
 // handshake. Shared by nanovm.mjs and its parts (fs-dispatch.mjs,
 // virtual-server.mjs).
 
-import { VM, FD_ENTRY, VM_STRUCT_SIZE as LAYOUT_STRUCT_SIZE, VM_ABI_VERSION } from "./vm-layout.generated.mjs";
+import { VM, FD_ENTRY, VM_STRUCT_SIZE as LAYOUT_STRUCT_SIZE, VM_ABI_VERSION, MAX_FDS as LAYOUT_MAX_FDS, CWD_SIZE as LAYOUT_CWD_SIZE } from "./vm-layout.generated.mjs";
 
 /** Byte offset of guest register x<n> in the Vm struct. */
 export const REG = (n) => VM.x + n * 8;
@@ -50,7 +50,8 @@ export const AT_EMPTY_PATH = 0x1000;
 // VM struct offsets
 export const FD_TABLE_OFF  = VM.fd_table;
 export const FD_ENTRY_SIZE = FD_ENTRY.size;
-export const MAX_FDS       = 64;
+export const MAX_FDS       = LAYOUT_MAX_FDS;  // guest fd slots (types.rs MAX_FDS)
+export const CWD_SIZE      = LAYOUT_CWD_SIZE; // bytes of Vm.cwd (types.rs CWD_SIZE)
 
 // Syscall-coverage ledger (test infrastructure). Under Node, with a `trace`
 // build and NANO_SYSCALL_LEDGER=<file>, every distinct syscall number a guest
@@ -88,14 +89,10 @@ export function checkAbi(X, memory) {
     if (!X.vm_version_ptr || !X.vm_version_len || !memory) return "?";
     try { return new TextDecoder().decode(new Uint8Array(memory.buffer, X.vm_version_ptr(), X.vm_version_len()).slice()); } catch { return "?"; }
   };
-  if (typeof X.vm_abi_version === "function") {
-    const abi = X.vm_abi_version();
-    if (abi !== VM_ABI_VERSION) {
-      throw new Error(`nano.wasm ${version()} speaks ABI ${abi}; this host speaks ABI ${VM_ABI_VERSION} — use matching nano.wasm and host versions`);
-    }
-  } else if (!warnedLegacyAbi) {
-    warnedLegacyAbi = true;
-    console.warn(`NanoVM: this nano.wasm predates the ABI handshake (host ABI ${VM_ABI_VERSION}); upgrade it`);
+  // A wasm without the handshake predates ABI 1, so its layout can't be ABI 2's.
+  const abi = typeof X.vm_abi_version === "function" ? X.vm_abi_version() : 0;
+  if (abi !== VM_ABI_VERSION) {
+    throw new Error(`nano.wasm ${version()} speaks ABI ${abi || "0 (no vm_abi_version)"}; this host speaks ABI ${VM_ABI_VERSION} — use matching nano.wasm and host versions`);
   }
   if (typeof X.vm_struct_size === "function" && X.vm_struct_size() !== VM_STRUCT_SIZE) {
     throw new Error(`nano.wasm has a ${X.vm_struct_size()}-byte Vm struct; this host expects ${VM_STRUCT_SIZE} — mismatched builds`);

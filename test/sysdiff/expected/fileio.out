@@ -80,3 +80,7 @@ read /dev/urandom: 16
 two reads differ: yes
 close: 0
 read closed: -EBADF
+200 opens, failures: none
+200th fd is above 64: yes
+chdir into a 320-byte path: 0
+getcwd returns the whole path: yes

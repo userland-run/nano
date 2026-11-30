@@ -153,5 +153,42 @@ int main(void) {
   sc1(NR_close, ur);
   T("close", sc1(NR_close, fd));
   T("read closed", sc3(NR_read, fd, buf, 1));
+
+  // Many fds: 200 opens all succeed (RLIMIT_NOFILE is 1024), the last fd number.
+  {
+    i64 last = -1, fails = 0;
+    for (int i = 0; i < 200; i++) {
+      i64 f = sc3(NR_openat, AT_FDCWD, "/dev/null", O_RDONLY);
+      if (f < 0) fails++; else last = f;
+    }
+    S("200 opens, failures", fails ? "some" : "none");
+    B("200th fd is above 64", last > 64);
+    for (i64 f = 3; f <= last; f++) sc1(NR_close, f);
+  }
+
+  // A cwd longer than 255 bytes: chdir into it, getcwd returns all of it.
+  {
+    static char path[400];
+    int n = 0;
+    for (const char *p = D; *p; p++) path[n++] = *p;
+    for (int level = 0; level < 6; level++) {
+      path[n++] = '/';
+      for (int k = 0; k < 50; k++) path[n++] = (char)('a' + level);
+      path[n] = 0;
+      sc3(NR_mkdirat, AT_FDCWD, path, 0755);
+    }
+    T("chdir into a 320-byte path", sc1(NR_chdir, path));
+    static char got[512];
+    i64 r = sc2(NR_getcwd, got, sizeof got);
+    int same = r > 0;
+    for (int k = 0; same && k <= n; k++) if (got[k] != path[k]) same = 0;
+    B("getcwd returns the whole path", same);
+    sc1(NR_chdir, "/");
+    for (int level = 5; level >= 0; level--) {
+      sc3(NR_unlinkat, AT_FDCWD, path, 0x200);
+      n -= 51;
+      path[n] = 0;
+    }
+  }
   return 0;
 }

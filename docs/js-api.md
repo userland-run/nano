@@ -441,13 +441,14 @@ Error thrown when a script throws or rejects.
 
 ### Values
 
+- `CWD_SIZE: 4096` — Bytes of `VM.cwd`, the NUL-terminated working directory.
 - `FD_ENTRY` — Byte offsets within one `VM.fd_table` entry, and the entry `size`.
 - `FS_REQUEST` — Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`.
 - `FS_RESPONSE: Readonly<{ size: 24; result: 0; error: 8; data_len: 16; }>` — Byte offsets within the FS_PENDING response block, and its `size`.
-- `MAX_FDS: 64` — The number of guest fd slots in `VM.fd_table`.
+- `MAX_FDS: 1024` — The number of guest fd slots in `VM.fd_table`.
 - `VM` — Byte offsets of the Vm struct's fields from the Vm pointer (`vm_create()`), and its `size`.
-- `VM_ABI_VERSION: 1` — The wasm ABI these offsets belong to: a `nano.wasm` whose `vm_abi_version()` differs has another layout.
-- `VM_STRUCT_SIZE: 12680` — The size of the Vm struct in bytes (`vm_struct_size()`).
+- `VM_ABI_VERSION: 2` — The wasm ABI these offsets belong to: a `nano.wasm` whose `vm_abi_version()` differs has another layout.
+- `VM_STRUCT_SIZE: 38400` — The size of the Vm struct in bytes (`vm_struct_size()`).
 
 ---
 

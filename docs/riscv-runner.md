@@ -79,24 +79,22 @@ These are compressed into a dense index for `match` dispatch. The WASM compiler 
 
 Both 32-bit (RV64IMAFDC) and 16-bit compressed (RVC) instructions are supported. The decoder checks the low 2 bits: `0b11` = 32-bit, otherwise 16-bit compressed.
 
-## VM Struct (12,680 bytes)
+## VM Struct (ABI 2, 38,400 bytes)
 
 The `Vm` struct is `#[repr(C)]` with compile-time size assertion. Key regions:
 
 | Offset | Size | Field |
 |--------|------|-------|
 | 0 | 560 | CPU state: `x[32]`, `pc`, `f[32]`, `fcsr`, status, exit_code, budget, fault info |
-| 560 | 40 | Memory: brk_start, brk_current, stack_limit |
-| 600 | 1536 | fd_table[64] (24 bytes each: fd_type, host_fd, offset, flags) |
-| 2216 | 552 | FsRequest (syscall_nr, fd, args, path[256], path2[256]) |
-| 2768 | 24 | FsResponse |
-| 2792 | 512 | mmap_entries[16] |
-| 3320 | 40 | Signal state |
-| 3360 | 16 | TLS (tls_base, clear_child_tid) |
-| 3376 | 64 | Thread/pipe/eventfd state |
-| 3680 | 256 | Current working directory |
-| 3936 | 36 | Run state (tid, ram_base, ram_size, heap_ptr) |
-| 3972 | 8708 | Thread area (16 slots x 544 bytes) |
+| 560 | 32 | brk_start, brk_current, pid, ppid, stack_limit |
+| 592 | 24576 | fd_table[1024] (24 bytes each: fd_type, host_fd, offset, flags, fd_flags) |
+| 25168 | 40 | FsRequest (syscall_nr, fd, args, buf); paths are at `vm_fs_path_ptr()` |
+| 25208 | 24 | FsResponse |
+| 25232 | 8 | mmap_next_addr |
+| 25240 | 320 | Signal state, TLS, thread bookkeeping, tty / termios |
+| 25560 | 4096 | Current working directory |
+| 29656 | 36 | Run state (tid, term_sig, run_status, ram_base, ram_size, heap_ptr) |
+| 29692 | 8708 | Thread area (16 slots x 544 bytes) |
 
 These offsets are shared between Rust and the JS host — both sides must agree on the layout.
 

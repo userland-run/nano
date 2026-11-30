@@ -17,7 +17,7 @@ import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
 import { randomFill } from "../runners/riscv/host/random.mjs";
 import { applyUtimens } from "../runners/riscv/host/utimens.mjs";
-import { VM, FD_ENTRY, FS_REQUEST } from "../runners/riscv/host/vm-layout.generated.mjs";
+import { VM, FD_ENTRY, FS_REQUEST, CWD_SIZE } from "../runners/riscv/host/vm-layout.generated.mjs";
 const REG = (n) => VM.x + n * 8;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -416,11 +416,11 @@ function releaseHost(dv, fdType, hostFd) {
   memfs.close(hostFd);
 }
 
-// Read CWD from VM struct (offset 3680, 256 bytes, null-terminated)
+// Read the cwd from the Vm struct (CWD_SIZE bytes, NUL-terminated)
 function readCwd() {
-  const cwdBytes = new Uint8Array(memory.buffer, vmPtr + VM.cwd, 256);
+  const cwdBytes = new Uint8Array(memory.buffer, vmPtr + VM.cwd, CWD_SIZE);
   let end = 0;
-  while (end < 256 && cwdBytes[end] !== 0) end++;
+  while (end < CWD_SIZE && cwdBytes[end] !== 0) end++;
   return new TextDecoder().decode(cwdBytes.subarray(0, end)) || "/";
 }
 
@@ -480,8 +480,8 @@ function processFsRequest() {
     let e = 0; while (e < cap && b[e] !== 0) e++;
     return e > 0 ? new TextDecoder().decode(b.slice(0, e)) : "";
   };
-  const rawPath = X.vm_fs_path_ptr ? readPath(X.vm_fs_path_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + FS_REQUEST.path, 256);
-  const rawPath2 = X.vm_fs_path2_ptr ? readPath(X.vm_fs_path2_ptr(), X.vm_fs_path_cap()) : readPath(reqPtr + FS_REQUEST.path2, 256);
+  const rawPath = readPath(X.vm_fs_path_ptr(), X.vm_fs_path_cap());
+  const rawPath2 = readPath(X.vm_fs_path2_ptr(), X.vm_fs_path_cap());
 
   // *at() syscalls resolve relative paths against their dirfd (the fd field).
   const atCall = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
@@ -560,8 +560,8 @@ function processFsRequest() {
       if (!node) { result = typeof path === "number" ? path : -2; break; }
       if (!node.isDir) { result = -20; break; }
       const canon = new TextEncoder().encode(memfs._pathOf(node));
-      if (canon.length >= 256) { result = -36; break; }
-      const cwd = new Uint8Array(memory.buffer, vmPtr + VM.cwd, 256);
+      if (canon.length >= CWD_SIZE) { result = -36; break; }
+      const cwd = new Uint8Array(memory.buffer, vmPtr + VM.cwd, CWD_SIZE);
       cwd.fill(0);
       cwd.set(canon);
       result = 0;

@@ -9,7 +9,7 @@
 import { checkElf } from "./elf-check.mjs";
 import { VM } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_STDIN, FD_TYPE_STDOUT, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_PIPE, O_APPEND, AT_FDCWD, FD_TABLE_OFF, STATUS_OK, STATUS_FAULT, VM_PID_OFF } from "./vm-constants.mjs";
+import { FD_TYPE_STDIN, FD_TYPE_STDOUT, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_PIPE, O_APPEND, AT_FDCWD, FD_TABLE_OFF, STATUS_OK, STATUS_FAULT, VM_PID_OFF, CWD_SIZE, MAX_FDS, FD_ENTRY_SIZE } from "./vm-constants.mjs";
 
 class ExecBridgeMethods {
   /** The signal that ended the guest (0 = a normal exit); older wasm lacks the export. */
@@ -299,12 +299,13 @@ class ExecBridgeMethods {
     // termios flags, incl. OPOST/ONLCR) belongs to the terminal, not the process
     // image, so it must survive the reset — otherwise the new program writes with
     // no output post-processing and every '\n' line-feeds without a carriage
-    // return (the classic "staircase"). Block [3632, 3680) = tty_enabled, ws_row,
-    // ws_col, c_iflag/oflag/cflag/lflag, c_cc[19], c_line (see src/types.rs).
+    // return (the classic "staircase"). The block from tty_enabled up to cwd holds
+    // tty_enabled, ws_row, ws_col, c_iflag/oflag/cflag/lflag, c_cc[19], c_line.
     const v = this._vmPtr;
-    const fdTable = new Uint8Array(this._memory.buffer, v + FD_TABLE_OFF, 64 * 24).slice();
-    const cwd = new Uint8Array(this._memory.buffer, v + VM.cwd, 256).slice();
-    const ttyState = new Uint8Array(this._memory.buffer, v + VM.tty_enabled, 48).slice();
+    const fdTable = new Uint8Array(this._memory.buffer, v + FD_TABLE_OFF, MAX_FDS * FD_ENTRY_SIZE).slice();
+    const cwd = new Uint8Array(this._memory.buffer, v + VM.cwd, CWD_SIZE).slice();
+    // The tty / termios block runs from tty_enabled up to cwd.
+    const ttyState = new Uint8Array(this._memory.buffer, v + VM.tty_enabled, VM.cwd - VM.tty_enabled).slice();
     const pids = new DataView(this._memory.buffer, v + VM_PID_OFF, 8);
     const pid = pids.getInt32(0, true), ppid = pids.getInt32(4, true);
 

@@ -12,7 +12,7 @@ release, and patch and minor releases never do.
 | Surface | Where it is defined | Its own version |
 |---|---|---|
 | JS host API | the package entry points (`@userland-run/nano`, `/kernel`, `/runners/node`, `/runners/wasm`, `/boa`, `/layout`) and their TypeScript declarations, listed in [js-api.md](js-api.md) | the package version |
-| wasm ABI | the imports and exports of `nano.wasm`, in the generated tables of [host-api.md](host-api.md), plus the struct layout in `runners/riscv/host/vm-layout.generated.mjs` | `vm_abi_version()` (currently 1) |
+| wasm ABI | the imports and exports of `nano.wasm`, in the generated tables of [host-api.md](host-api.md), plus the struct layout in `runners/riscv/host/vm-layout.generated.mjs` | `vm_abi_version()` (currently 2) |
 | Kernel bus IDL | the opcodes and argument shapes in `kernel/bus/opcodes.mjs` and `kernel/types.d.mts` | `PROTOCOL_MAJOR.PROTOCOL_MINOR` (currently 1.1) |
 | Syscall manifest | the `nano-syscalls.json` schema (`nano_version`, `source`, `supported`, `names`) | the package version |
 | Guest behavior | Linux userland semantics for the syscalls in the manifest | — |
@@ -79,7 +79,6 @@ Currently deprecated:
 |---|---|---|
 | `debug_status` export | `vm_status` | 0.4.0 |
 | `emscripten_date_now` import (the host still provides it for old wasm) | `host_now_ms` | 0.4.0 |
-| a `nano.wasm` without `vm_abi_version` (accepted with a warning) | a wasm with ABI 1 | 0.4.0 |
 
 ## Supported environments
 

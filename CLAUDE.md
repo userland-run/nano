@@ -102,22 +102,22 @@ The core design principle is a **single monolithic `exec()` function** with dens
 - `runners/riscv/src/syscall.rs` — Linux syscall dispatch (handles ~50 syscalls for BusyBox + Node.js)
 - `runners/riscv/src/mem.rs` — Guest memory access. Guest *instructions* (loads/stores/AMOs/fetch) go through `mem::ea_guest()`: page 0 (when the image leaves it unmapped) and anything past RAM map to an address beyond wasm's 2 GiB maximum, so the access traps and the host turns the trap into SIGSEGV. Syscall-side copies use `mem::ea()`: out-of-range → a static sink (they report EFAULT, never a signal). Either way a guest can never touch the Vm struct / Rust statics. Bulk ops are range-checked and mark self-modifying-code pages
 - `runners/riscv/src/elf.rs` — ELF loader (ET_EXEC at its vaddrs, ET_DYN at a load bias; a PT_INTERP interpreter via `vm_load_elf_interp` at the start of the mmap region, AT_BASE; stack with argv/envp/auxv)
-- `runners/riscv/src/types.rs` — VM struct layout (12680 bytes, `#[repr(C)]`, compile-time size assertion)
+- `runners/riscv/src/types.rs` — VM struct layout (ABI 2, 38400 bytes, `#[repr(C)]`, compile-time size assertion)
 - `runners/riscv/src/exports.rs` — WASM exports (vm_create, vm_step, vm_load_elf, debug_*, etc.)
 - `runners/riscv/src/alloc.rs` — Bump allocator for WASM linear memory
 - `runners/riscv/src/host.rs` — Host import declarations (console_write, debug_log, etc.)
 
-### VM Struct Layout (types.rs, 12680 bytes)
+### VM Struct Layout (types.rs, ABI 2, 38400 bytes)
 
-Key offsets (must stay in sync with JS host code):
+The host takes every offset from `vm-layout.generated.mjs`; these are for orientation:
 - `0..560` — CPU state (x[32], pc, f[32], fcsr, status, exit_code, budget, fault info)
-- `560..600` — brk/memory (brk_start, brk_current, stack_limit)
-- `600..2136` — fd_table[64] (24 bytes each: fd_type, host_fd, offset, flags, fd_flags=FD_CLOEXEC). For FILE/DIR fds the real offset + status flags live on the host's shared open-file description (`memfs.openFiles[host_fd]`), shared by dup/fork
-- `2216..2768` — FsRequest (552 bytes: syscall_nr, fd, args, path[256], path2[256]). path/path2 are legacy ≤255-byte copies; the full paths (PATH_MAX 4096, ENAMETOOLONG beyond) are at `vm_fs_path_ptr()` / `vm_fs_path2_ptr()`
-- `2768..2792` — FsResponse (24 bytes)
-- `2792..3312` — reserved (old unused mmap table); `3312` mmap_next_addr
-- `3680..3936` — cwd[256]
-- `3936..3972` — run state (tid, run_status, ram_base, ram_size, heap_ptr)
+- `560..592` — brk / process (brk_start, brk_current, pid, ppid, stack_limit)
+- `592..25168` — fd_table[MAX_FDS = 1024] (24 bytes each: fd_type, host_fd, offset, flags, fd_flags=FD_CLOEXEC). For FILE/DIR fds the real offset + status flags live on the host's shared open-file description (`memfs.openFiles[host_fd]`), shared by dup/fork
+- `25168..25208` — FsRequest (40 bytes: syscall_nr, fd, args, buf). The request's paths (PATH_MAX 4096, ENAMETOOLONG beyond) are at `vm_fs_path_ptr()` / `vm_fs_path2_ptr()`
+- `25208..25232` — FsResponse (24 bytes); `25232` mmap_next_addr
+- `25240..25560` — signals, TLS, thread bookkeeping, tty / termios
+- `25560..29656` — cwd[CWD_SIZE = 4096]
+- `29656..29692` — run state (tid, term_sig, run_status, ram_base, ram_size, heap_ptr), then the thread area
 
 ### FS_PENDING Protocol
 

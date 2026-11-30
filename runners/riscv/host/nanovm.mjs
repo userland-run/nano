@@ -390,9 +390,7 @@ class NanoVM {
     const syscallNr = dv.getInt32(reqPtr + FS_REQUEST.syscall_nr, true);
     const gfd = dv.getInt32(reqPtr + FS_REQUEST.fd, true);
     // Same path source + dirfd resolution as _processFsRequestInner.
-    const rawPath = X.vm_fs_path_ptr
-      ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap())
-      : this._readPathAt(reqPtr + FS_REQUEST.path, 256);
+    const rawPath = this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap());
     const atCall = syscallNr === SYS_OPENAT || syscallNr === SYS_NEWFSTATAT || syscallNr === SYS_STATX;
     let path = "";
     if (rawPath) {
@@ -1775,14 +1773,6 @@ class NanoVM {
     // fd_table[2] = stderr
     dv.setInt32(v + FD_TABLE_OFF + 2 * FD_ENTRY_SIZE, FD_TYPE_STDERR, true);
     dv.setInt32(v + FD_TABLE_OFF + 2 * FD_ENTRY_SIZE + 4, 2, true);
-
-    // fd_count = 3
-    dv.setInt32(v + VM.fd_count, 3, true);
-
-    // fd_configs (stdin/stdout/stderr)
-    dv.setInt32(v + VM.fd_configs, FD_TYPE_STDIN, true);
-    dv.setInt32(v + VM.fd_configs + FD_ENTRY.size, FD_TYPE_STDOUT, true);
-    dv.setInt32(v + VM.fd_configs + 2 * FD_ENTRY.size, FD_TYPE_STDERR, true);
 
     // cwd = "/"
     new Uint8Array(this._memory.buffer)[v + VM.cwd] = 0x2F;

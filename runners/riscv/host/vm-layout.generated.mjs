@@ -4,15 +4,17 @@
 // Do not edit; CI fails if it drifts from the Rust layout.
 
 /** The wasm ABI these offsets belong to: a `nano.wasm` whose `vm_abi_version()` differs has another layout. */
-export const VM_ABI_VERSION = 1;
+export const VM_ABI_VERSION = 2;
 /** The size of the Vm struct in bytes (`vm_struct_size()`). */
-export const VM_STRUCT_SIZE = 12680;
+export const VM_STRUCT_SIZE = 38400;
 /** The number of guest fd slots in `VM.fd_table`. */
-export const MAX_FDS = 64;
+export const MAX_FDS = 1024;
+/** Bytes of `VM.cwd`, the NUL-terminated working directory. */
+export const CWD_SIZE = 4096;
 
 /** Byte offsets of the Vm struct's fields from the Vm pointer (`vm_create()`), and its `size`. */
 export const VM = Object.freeze({
-  size: 12680,
+  size: 38400,
   x: 0,
   pc: 256,
   f: 264,
@@ -26,46 +28,44 @@ export const VM = Object.freeze({
   brk_current: 568,
   pid: 576,
   ppid: 580,
-  stack_limit: 592,
-  fd_table: 600,
-  fd_count: 2136,
-  fd_configs: 2144,
-  fs_request: 2216,
-  fs_response: 2768,
-  mmap_next_addr: 3312,
-  sig_mask: 3320,
-  sig_pending: 3328,
-  sigaltstack_sp: 3336,
-  sigaltstack_size: 3344,
-  sigaltstack_flags: 3352,
-  tls_base: 3360,
-  clear_child_tid: 3368,
-  parent_vm: 3376,
-  thread_count: 3380,
-  pipe_read_fd: 3384,
-  pipe_write_fd: 3388,
-  eventfd_val: 3392,
-  shared_efd: 3396,
-  thread_tids: 3440,
-  thread_ctids: 3504,
-  tty_enabled: 3632,
-  ws_row: 3634,
-  ws_col: 3636,
-  c_iflag: 3640,
-  c_oflag: 3644,
-  c_cflag: 3648,
-  c_lflag: 3652,
-  c_cc: 3656,
-  c_line: 3675,
-  cwd: 3680,
-  tid: 3936,
-  term_sig: 3944,
-  page0_unmapped: 3948,
-  run_status: 3952,
-  ram_base: 3960,
-  ram_size: 3964,
-  heap_ptr: 3968,
-  thread_area: 3972,
+  stack_limit: 584,
+  fd_table: 592,
+  fs_request: 25168,
+  fs_response: 25208,
+  mmap_next_addr: 25232,
+  sig_mask: 25240,
+  sig_pending: 25248,
+  sigaltstack_sp: 25256,
+  sigaltstack_size: 25264,
+  sigaltstack_flags: 25272,
+  tls_base: 25280,
+  clear_child_tid: 25288,
+  parent_vm: 25296,
+  thread_count: 25300,
+  pipe_read_fd: 25304,
+  pipe_write_fd: 25308,
+  eventfd_val: 25312,
+  shared_efd: 25316,
+  thread_tids: 25320,
+  thread_ctids: 25384,
+  tty_enabled: 25512,
+  ws_row: 25514,
+  ws_col: 25516,
+  c_iflag: 25520,
+  c_oflag: 25524,
+  c_cflag: 25528,
+  c_lflag: 25532,
+  c_cc: 25536,
+  c_line: 25555,
+  cwd: 25560,
+  tid: 29656,
+  term_sig: 29664,
+  page0_unmapped: 29668,
+  run_status: 29672,
+  ram_base: 29680,
+  ram_size: 29684,
+  heap_ptr: 29688,
+  thread_area: 29692,
 });
 
 /** Byte offsets within one `VM.fd_table` entry, and the entry `size`. */
@@ -80,7 +80,7 @@ export const FD_ENTRY = Object.freeze({
 
 /** Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`. */
 export const FS_REQUEST = Object.freeze({
-  size: 552,
+  size: 40,
   syscall_nr: 0,
   fd: 4,
   arg1: 8,
@@ -88,8 +88,6 @@ export const FS_REQUEST = Object.freeze({
   arg3: 24,
   buf_ptr: 32,
   buf_len: 36,
-  path: 40,
-  path2: 296,
 });
 
 /** Byte offsets within the FS_PENDING response block, and its `size`. */

@@ -2463,9 +2463,8 @@ pub unsafe fn fs_path2_ptr() -> u32 {
     core::ptr::addr_of!(FS_PATH2) as u32
 }
 
-/// Copy the guest path at `addr` into FS_PATH (or FS_PATH2 when `second`), plus
-/// a legacy ≤255-byte copy into fs_request.path/path2 for older hosts. A NULL
-/// pointer stages the empty path. Returns 0, or -ENAMETOOLONG / -EFAULT —
+/// Copy the guest path at `addr` into FS_PATH (or FS_PATH2 when `second`). A
+/// NULL pointer stages the empty path. Returns 0, or -ENAMETOOLONG / -EFAULT —
 /// never a silently truncated path.
 unsafe fn stage_path(vm: &mut Vm, addr: u64, second: bool) -> i64 {
     let full = if second {
@@ -2473,21 +2472,15 @@ unsafe fn stage_path(vm: &mut Vm, addr: u64, second: bool) -> i64 {
     } else {
         core::ptr::addr_of_mut!(FS_PATH) as *mut u8
     };
-    let legacy = if second { vm.fs_request.path2.as_mut_ptr() } else { vm.fs_request.path.as_mut_ptr() };
-    let n = if addr == 0 {
+    if addr == 0 {
         *full = 0;
-        0
-    } else {
-        let n = mem::copy_cstr(vm.ram_base, addr, full, PATH_CAP);
-        if n < 0 {
-            *legacy = 0;
-            return n;
-        }
-        n as usize
-    };
-    let m = if n < 255 { n } else { 255 };
-    core::ptr::copy_nonoverlapping(full, legacy, m);
-    *legacy.add(m) = 0;
+        return 0;
+    }
+    let n = mem::copy_cstr(vm.ram_base, addr, full, PATH_CAP);
+    if n < 0 {
+        *full = 0;
+        return n;
+    }
     0
 }
 
@@ -2543,7 +2536,7 @@ unsafe fn sys_fs_request_2paths(
 
 unsafe fn sys_getcwd(vm: &mut Vm, buf: u64, size: u32) -> i64 {
     let mut len = 0;
-    while len < 255 && vm.cwd[len] != 0 {
+    while len < CWD_SIZE - 1 && vm.cwd[len] != 0 {
         len += 1;
     }
     if len + 1 > size as usize {
@@ -2703,7 +2696,7 @@ unsafe fn sys_sigaltstack(vm: &mut Vm, ss: u64, old_ss: u64) -> i64 {
 // ============================================================
 // Cooperative threading (2-thread model)
 //
-// Thread context is saved in thread_area (6588 bytes at offset 3972).
+// Thread context is saved in Vm.thread_area (16 slots).
 // Layout per thread slot (544 bytes):
 //   0..255   x[32]     (256 bytes)
 //   256..263 pc        (8 bytes)

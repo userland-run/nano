@@ -9,13 +9,13 @@
 import { randomFill } from "./random.mjs";
 import { VM } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_CLOEXEC, O_CLOEXEC, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_CLOEXEC, O_CLOEXEC, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, CWD_SIZE } from "./vm-constants.mjs";
 
 class GuestIoMethods {
   _readCwd() {
-    const cwdBytes = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, 256);
+    const cwdBytes = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, CWD_SIZE);
     let end = 0;
-    while (end < 256 && cwdBytes[end] !== 0) end++;
+    while (end < CWD_SIZE && cwdBytes[end] !== 0) end++;
     return new TextDecoder().decode(cwdBytes.slice(0, end)) || "/";
   }
 
