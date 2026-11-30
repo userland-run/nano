@@ -18,6 +18,16 @@ F_GETFD pipe cloexec: 1
 write without reader: -EPIPE
 ppoll timeout zero, no fds: 0
 ppoll 2ms sleep: 0
+pselect6 empty pipe, zero timeout: 0
+  read set: 0x0
+pselect6 times out on an idle pipe: 0
+pselect6 readable + writable: 2
+  read bit: yes
+  write bit: yes
+pselect6 closed fd in a set: -EBADF
+pselect6 negative nfds: -EINVAL
+pselect6 as a 20 ms sleep: 0
+pselect6 blocks until a writer writes: 1
 ppoll blocks until a writer writes: 1
 ppoll blocked revents: 0x1
 ppoll times out on an empty pipe with a writer: 0

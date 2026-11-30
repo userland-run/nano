@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_PSELECT6, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -52,16 +52,16 @@ export const fsDispatch = {
       this._blockedOnTimer = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
       return;
     }
-    // A parked ppoll on pipes / sockets only (fd = -1: no terminal in the set):
+    // A parked ppoll / pselect6 on pipes / sockets only (fd = -1: no terminal in the set):
     // re-check every fd; while nothing is ready the process stays parked and
     // the others run (a pipe's writer is one of them).
-    if (X.vm_io_retry && syscallNr === SYS_PPOLL && gfd < 0) {
+    if (X.vm_io_retry && (syscallNr === SYS_PPOLL || syscallNr === SYS_PSELECT6) && gfd < 0) {
       X.vm_io_retry(this._vmPtr);
       if (vmStatus(X, this._vmPtr) === STATUS_FS_PENDING) this._parkCurrent();
       return;
     }
-    if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
-      const isStdin = syscallNr === SYS_PPOLL ||
+    if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL || syscallNr === SYS_PSELECT6)) {
+      const isStdin = syscallNr === SYS_PPOLL || syscallNr === SYS_PSELECT6 ||
         (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
       if (isStdin) {
         // A process in another instance than the terminal's owner gets the

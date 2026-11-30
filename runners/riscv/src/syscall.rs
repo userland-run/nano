@@ -112,6 +112,7 @@ const SYS_MADVISE: u64 = 233;
 const SYS_UTIMENSAT: u64 = 88;
 const SYS_CAPGET: u64 = 90;
 const SYS_PPOLL: u64 = 73;
+const SYS_PSELECT6: u64 = 72;
 const SYS_RENAMEAT2: u64 = 276;
 const SYS_STATX: u64 = 291;
 const SYS_TIMERFD_CREATE: u64 = 85;
@@ -1526,6 +1527,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         }
         SYS_PIPE2 => sys_pipe2(vm, a0, a1 as i32),
         SYS_PPOLL => sys_ppoll(vm, a0, a1 as u32, a2),
+        SYS_PSELECT6 => sys_pselect6(vm, a0 as i64, a1, a2, a3, a4),
 
         SYS_EPOLL_CREATE1 => sys_epoll_create1(vm, a0 as i32),
         SYS_EPOLL_CTL => sys_epoll_ctl(vm, a0 as i32, a1 as i32, a2 as i32, a3),
@@ -3998,6 +4000,97 @@ unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
     0
 }
 
+/// select's fd_sets: which fds in [0, nfds) are ready, into `out` (read, write,
+/// except bitmaps). Returns the count of set bits, or EBADF for a closed fd in
+/// a set. The sets in guest memory are left alone (written on completion).
+unsafe fn select_scan(vm: &Vm, nfds: usize, sets: [u64; 3], out: &mut [[u64; 16]; 3]) -> i64 {
+    let mut count = 0i64;
+    let mut fd = 0usize;
+    while fd < nfds {
+        let (w, bit) = (fd / 64, 1u64 << (fd % 64));
+        let mut want = [false; 3];
+        for k in 0..3 {
+            want[k] = sets[k] != 0 && mem::read_u64(vm.ram_base, sets[k] + (w as u64) * 8) & bit != 0;
+        }
+        if want.iter().any(|&b| b) {
+            if vm.fd_table[fd].fd_type == FD_TYPE_NONE {
+                return EBADF;
+            }
+            let r = fd_readiness(vm, fd as i32);
+            // Read: data, EOF / hangup or an error; batch stdin is at its end.
+            let readable = r & (EPOLLIN | POLLHUP as u32 | POLLERR as u32) != 0
+                || (vm.fd_table[fd].fd_type == FD_TYPE_STDIN && !crate::tty::interactive());
+            let ready = [readable, r & (EPOLLOUT | POLLERR as u32) != 0, false];
+            for k in 0..3 {
+                if want[k] && ready[k] {
+                    out[k][w] |= bit;
+                    count += 1;
+                }
+            }
+        }
+        fd += 1;
+    }
+    count
+}
+
+/// Finish a select: write the result sets over the caller's.
+unsafe fn select_finish(vm: &Vm, nfds: usize, sets: [u64; 3], out: &[[u64; 16]; 3]) {
+    let words = (nfds + 63) / 64;
+    for k in 0..3 {
+        if sets[k] != 0 {
+            for w in 0..words {
+                mem::write_u64(vm.ram_base, sets[k] + (w as u64) * 8, out[k][w]);
+            }
+        }
+    }
+}
+
+/// pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask): the poll
+/// readiness model on fd_sets. Blocks like ppoll (parks; the host retries).
+unsafe fn sys_pselect6(vm: &mut Vm, nfds: i64, rd: u64, wr: u64, ex: u64, timeout: u64) -> i64 {
+    if !(0..=1024).contains(&nfds) {
+        return EINVAL;
+    }
+    let n = nfds as usize;
+    let bytes = (((n + 63) / 64) * 8) as u64;
+    let sets = [rd, wr, ex];
+    if sets.iter().any(|&p| p != 0 && !mem::range_ok(p, bytes)) {
+        return EFAULT;
+    }
+    let mut until = f64::INFINITY;
+    if timeout != 0 {
+        if !mem::user_readable(timeout, 16) {
+            return EFAULT;
+        }
+        let sec = mem::read_i64(vm.ram_base, timeout);
+        let nsec = mem::read_i64(vm.ram_base, timeout + 8);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return EINVAL;
+        }
+        until = host::host_now_ms() + sec as f64 * 1000.0 + nsec as f64 / 1e6;
+    }
+    let mut out = [[0u64; 16]; 3];
+    let r = select_scan(vm, n, sets, &mut out);
+    if r != 0 || (timeout != 0 && until <= host::host_now_ms()) {
+        if r >= 0 {
+            select_finish(vm, n, sets, &out);
+        }
+        return r;
+    }
+    // Wait (as ppoll does): fd = 0 when the terminal is in the read set.
+    let stdin_wait = rd != 0 && n > 0 && vm.fd_table[0].fd_type == FD_TYPE_STDIN
+        && mem::read_u64(vm.ram_base, rd) & 1 != 0;
+    PPOLL_UNTIL_MS = until;
+    vm.fs_request.syscall_nr = SYS_PSELECT6 as i32;
+    vm.fs_request.fd = if stdin_wait { 0 } else { -1 };
+    vm.fs_request.buf_len = n as u32;
+    vm.fs_request.arg1 = rd as i64;
+    vm.fs_request.arg2 = wr as i64;
+    vm.fs_request.arg3 = ex as i64;
+    vm.status = STATUS_FS_PENDING;
+    0
+}
+
 /// Re-attempt a parked stdin read/ppoll against the tty ring. Returns 1 when the
 /// op completed (a0 + status already set), 0 while it must keep waiting. Called
 /// by the host (`vm_io_retry`) each loop iteration while status is FS_PENDING.
@@ -4087,6 +4180,22 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
             let r = crate::tty::try_read(vm, vm.fs_request.buf_ptr as u64, vm.fs_request.buf_len);
             if r == crate::tty::WAIT {
                 return 0;
+            }
+            vm.x[10] = r as u64;
+            vm.status = STATUS_OK;
+            1
+        }
+        // A parked pselect6: the sets again, then the deadline.
+        SYS_PSELECT6 => {
+            let n = vm.fs_request.buf_len as usize;
+            let sets = [vm.fs_request.arg1 as u64, vm.fs_request.arg2 as u64, vm.fs_request.arg3 as u64];
+            let mut out = [[0u64; 16]; 3];
+            let r = select_scan(vm, n, sets, &mut out);
+            if r == 0 && host::host_now_ms() < PPOLL_UNTIL_MS {
+                return 0;
+            }
+            if r >= 0 {
+                select_finish(vm, n, sets, &out);
             }
             vm.x[10] = r as u64;
             vm.status = STATUS_OK;

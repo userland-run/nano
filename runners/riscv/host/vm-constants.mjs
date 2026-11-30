@@ -144,6 +144,7 @@ export const SYS_FALLOCATE  = 47;
 export const SYS_MEMFD_CREATE = 279;
 export const SYS_CLOSE_RANGE = 436;
 export const SYS_MSYNC      = 227;
+export const SYS_PSELECT6   = 72;
 export const SYS_MUNMAP     = 215;
 export const SYS_MMAP       = 222;
 export const SYS_CLONE      = 220;

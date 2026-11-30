@@ -154,6 +154,7 @@ Timerfds integrate with ppoll/epoll — readiness compares `Date.now()` with the
 | 19 | eventfd2 | Per-fd counter with epoll integration |
 | 59 | pipe2 | Creates pipe pair. An empty pipe reads EOF once no writer is left, `EAGAIN` with O_NONBLOCK while one is; a write with no reader is `EPIPE` + SIGPIPE |
 | 73 | ppoll | Readiness of pipes, the terminal, files, sockets, eventfd and timerfd; blocks until an fd is ready, the timeout passes or a signal arrives (other processes run meanwhile); EINVAL / EFAULT for a bad timeout |
+| 72 | pselect6 | select on the same readiness model as ppoll (read: data, EOF, hangup; write: room or an error); blocks the same way; EBADF for a closed fd in a set, EINVAL for nfds outside 0..1024 or a bad timeout. The signal mask isn't applied |
 
 ### Sockets (internal)
 

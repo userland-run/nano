@@ -43,6 +43,44 @@ int main(void) {
   T("ppoll timeout zero, no fds", sc5(NR_ppoll, 0, 0, &zero, 0, 8));
   struct timespec shortw = {0, 2000000};
   T("ppoll 2ms sleep", sc5(NR_ppoll, 0, 0, &shortw, 0, 8));
+  // pselect6: the readiness of fd_sets.
+  {
+    int q[2];
+    sc2(NR_pipe2, q, 0);
+    u64 rs[16] = {0}, ws[16] = {0};
+    struct timespec z0 = {0, 0}, t20 = {0, 20000000};
+    rs[0] = 1ull << q[0];
+    T("pselect6 empty pipe, zero timeout", sc6(72, q[0] + 1, (i64)rs, 0, 0, (i64)&z0, 0));
+    H("  read set", rs[0]);
+    rs[0] = 1ull << q[0];
+    T("pselect6 times out on an idle pipe", sc6(72, q[0] + 1, (i64)rs, 0, 0, (i64)&t20, 0));
+    sc3(NR_write, q[1], "s", 1);
+    rs[0] = 1ull << q[0];
+    ws[0] = 1ull << q[1];
+    T("pselect6 readable + writable", sc6(72, q[1] + 1, (i64)rs, (i64)ws, 0, (i64)&z0, 0));
+    B("  read bit", rs[0] == 1ull << q[0]);
+    B("  write bit", ws[0] == 1ull << q[1]);
+    rs[0] = 1ull << 60;
+    T("pselect6 closed fd in a set", sc6(72, 61, (i64)rs, 0, 0, (i64)&z0, 0));
+    T("pselect6 negative nfds", sc6(72, -1, 0, 0, 0, (i64)&z0, 0));
+    T("pselect6 as a 20 ms sleep", sc6(72, 0, 0, 0, 0, (i64)&t20, 0));
+    char b;
+    sc3(NR_read, q[0], &b, 1);
+    // Blocks until a child writes.
+    i64 c = sc5(NR_clone, 17, 0, 0, 0, 0);
+    if (c == 0) {
+      struct timespec nap = {0, 30000000};
+      sc2(NR_nanosleep, &nap, 0);
+      sc3(NR_write, q[1], "w", 1);
+      sc1(NR_exit_group, 0);
+    }
+    rs[0] = 1ull << q[0];
+    T("pselect6 blocks until a writer writes", sc6(72, q[0] + 1, (i64)rs, 0, 0, 0, 0));
+    i32 st;
+    sc4(NR_wait4, c, &st, 0, 0);
+    sc1(NR_close, q[0]);
+    sc1(NR_close, q[1]);
+  }
   // ppoll blocks until an fd is ready: here the write end's other holder, a
   // child, writes after a short sleep (a timeout of 0 used to come back at once).
   {
