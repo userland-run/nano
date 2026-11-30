@@ -150,6 +150,37 @@ The concurrency suite runs in both modes (`test/run_tests.sh`), and the browser 
 parallel case on Chromium, Firefox and WebKit. It stays opt-in until it has soaked like Stage
 A did.
 
+## Stage C: threads on several cores (assessed 2026-11-30, deferred past 1.0)
+
+Stage C would run a process's threads (`clone` with `CLONE_VM`) on several cores at once:
+several instances executing concurrently on one memory. Stages A and B never run two
+instances on one memory at the same time, which is what makes them cheap. Stage C needs:
+- **Per-hart CPU state.** Threads now swap their contexts through the one Vm struct. Each
+  hart needs its own registers, budget, fault info and FS request / response block, and the
+  host dispatcher needs to know which hart a request came from.
+- **Per-hart statics.** The fault flag and sink, the LR/SC reservation, the syscall path
+  buffers, and the sleep and `sigwait` state need `#[thread_local]`. The build doesn't enable
+  TLS today: the module exports no `__wasm_init_tls` / `__tls_size`.
+- **A decoded-block cache safe under concurrent builds and self-modifying-code
+  invalidation**, or one cache per hart with cross-hart invalidation epochs.
+- **Atomics.** Guest AMOs and LR/SC on wasm atomics; they're plain read-modify-write now,
+  atomic only because one hart runs at a time.
+- **Locks.** A lock around the Rust-side process tables every hart's syscalls touch:
+  sockets, epoll, eventfd, timerfd, signal tables, mmap lists.
+- **Futexes** on `memory.atomic.wait32` / `notify` across Workers, with timeouts, BITSET
+  and REQUEUE.
+
+What it would buy: Node.js in the VM runs six threads (the main one, V8's platform workers,
+libuv), all cooperative today. Native Node on an allocation-heavy script is about 1.3-2×
+faster with those threads than with `--single-threaded` (concurrent GC), an upper bound for
+Node workloads; typical scripts gain less. BusyBox doesn't use threads.
+
+Decision, as the plan's gate allows: Stage C is a rewrite of the interpreter's state model,
+weeks of work with a high risk of data races, for at most ~1.3× on the main workload. 1.0
+ships Stages A (concurrent processes, the default) and B (parallel processes, opt-in), with
+threads cooperative within a process. Stage C is post-1.0 work, starting with TLS in the build
+and per-hart CPU state.
+
 ## The Stage B spike: processes in Workers (2026-11-30)
 
 Stage B runs the processes of Stage A (one wasm instance each, on its own shared
@@ -195,6 +226,5 @@ would be 2.6× in Node). Decisions for the implementation:
 - `host_pipe_state` (ppoll / epoll readiness) needs the main thread's pipe state
   synchronously from a Worker: a shared table the main thread updates on every pipe change.
 
-Stage B (instances in Workers) and Stage C (CLONE_VM threads as Workers sharing a memory,
-with real LR/SC reservations and futexes on `memory.atomic.wait`) follow Stage A, each gated
-the same way.
+Stage B (instances in Workers) followed Stage A, gated the same way. Stage C (CLONE_VM threads
+as Workers sharing a memory) was assessed and deferred past 1.0; see above.
