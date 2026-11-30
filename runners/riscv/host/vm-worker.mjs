@@ -89,6 +89,14 @@ ctx.onMessage(async (m) => {
     ctx.post({ attached: true });
     return;
   }
+  // Back in the pool: let go of the exited process's instance and memory, so
+  // they can be collected (an idle Worker would otherwise pin a whole Memory).
+  if (m.cmd === "detach") {
+    instance = null;
+    memory = null;
+    pipeStates = null;
+    return;
+  }
   if (m.cmd === "step") {
     out = [];
     ledger = [];

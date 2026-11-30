@@ -23,6 +23,8 @@ import { VM } from "./vm-layout.generated.mjs";
 import { STATUS_OK, STATUS_RUNNING, SC_LEDGER } from "./vm-constants.mjs";
 
 const PIPE_SLOTS = 4096;
+/** Idle Workers kept for the next fork; more are terminated. */
+const POOL_MAX = 4;
 /** The table's seqlock word, after the (id, state) pairs: odd while being rewritten. */
 const PIPE_SEQ = PIPE_SLOTS * 2;
 
@@ -121,10 +123,12 @@ class ParallelMethods {
     if (this._noWorkers) return;
     let w;
     try { w = this._takeWorker(); } catch (e) { this._parallelFailed(String(e?.message ?? e)); return; }
+    let timer;
     p.attaching = new Promise((resolve) => {
       w.pending.set("attach", resolve);
-      // A Worker that never answers (a module that never loads) must not hang the run.
-      const timer = setTimeout(() => {
+      // A Worker that never answers (a module that never loads) must not hang
+      // the run. Cleared on the answer: its closure reaches p, and so p's memory.
+      timer = setTimeout(() => {
         if (w.pending.delete("attach")) resolve({ attached: false, error: "the Worker didn't start within 30 s" });
       }, 30_000);
       timer.unref?.();
@@ -136,10 +140,14 @@ class ParallelMethods {
         resolve({ attached: false, error: String(e?.message ?? e) });
       }
     }).then((m) => {
+      clearTimeout(timer);
       w.handle.unref();
       p.attaching = null;
       if (m && m.attached === false) { w.handle.terminate(); this._parallelFailed(m.error); return; }
       p.worker = w;
+      // The process ended while its Worker was starting (yes | head: yes dies of
+      // SIGPIPE): hand the Worker back, or it would pin the process's memory.
+      if (!this._procs.includes(p)) this._releaseWorker(p);
     });
     return p.attaching;
   }
@@ -149,7 +157,11 @@ class ParallelMethods {
     const w = p.worker;
     p.worker = null;
     if (!w) return;
-    const back = () => { if (w.dead || this._noWorkers) w.handle.terminate(); else this._workerPool.push(w); };
+    const back = () => {
+      if (w.dead || this._noWorkers || this._workerPool.length >= POOL_MAX) { w.handle.terminate(); return; }
+      w.handle.postMessage({ cmd: "detach" });
+      this._workerPool.push(w);
+    };
     if (p.inflight) p.inflight.then(back); else back();
   }
 
