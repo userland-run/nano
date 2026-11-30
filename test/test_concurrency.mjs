@@ -112,6 +112,35 @@ await test("two background pipelines don't share a pipe (per-process pipe ids)",
 
 // A guard against a pathological slowdown, not a benchmark: 0.4 s on an M3,
 // 6.5 s under serialized fork. Coverage instrumentation (c8) is far slower.
+await test("without working Workers, processes run on the main thread (one warning, no hang)", async () => {
+  // A bundle without vm-worker.mjs, a CSP, or shared memory that can't be posted:
+  // the Worker can't be spawned, or the attach can't be sent.
+  const failures = {
+    spawn() { throw new Error("no Worker here"); },
+    post() {
+      return { handle: { postMessage() { throw new Error("DataCloneError"); }, ref() {}, unref() {}, terminate() {}, onMessage() {}, onError() {} }, pending: new Map() };
+    },
+  };
+  for (const [how, take] of Object.entries(failures)) {
+    const v = await NanoVM.create({ ramMB: 256, wasm: readFileSync(wasmPath), fork: "instances", parallel: true });
+    v.addFile("/bin/busybox", new Uint8Array(readFileSync(bbPath)), 0o755);
+    await v.run("busybox --install -s /bin", { maxSteps: 400_000_000 });
+    v._takeWorker = take;
+    const warned = [];
+    const warn = console.warn;
+    console.warn = (m) => warned.push(String(m));
+    try {
+      v.addFile("/tmp/c.sh", "seq 500 | (n=0; while read l; do n=$((n+1)); done; echo $n) | cat\n", 0o755);
+      const r = await Promise.race([v.run("sh /tmp/c.sh", { maxSteps: 8_000_000_000 }), new Promise((_, rej) => setTimeout(() => rej(new Error("hung")), 30000))]);
+      eq(r.stdout, "500\n", `${how}: output`);
+      eq(warned.filter((m) => /parallel processes unavailable/.test(m)).length, 1, `${how}: one warning`);
+    } finally {
+      console.warn = warn;
+      v.destroy();
+    }
+  }
+});
+
 await test("fork+exec is fast (50 x /bin/true)", async () => {
   const budget = process.env.NODE_V8_COVERAGE ? 30000 : 10000;
   const t0 = Date.now();

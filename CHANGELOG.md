@@ -10,6 +10,14 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Changed
+- Parallel processes are the default: forked processes run in Workers, on several cores
+  (`NanoVM.create({ parallel: false })` or `NANO_PARALLEL=0` turns it off). Four
+  CPU-bound background jobs run 4× faster; no shell workload measured more than 5%
+  slower. On a page that isn't cross-origin isolated, or if `vm-worker.mjs` can't be
+  loaded (a bundler that didn't emit it, a CSP), processes run on the main thread, with
+  one warning instead of a hang.
+
 ### Added
 - The VM sees the kernel's mounts. With `new Kernel({ mounts: { "/mnt": { backend: "mem" } } })`,
   the guest's `/mnt` is the same filesystem the other tiers see; before, the VM saw only the

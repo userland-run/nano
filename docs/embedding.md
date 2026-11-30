@@ -41,7 +41,10 @@ bare `nano.wasm` from the package, add a BusyBox ELF first:
 Every forked process is its own wasm instance, and processes run concurrently: `yes | head -1`
 terminates, and background jobs run beside the shell ([concurrency.md](concurrency.md)).
 `NanoVM.create({ fork: "serialized" })` runs one process at a time instead, with less memory.
-`NanoVM.create({ parallel: true })` runs forked processes in Workers, on several cores.
+Forked processes run in Workers, on several cores (`parallel: false` keeps them on the main
+thread). A bundler must emit `runners/riscv/host/vm-worker.mjs`, which the package loads with
+`new Worker(new URL("./vm-worker.mjs", import.meta.url), { type: "module" })`; if it can't be
+loaded, processes run on the main thread and NanoVM warns once.
 
 `run(command)` splits `command` on whitespace, with no shell quoting. For anything with
 quotes, pipes or redirections, write a script and run it:

@@ -90,6 +90,19 @@ step("every entry point imports under Node; NanoVM boots the packaged wasm", () 
     if (vm.readFileString("/tmp/x") !== "ok") throw new Error("VFS round trip");
     const syscalls = JSON.parse(readFileSync(fileURLToPath(import.meta.resolve("@userland-run/nano/wasm/nano-syscalls.json")), "utf8"));
     if (!Object.keys(syscalls).length) throw new Error("empty syscall manifest");
+    // A guest that forks (the syscall corpus's proc.elf): its children run in
+    // Workers loaded from the installed vm-worker.mjs. A missing worker entry
+    // would only show as the main-thread fallback's warning.
+    const warned = [];
+    const warn = console.warn;
+    console.warn = (m) => warned.push(String(m));
+    // run() executes /bin/busybox with the argv; proc.elf ignores its argv.
+    vm.addFile("/bin/busybox", new Uint8Array(readFileSync(${JSON.stringify(join(root, "test/sysdiff/bin/proc.elf"))})), 0o755);
+    const fr = await vm.run("forker", { maxSteps: 4_000_000_000 });
+    console.warn = warn;
+    if (fr.exitCode !== 0 || !fr.stdout.includes("group/session checks child exit: 0")) throw new Error("forking guest: " + JSON.stringify(fr).slice(0, 300));
+    if (warned.length) throw new Error("forking guest warned: " + warned.join("; "));
+    vm.destroy();
     // Real workloads from the installed files: catches a module, worker entry,
     // fixture or vendored bundle the "files" list forgot.
     const { Kernel, registerBuiltinServices } = await import("@userland-run/nano/kernel");

@@ -121,10 +121,10 @@ process to a few MiB.
   modes), and became the default in 0.5.0. Serialized fork stays available for
   memory-constrained hosts (`fork: "serialized"`).
 
-## Stage B: parallel processes (opt-in)
+## Stage B: parallel processes (the default since 0.8)
 
-`NanoVM.create({ parallel: true })` (or `NANO_PARALLEL=1`) runs forked processes in Workers,
-on several cores, as the spike below designed. `runners/riscv/host/vm-worker.mjs` drives
+Forked processes run in Workers, on several cores, as the spike below designed
+(`NanoVM.create({ parallel: false })` or `NANO_PARALLEL=0` turns it off). `runners/riscv/host/vm-worker.mjs` drives
 one process's `vm_step` slices on that process's shared memory, through its own instance;
 `parallel.mjs` dispatches them:
 - the process `run()` started stays on the main thread
@@ -133,12 +133,17 @@ one process's `vm_step` slices on that process's shared memory, through its own 
   a parked request to retry), and when every process is parked it wakes as soon as a slice
   finishes, not after a fixed tick
 - console output travels with each slice
-- `host_pipe_state` reads a table refreshed before each slice
+- `host_pipe_state` reads a table refreshed before each slice, under a seqlock (a slice in
+  another Worker may be reading it); a pipe the table doesn't list yet reads as open with
+  nothing buffered, and the main thread's live recheck decides
 - `kill` and a child's SIGCHLD to a running parent wait until no slice is in flight
   (`_quiesce`), since they write into another process's memory; nothing else does
 
 With a single process there are no Workers, and so no overhead. It's off while the in-wasm
-terminal grid is on, since `term_feed` runs on the main thread's instance.
+terminal grid is on, since `term_feed` runs on the main thread's instance, and on a page that
+isn't cross-origin isolated (shared memory can't be posted to a Worker there). If a Worker
+can't be spawned, attached or kept alive (a bundle without `vm-worker.mjs`, a CSP), the VM
+stops using new ones and runs those processes on the main thread, warning once.
 
 | (Node, M3 Max) | instances | parallel |
 |---|---:|---:|
@@ -146,9 +151,21 @@ terminal grid is on, since `term_feed` runs on the main thread's instance.
 | 4 CPU-bound background jobs | 8.5 s | 2.1 s |
 | `seq 60000 \| sed \| grep -v \| wc -l` | 4.9 s | 3.2 s |
 
-The concurrency suite runs in both modes (`test/run_tests.sh`), and the browser e2e runs a
-parallel case on Chromium, Firefox and WebKit. It stays opt-in until it has soaked like Stage
-A did.
+Rollout: opt-in in 0.7.0. The soak that made it the default (2026-11-30) was the full strict
+suite twice, the concurrency suite 10× and the terminal suite 5× under it, all clean. On
+typical shell work it is never more than 5% slower than one thread, and up to 4× faster:
+
+| (Node, M3 Max, median of 3) | instances | parallel |
+|---|---:|---:|
+| 4 CPU-bound background jobs | 9.1 s | 2.2 s |
+| `seq 2000 \| sort -r \| head -1` | 258 ms | 94 ms |
+| 100× `echo \| cat` (fork-heavy) | 2.06 s | 1.94 s |
+| a byte-at-a-time `while read` consumer | 5.89 s | 6.20 s |
+
+That soak also found a ppoll bug in every mode: a poll on a pipe returned 0 at once, so a
+`while read` loop stopped whenever it outran its writer. The concurrency suite runs with
+and without Workers (`NANO_PARALLEL=0`), and the browser e2e runs on Chromium, Firefox
+and WebKit.
 
 ## Stage C: threads on several cores (assessed 2026-11-30, deferred past 1.0)
 

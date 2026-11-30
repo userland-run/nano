@@ -78,9 +78,10 @@ class NanoVM {
    *   every process its own wasm instance, run concurrently (docs/concurrency.md); "serialized"
    *   runs a child to completion inside the parent's instance (less memory, no concurrency).
    *   Default: the NANO_FORK environment variable, else "instances"
-   * @param {boolean} [opts.parallel=false] - run forked processes in Workers, on several cores
-   *   (docs/concurrency.md, Stage B); the process run() starts stays on this thread. Default: the
-   *   NANO_PARALLEL=1 environment variable
+   * @param {boolean} [opts.parallel=true] - run forked processes in Workers, on several cores
+   *   (docs/concurrency.md, Stage B); the process run() starts stays on this thread. Needs a
+   *   cross-origin isolated page; if a Worker can't start (e.g. a bundle without vm-worker.mjs),
+   *   processes run on this thread, with one warning. Default: on, unless NANO_PARALLEL=0
    * @returns {Promise<NanoVM>}
    */
   static async create(opts = {}) {
@@ -161,7 +162,7 @@ class NanoVM {
     // mode). Concurrent processes (one wasm instance each) are the default since 0.5.0.
     const forkMode = opts.fork ?? globalThis.process?.env?.NANO_FORK;
     this._forkMode = forkMode === "serialized" ? "serialized" : "instances";
-    // `parallel` (or NANO_PARALLEL=1): forked processes run in Workers (Stage B).
+    // `parallel` (default on; NANO_PARALLEL=0 turns it off): forked processes run in Workers (Stage B).
     this._parallelSetup(opts);
     // Guest processes (Stage A): the root, plus forked instances. With
     // serialized fork this stays [root].

@@ -384,8 +384,8 @@ else
     # The same suite with serialized fork (the pre-0.5 default, still an option:
     # docs/concurrency.md), and the cases only concurrent processes can pass.
     run_suite "shipped host (fork: serialized)" env NANOVM_WASM="$WASM" NANO_FORK=serialized node "$SCRIPT_DIR/test_nanovm_host.mjs"
-    run_suite "concurrent processes (fork: instances)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_concurrency.mjs"
-    # The same cases with forked processes in Workers, on several cores (Stage B).
+    run_suite "concurrent processes (fork: instances)" env NANOVM_WASM="$WASM" NANO_PARALLEL=0 node "$SCRIPT_DIR/test_concurrency.mjs"
+    # The same cases with forked processes in Workers, on several cores (Stage B, the default).
     run_suite "parallel processes (Workers)" env NANOVM_WASM="$WASM" NANO_PARALLEL=1 node "$SCRIPT_DIR/test_concurrency.mjs"
     # The terminal as one device for every process (runners/riscv/host/tty-device.mjs).
     run_suite "terminal (tty)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_tty.mjs"

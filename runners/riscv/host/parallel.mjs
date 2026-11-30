@@ -32,9 +32,18 @@ class ParallelMethods {
     return !!this._parallel && this._forkMode === "instances" && !this._termEnabled;
   }
 
+  /**
+   * On by default (`parallel: false` or NANO_PARALLEL=0 turns it off) where it
+   * can work: shared memory that may be posted to a Worker (a cross-origin
+   * isolated page, or Node) and Workers. A Worker that can't be spawned or
+   * dies falls back to the main thread (_parallelFailed).
+   */
   _parallelSetup(opts) {
-    const flag = opts.parallel ?? globalThis.process?.env?.NANO_PARALLEL === "1";
-    this._parallel = !!flag && typeof SharedArrayBuffer === "function";
+    const env = globalThis.process?.env?.NANO_PARALLEL;
+    const flag = opts.parallel ?? (env === undefined || env === "" ? true : env !== "0");
+    const workers = typeof Worker === "function" || !!globalThis.process?.versions?.node;
+    this._parallel = !!flag && workers && globalThis.crossOriginIsolated !== false && typeof SharedArrayBuffer === "function";
+    this._noWorkers = false;
     this._workerPool = [];
     this._sliceId = 0;
     // (pipe id, state) pairs the Workers' host_pipe_state reads; refreshed
@@ -61,31 +70,77 @@ class ParallelMethods {
     Atomics.add(t, PIPE_SEQ, 1); // even: consistent
   }
 
+  /**
+   * Workers can't run here after all (one didn't spawn, attach or survive, e.g.
+   * a bundle without vm-worker.mjs, or a CSP): processes without a Worker run
+   * on the main thread from now on (those with one finish their slices). Said once.
+   */
+  _parallelFailed(reason) {
+    if (this._noWorkers) return;
+    this._noWorkers = true;
+    for (const w of this._workerPool.splice(0)) w.handle.terminate();
+    if (!this._warnedParallel) {
+      this._warnedParallel = true;
+      console.warn(`NanoVM: parallel processes unavailable (${reason}); running them on the main thread`);
+    }
+  }
+
   /** A Worker from the pool, or a new one. */
   _takeWorker() {
     const idle = this._workerPool.pop();
     if (idle) return idle;
     const handle = spawnWorker(new URL("./vm-worker.mjs", import.meta.url).href, {}, [],
       () => new Worker(new URL("./vm-worker.mjs", import.meta.url), { type: "module" }));
-    const w = { handle, pending: new Map() };
+    const w = { handle, pending: new Map(), dead: false };
     handle.onMessage((m) => {
       const key = m.attached ? "attach" : m.id;
       const resolve = w.pending.get(key);
       if (resolve) { w.pending.delete(key); resolve(m); }
     });
+    // A Worker that fails to load or dies: settle what waits on it (a slice
+    // ends as a trap in its process) and stop using Workers.
+    handle.onError((e) => {
+      w.dead = true;
+      const message = String(e?.message ?? e ?? "worker error");
+      for (const [key, resolve] of w.pending) {
+        resolve(key === "attach" ? { attached: false, error: message } : { id: key, out: [], ledger: [], trap: { name: "WorkerError", message } });
+      }
+      w.pending.clear();
+      this._parallelFailed(message);
+    });
     handle.unref();
     return w;
   }
 
-  /** Give process `p` a Worker with its own instance on p's memory. */
+  /**
+   * Give process `p` a Worker with its own instance on p's memory. Resolves
+   * either way: without a Worker (p.worker stays null) p runs on the main thread.
+   */
   async _attachWorker(p) {
     if (p.worker || p.attaching) return p.attaching;
-    const w = this._takeWorker();
+    if (this._noWorkers) return;
+    let w;
+    try { w = this._takeWorker(); } catch (e) { this._parallelFailed(String(e?.message ?? e)); return; }
     p.attaching = new Promise((resolve) => {
       w.pending.set("attach", resolve);
+      // A Worker that never answers (a module that never loads) must not hang the run.
+      const timer = setTimeout(() => {
+        if (w.pending.delete("attach")) resolve({ attached: false, error: "the Worker didn't start within 30 s" });
+      }, 30_000);
+      timer.unref?.();
       w.handle.ref();
-      w.handle.postMessage({ cmd: "attach", module: this._module, memory: p.memory, pipeStates: this._pipeStatesSab });
-    }).then(() => { w.handle.unref(); p.worker = w; p.attaching = null; });
+      try {
+        w.handle.postMessage({ cmd: "attach", module: this._module, memory: p.memory, pipeStates: this._pipeStatesSab });
+      } catch (e) { // e.g. shared memory can't be posted on this page
+        w.pending.delete("attach");
+        resolve({ attached: false, error: String(e?.message ?? e) });
+      }
+    }).then((m) => {
+      w.handle.unref();
+      p.attaching = null;
+      if (m && m.attached === false) { w.handle.terminate(); this._parallelFailed(m.error); return; }
+      p.worker = w;
+    });
     return p.attaching;
   }
 
@@ -94,7 +149,7 @@ class ParallelMethods {
     const w = p.worker;
     p.worker = null;
     if (!w) return;
-    const back = () => this._workerPool.push(w);
+    const back = () => { if (w.dead || this._noWorkers) w.handle.terminate(); else this._workerPool.push(w); };
     if (p.inflight) p.inflight.then(back); else back();
   }
 
@@ -136,6 +191,8 @@ class ParallelMethods {
     }
     if (p === this._rootProc) return this._localStep(p, budget);
     if (!p.worker) await this._attachWorker(p);
+    // No Worker after all (they failed): this process runs on the main thread.
+    if (!p.worker && !p.inflight && !p.slice) return this._localStep(p, budget);
     if (!p.inflight && !p.slice) this._dispatchSlice(p, budget);
     const res = p.slice ?? (await p.inflight);
     p.slice = null;
