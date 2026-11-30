@@ -103,6 +103,7 @@ class ExecBridgeMethods {
       if (typeof info.exitCode === "number") return info.exitCode;
       return info.signal === "SIGKILL" ? 137 : 143;
     } finally {
+      if (this._bridgeFeeds) for (const [id, feed] of this._bridgeFeeds) if (feed.pin === pin) this._bridgeFeeds.delete(id);
       this._bridgedPid = 0;
       if (this._bridgedStdin) { try { this._bridgedStdin.closeWrite(); } catch {} this._bridgedStdin = null; }
     }
@@ -112,16 +113,14 @@ class ExecBridgeMethods {
   _feedBridgedStdin(fe, pin) {
     const write = (b) => { if (b && b.length) pin.write(b); };
     if (fe.fd_type === FD_TYPE_PIPE) {
-      // Serialized fork: the pipe's writer already ran to completion, so its
-      // whole output is buffered — hand it over (consuming it, like a read).
-      const p = this._pipes && this._pipes.get(fe.host_fd);
-      if (p) {
-        for (let i = p.head; i < p.chunks.length; i++) {
-          const ch = p.chunks[i];
-          if (ch) write(i === p.head ? ch.subarray(p.headOff) : ch);
-        }
-        p.chunks = []; p.head = 0; p.headOff = 0; p.avail = 0;
-      }
+      // A guest pipe streams into the program: what's buffered now, then every
+      // later write to it (_pipeWrite → _drainFeed), and EOF once no process
+      // holds a write end (_checkBridgeFeeds). With serialized fork the writer
+      // has already finished, so that's all of it at once.
+      (this._bridgeFeeds ??= new Map()).set(fe.host_fd, { pin });
+      this._drainFeed(fe.host_fd);
+      this._checkBridgeFeeds();
+      return;
     } else if (fe.fd_type === FD_TYPE_FILE) {
       // `< file`: the rest of the file from the shared description's offset.
       const desc = this._desc(fe);
@@ -144,6 +143,29 @@ class ExecBridgeMethods {
       if (this._stdinInteractive && !this._stdinEof) { this._bridgedStdin = pin; return; }
     }
     pin.closeWrite();
+  }
+
+  /** Move a fed pipe's buffered bytes into its bridged program's stdin (consuming them, like a read). */
+  _drainFeed(id) {
+    const feed = this._bridgeFeeds && this._bridgeFeeds.get(id);
+    const p = feed && this._pipes && this._pipes.get(id);
+    if (!p) return;
+    for (let i = p.head; i < p.chunks.length; i++) {
+      const ch = p.chunks[i];
+      if (ch && ch.length) feed.pin.write(i === p.head ? ch.subarray(p.headOff) : ch);
+    }
+    p.chunks = []; p.head = 0; p.headOff = 0; p.avail = 0;
+  }
+
+  /** EOF a fed pipe's bridged stdin once no process holds a write end any more. */
+  _checkBridgeFeeds() {
+    if (!this._bridgeFeeds || !this._bridgeFeeds.size) return;
+    for (const [id, feed] of this._bridgeFeeds) {
+      if (this._pipeEnds(id, true) > 0) continue;
+      this._drainFeed(id);
+      try { feed.pin.closeWrite(); } catch {}
+      this._bridgeFeeds.delete(id);
+    }
   }
 
   /** Deliver bridged child output to guest fd `fd` (entry `fe`). */

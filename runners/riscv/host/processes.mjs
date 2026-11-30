@@ -77,9 +77,21 @@ class ProcessMethods {
   /** Round-robin: switch to the next process that isn't waiting for a vfork child. */
   _nextProc() {
     const n = this._procs.length;
+    // Parallel (Stage B): prefer a process the main thread can serve right
+    // now — a finished Worker slice, the root, or a parked request to retry —
+    // over one whose slice is still running.
+    if (this._parallelOn && this._parallelOn()) {
+      for (let k = 1; k <= n; k++) {
+        const p = this._procs[(this._rr + k) % n];
+        if (p.vforkChild || (p.inflight && !p.slice) || (p.bridged && p.bridgedCode === undefined)) continue;
+        this._rr = (this._rr + k) % n;
+        this._switchTo(p);
+        return;
+      }
+    }
     for (let k = 1; k <= n; k++) {
       const p = this._procs[(this._rr + k) % n];
-      if (p.vforkChild) continue;
+      if (p.vforkChild || (p.bridged && p.bridgedCode === undefined)) continue;
       this._rr = (this._rr + k) % n;
       this._switchTo(p);
       return;
@@ -228,6 +240,8 @@ class ProcessMethods {
     const p = this._pipeGet(id);
     p.chunks.push(new Uint8Array(this._memory.buffer, srcPhys, count).slice());
     p.avail += count;
+    // A pipe feeding a bridged foreign-tier program: straight through.
+    if (this._bridgeFeeds && this._bridgeFeeds.has(id)) this._drainFeed(id);
     return count;
   }
 

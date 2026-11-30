@@ -210,6 +210,44 @@ function stdinEchoModule(prefix = "WASI:") {
 }
 
 /**
+ * stdinCat: copy stdin to stdout until a read returns 0 (EOF), like `cat`, so a
+ * test can tell a stdin that streams from one cut off after its first chunk.
+ */
+function stdinCatModule() {
+  const iovOff = 0, nreadOff = 8, nwrittenOff = 12, bufOff = 64;
+  const BLOCK = 0x02, LOOP = 0x03, VOID = 0x40, BR = 0x0c, BR_IF = 0x0d, END = 0x0b, I32_EQZ = 0x45;
+  const setIov = (buf, lenExpr) => [
+    I32_CONST, ...sleb(iovOff), I32_CONST, ...sleb(buf), I32_STORE, 0x02, 0x00,
+    I32_CONST, ...sleb(iovOff + 4), ...lenExpr, I32_STORE, 0x02, 0x00,
+  ];
+  return buildModule({
+    types: [
+      { params: [I32, I32, I32, I32], results: [I32] }, // 0: fd_write / fd_read
+      { params: [], results: [] },                       // 1: _start
+    ],
+    imports: [
+      { module: "wasi_snapshot_preview1", name: "fd_write", type: 0 }, // func 0
+      { module: "wasi_snapshot_preview1", name: "fd_read", type: 0 },  // func 1
+    ],
+    funcs: [{ type: 1, body: [
+      BLOCK, VOID, LOOP, VOID,
+      // read up to 256 bytes of stdin
+      ...setIov(bufOff, [I32_CONST, ...sleb(256)]),
+      I32_CONST, 0x00, I32_CONST, ...sleb(iovOff), I32_CONST, 0x01, I32_CONST, ...sleb(nreadOff), CALL, ...uleb(1), DROP,
+      // nothing read: EOF, leave the block
+      I32_CONST, ...sleb(nreadOff), I32_LOAD, 0x02, 0x00, I32_EQZ, BR_IF, 0x01,
+      // write what was read, then read again
+      ...setIov(bufOff, [I32_CONST, ...sleb(nreadOff), I32_LOAD, 0x02, 0x00]),
+      I32_CONST, 0x01, I32_CONST, ...sleb(iovOff), I32_CONST, 0x01, I32_CONST, ...sleb(nwrittenOff), CALL, ...uleb(0), DROP,
+      BR, 0x00,
+      END, END,
+    ] }],
+    memory: { min: 1 },
+    exports: [{ name: "memory", kind: KIND_MEM, index: 0 }, { name: "_start", kind: KIND_FUNC, index: 2 }],
+  });
+}
+
+/**
  * counterReactor: a wasip1 REACTOR (no _start; pure compute, no WASI imports)
  * that keeps STATE in memory. Exports `increment()` — mem[0] += 1; return it —
  * and `add(a,b)`. A WARM service instantiates this ONCE and reuses it, so
@@ -319,4 +357,4 @@ function envDumpModule() {
   });
 }
 
-export { helloModule, exitModule, readFileModule, threadsModule, stdinEchoModule, counterReactorModule, envDumpModule, buildModule };
+export { helloModule, exitModule, readFileModule, threadsModule, stdinEchoModule, stdinCatModule, counterReactorModule, envDumpModule, buildModule };

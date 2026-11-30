@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-UEL
+// Copyright (C) 2026 And The Next GmbH - https://userland.run
+// Part of NanoVM; dual-licensed - see LICENSE.md.
+//
+// NanoVM's parallel processes (WS-4 Stage B, `NanoVM.create({ parallel: true })`,
+// docs/concurrency.md): forked processes run their vm_step slices in Workers,
+// on several cores. Workers execute, the main thread serves: every process's
+// memory is shared, so a Worker drives it through its own instance while the
+// main thread keeps its instance for the dispatcher, and handles each slice's
+// outcome (FS_PENDING, exit, signals) when the slice returns. All host state
+// stays on the main thread. The root process (the one run() started) always
+// runs on the main thread. Mixed into NanoVM.prototype by nanovm.mjs.
+//
+// Consistency: a process in a Worker can only add fd references mid-slice (a
+// Rust-side dup); dropping one goes through the host, which ends its slice
+// first, so reading its fd table live never yields a false zero (pipe EOF,
+// a released description). What can't overlap a running slice is writing
+// into that process's memory: delivering a signal to it, or SIGCHLD to a
+// running parent. Those wait for the in-flight slices (_quiesce).
+
+import { spawnWorker } from "../../../kernel/platform.mjs";
+import { VM } from "./vm-layout.generated.mjs";
+import { STATUS_OK, STATUS_RUNNING, SC_LEDGER } from "./vm-constants.mjs";
+
+const PIPE_SLOTS = 4096;
+
+class ParallelMethods {
+  /** Whether this VM runs forked processes in Workers. */
+  _parallelOn() {
+    return !!this._parallel && this._forkMode === "instances" && !this._termEnabled;
+  }
+
+  _parallelSetup(opts) {
+    const flag = opts.parallel ?? globalThis.process?.env?.NANO_PARALLEL === "1";
+    this._parallel = !!flag && typeof SharedArrayBuffer === "function";
+    this._workerPool = [];
+    this._sliceId = 0;
+    // (pipe id, state) pairs the Workers' host_pipe_state reads; refreshed
+    // before each slice is dispatched.
+    this._pipeStatesSab = this._parallel ? new SharedArrayBuffer(PIPE_SLOTS * 8) : null;
+    this._pipeStates = this._pipeStatesSab ? new Int32Array(this._pipeStatesSab) : null;
+  }
+
+  _refreshPipeStates() {
+    const t = this._pipeStates;
+    if (!t) return;
+    t.fill(0);
+    if (!this._pipes) return;
+    for (const id of this._pipes.keys()) {
+      for (let k = 0, i = (id * 2654435761) >>> 0; k < PIPE_SLOTS; k++, i++) {
+        const s = i % PIPE_SLOTS;
+        if (t[s * 2] === 0) { t[s * 2 + 1] = this._pipeState(id) | 0; Atomics.store(t, s * 2, id); break; }
+      }
+    }
+  }
+
+  /** A Worker from the pool, or a new one. */
+  _takeWorker() {
+    const idle = this._workerPool.pop();
+    if (idle) return idle;
+    const handle = spawnWorker(new URL("./vm-worker.mjs", import.meta.url).href, {}, [],
+      () => new Worker(new URL("./vm-worker.mjs", import.meta.url), { type: "module" }));
+    const w = { handle, pending: new Map() };
+    handle.onMessage((m) => {
+      const key = m.attached ? "attach" : m.id;
+      const resolve = w.pending.get(key);
+      if (resolve) { w.pending.delete(key); resolve(m); }
+    });
+    handle.unref();
+    return w;
+  }
+
+  /** Give process `p` a Worker with its own instance on p's memory. */
+  async _attachWorker(p) {
+    if (p.worker || p.attaching) return p.attaching;
+    const w = this._takeWorker();
+    p.attaching = new Promise((resolve) => {
+      w.pending.set("attach", resolve);
+      w.handle.ref();
+      w.handle.postMessage({ cmd: "attach", module: this._module, memory: p.memory, pipeStates: this._pipeStatesSab });
+    }).then(() => { w.handle.unref(); p.worker = w; p.attaching = null; });
+    return p.attaching;
+  }
+
+  /** Return an exited process's Worker to the pool, once it's idle. */
+  _releaseWorker(p) {
+    const w = p.worker;
+    p.worker = null;
+    if (!w) return;
+    const back = () => this._workerPool.push(w);
+    if (p.inflight) p.inflight.then(back); else back();
+  }
+
+  /** Start one vm_step slice of `p` in its Worker. */
+  _dispatchSlice(p, budget) {
+    if (p.inflight || !p.worker) return;
+    this._refreshPipeStates();
+    const id = ++this._sliceId;
+    const w = p.worker;
+    w.handle.ref();
+    p.inflight = new Promise((resolve) => {
+      w.pending.set(id, resolve);
+      w.handle.postMessage({ cmd: "step", id, vmPtr: this._vmPtr, budget });
+    }).then((res) => {
+      w.handle.unref();
+      p.inflight = null;
+      p.slice = res;
+      return res;
+    });
+  }
+
+  /** Whether `q` can run a slice now: not parked, not waiting for the host. */
+  _runnable(q) {
+    if (q.parked || q.inflight || q.slice || q.bridged) return false;
+    const st = new DataView(q.memory.buffer).getInt32(this._vmPtr + VM.status, true);
+    return st === STATUS_OK || st === STATUS_RUNNING;
+  }
+
+  /**
+   * Run (or finish) one slice of the current process `p` with the others
+   * running in parallel: every other runnable forked process gets a slice in
+   * its Worker first. Returns the slice's trap, if any ({ name, message }).
+   */
+  async _parallelStep(p, budget) {
+    for (const q of this._procs) {
+      if (q === p || q === this._rootProc) continue;
+      if (!q.worker) { if (!q.attaching && this._runnable(q)) this._attachWorker(q); continue; }
+      if (this._runnable(q)) this._dispatchSlice(q, budget);
+    }
+    if (p === this._rootProc) return this._localStep(p, budget);
+    if (!p.worker) await this._attachWorker(p);
+    if (!p.inflight && !p.slice) this._dispatchSlice(p, budget);
+    const res = p.slice ?? (await p.inflight);
+    p.slice = null;
+    this._applySliceOutput(res);
+    return res.trap;
+  }
+
+  /** One slice of the current process on the main thread. */
+  _localStep(_p, budget) {
+    try {
+      this._exports.vm_step(this._vmPtr, budget);
+      return null;
+    } catch (e) {
+      return { name: e?.constructor?.name ?? "Error", message: String(e?.message ?? e), error: e };
+    }
+  }
+
+  /** A slice's console output and syscall-ledger events, in the order the guest produced them. */
+  _applySliceOutput(res) {
+    for (const [fd, bytes] of res.out ?? []) {
+      if (this._onStdoutBytes) this._onStdoutBytes(fd, bytes);
+      const text = new TextDecoder().decode(bytes);
+      this._stdout += text;
+      if (this._onStdout) this._onStdout(text);
+    }
+    if (res.ledger?.length && SC_LEDGER) for (const nr of res.ledger) SC_LEDGER(nr);
+  }
+
+  /** Idle with every process parked: until a Worker slice finishes, or 1 ms (timers, host events). */
+  _idleWait() {
+    const busy = (this._procs || []).map((q) => q.inflight).filter(Boolean);
+    const tick = new Promise((r) => setTimeout(r, 1));
+    return busy.length ? Promise.race([tick, ...busy]) : tick;
+  }
+
+  /** Wait until no forked process has a slice in flight (before writing into another process's memory). */
+  async _quiesce() {
+    for (;;) {
+      const busy = (this._procs || []).map((q) => q.inflight).filter(Boolean);
+      if (!busy.length) return;
+      await Promise.all(busy);
+    }
+  }
+
+  /** Terminate every Worker (NanoVM.destroy). */
+  _parallelShutdown() {
+    for (const q of this._procs || []) if (q.worker) { q.worker.handle.terminate(); q.worker = null; }
+    for (const w of this._workerPool || []) w.handle.terminate();
+    this._workerPool = [];
+  }
+}
+
+export const parallelMethods = ParallelMethods.prototype;

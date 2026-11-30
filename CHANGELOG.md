@@ -10,7 +10,19 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Added
+- Parallel processes (Stage B), opt-in: with `NanoVM.create({ parallel: true })` or
+  `NANO_PARALLEL=1`, forked processes run in Workers, on several cores. Four CPU-bound
+  background jobs run 4× faster and a CPU-heavy pipeline 1.5× faster. The process `run()`
+  started stays on the main thread, and so does every piece of host state.
+  docs/concurrency.md describes the design and the spike that gated it.
+
 ### Fixed
+- A guest command that execs a foreign-tier program (a wasm app) with a pipe as stdin got
+  only what was buffered when it started. `(echo a; sleep 1; echo b) | app` gave the app
+  "a" alone. The pipe now streams into the program until the last writer closes, and the
+  run loop keeps serving the other processes while the program runs. The loop used to block
+  on it, so a writer that hadn't finished never could.
 - Concurrent processes could share a pipe: each forked instance started with a copy of its
   parent's pipe-id counter, so two subshells that each created a pipe got the same id and
   shared one host buffer. For example `(seq 2000 | wc -l) & (seq 3000 | wc -l) & wait`

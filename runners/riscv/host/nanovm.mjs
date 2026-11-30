@@ -23,6 +23,7 @@ import { processMethods } from "./processes.mjs";
 import { guestIoMethods } from "./guest-io.mjs";
 import { execBridgeMethods } from "./exec-bridge.mjs";
 import { netDeviceMethods } from "./net-device.mjs";
+import { parallelMethods } from "./parallel.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
 
@@ -75,6 +76,9 @@ class NanoVM {
    *   every process its own wasm instance, run concurrently (docs/concurrency.md); "serialized"
    *   runs a child to completion inside the parent's instance (less memory, no concurrency).
    *   Default: the NANO_FORK environment variable, else "instances"
+   * @param {boolean} [opts.parallel=false] - run forked processes in Workers, on several cores
+   *   (docs/concurrency.md, Stage B); the process run() starts stays on this thread. Default: the
+   *   NANO_PARALLEL=1 environment variable
    * @returns {Promise<NanoVM>}
    */
   static async create(opts = {}) {
@@ -164,6 +168,8 @@ class NanoVM {
     // mode). Concurrent processes (one wasm instance each) are the default since 0.5.0.
     const forkMode = opts.fork ?? globalThis.process?.env?.NANO_FORK;
     this._forkMode = forkMode === "serialized" ? "serialized" : "instances";
+    // `parallel` (or NANO_PARALLEL=1): forked processes run in Workers (Stage B).
+    this._parallelSetup(opts);
     // Guest processes (Stage A): the root, plus forked instances. With
     // serialized fork this stays [root].
     this._rootProc = { pid: 0, ppid: 0, exports: this._exports, memory: this._memory, parked: false, vforkChild: 0 };
@@ -985,6 +991,7 @@ class NanoVM {
 
   /** Release the VM: exits its kernel process and drops the wasm instance. */
   destroy() {
+    this._parallelShutdown();
     if (this._kernel && this._process) {
       this._kernel.proc.exit(this._process.pid, 0);
     }
@@ -1421,14 +1428,33 @@ class NanoVM {
       }
       // Several guest processes (fork: "instances"): one budget slice each, in turn.
       if (this._procs.length > 1) this._nextProc();
+      this._checkBridgeFeeds();
+      const bp = this._cur;
+      if (bp.bridged) {
+        if (bp.bridgedCode === undefined) {
+          // Nothing else to run: wait for the bridged program (or a tick).
+          iter--;
+          await Promise.race([bp.bridged, new Promise((r) => setTimeout(r, 1))]);
+          continue;
+        }
+        this._exitGuest(bp.bridgedCode);
+        bp.bridged = null;
+        bp.bridgedCode = undefined;
+      }
       const X = this._exports;
-      try {
-        X.vm_step(this._vmPtr, BUDGET);
-      } catch (e) {
-        // A guest load/store/fetch outside its address space (page 0, or past
-        // RAM) traps by design (mem::ea_guest): the guest process gets SIGSEGV
-        // — default action, it terminates; a forked child's parent resumes.
-        if (!isGuestFault(e)) {
+      // With `parallel`, the other forked processes run their slices in Workers
+      // meanwhile (parallel.mjs); this one's slice is awaited.
+      const trap = this._procs.length > 1 && this._parallelOn()
+        ? await this._parallelStep(this._cur, BUDGET)
+        : this._localStep(this._cur, BUDGET);
+      if (this._runId !== myRunId) return { exitCode: -1, stdout: this._stdout, cancelled: true };
+      if (trap) {
+        // A guest access outside its address space no longer traps (it's a
+        // precise SIGSEGV, mem.rs); a trap that looks like one still ends the
+        // process with SIGSEGV, as before.
+        const e = trap.error ?? Object.assign(new Error(trap.message), { name: trap.name });
+        const looksLikeFault = isGuestFault(e) || (trap.name === "RuntimeError" && /out of bounds/i.test(trap.message));
+        if (!looksLikeFault) {
           console.error("[nanovm] vm_step threw:", e);
           return { exitCode: -1, stdout: this._stdout };
         }
@@ -1443,6 +1469,9 @@ class NanoVM {
 
       if (status === STATUS_FAULT && this._cur !== this._rootProc && !this._forkStack.length) {
         // A forked instance exiting (fork: "instances"): a zombie for its parent.
+        // Its SIGCHLD goes into the parent's memory: no slice may be running.
+        if (this._parallelOn()) await this._quiesce();
+        this._releaseWorker(this._cur);
         this._procExit();
         continue;
       }
@@ -1480,6 +1509,7 @@ class NanoVM {
         // Real process exit: close its descriptors (frees MemFS open-file
         // descriptions + pipe buffers instead of leaking them across runs).
         // Forked instances still running are dropped with it.
+        if (this._parallelOn()) { await this._quiesce(); for (const q of this._procs) if (q !== this._rootProc) this._releaseWorker(q); }
         this._procs = [this._rootProc];
         this._closeFds(new DataView(this._memory.buffer), false);
         // A fatal signal (SIGILL, SIGTRAP, a default-action kill) reports as a
@@ -1494,6 +1524,11 @@ class NanoVM {
         // Catalog lazy demand-fetch: materialize a registered lazy file before
         // servicing the request that first touches it. No-op when empty.
         if (this._lazyFiles.size !== 0) await this._maybeMaterializeLazy();
+        // kill / tkill / tgkill write into another process's memory: no slice may be running.
+        if (this._parallelOn() && this._procs.length > 1) {
+          const nr = new DataView(this._memory.buffer).getInt32(X.vm_fs_request_ptr(this._vmPtr) + FS_REQUEST.syscall_nr, true);
+          if (nr === 129 || nr === 130 || nr === 131) await this._quiesce();
+        }
         this._processFsRequest();
         // fork: "instances" — the child instance is created here (async).
         if (this._pendingFork) {
@@ -1511,7 +1546,9 @@ class NanoVM {
           iter--;
           if (++this._idleParks >= this._procs.length) {
             this._idleParks = 0;
-            await new Promise((r) => setTimeout(r, 1));
+            // With Workers running, a finished slice may be what unblocks us:
+            // wake on it instead of a fixed millisecond.
+            await (this._parallelOn() ? this._idleWait() : new Promise((r) => setTimeout(r, 1)));
           }
           continue;
         }
@@ -1535,8 +1572,15 @@ class NanoVM {
           const job = this._pendingExec;
           this._pendingExec = null;
           const dvx = new DataView(this._memory.buffer);
-          const code = await this._runBridgedExec(job, [0, 1, 2].map((fd) => this._fdRead(dvx, fd)));
-          this._exitGuest(code);
+          const run = this._runBridgedExec(job, [0, 1, 2].map((fd) => this._fdRead(dvx, fd)));
+          if (this._procs.length > 1) {
+            // Other processes keep running meanwhile (one may be feeding its
+            // stdin); this one sits out until the program exits.
+            const bp = this._cur;
+            bp.bridged = run.then((code) => { bp.bridgedCode = code; });
+          } else {
+            this._exitGuest(await run);
+          }
         }
         iter--; // FS operations don't consume execution budget
         if (this._blockedOnStdin) {
@@ -1546,7 +1590,7 @@ class NanoVM {
         } else if (this._blockedOnTimer) {
           // A guest sleep / timerfd wait: yield to the host for a tick.
           this._blockedOnTimer = false;
-          await new Promise((r) => setTimeout(r, 1));
+          await (this._parallelOn() && this._procs.length > 1 ? this._idleWait() : new Promise((r) => setTimeout(r, 1)));
         } else if (this._blockedOnSocket) {
           // A blocking socket read with nothing buffered yet: wait for an
           // injected connection's next request bytes (or a short fallback).
@@ -1924,7 +1968,7 @@ class NanoVM {
 
 // NanoVM's private machinery, by area, in its own modules (each method's `this`
 // is the VM). Descriptors, not Object.assign, so getters stay getters.
-for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods]) {
+for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods]) {
   const d = Object.getOwnPropertyDescriptors(methods);
   delete d.constructor;
   Object.defineProperties(NanoVM.prototype, d);

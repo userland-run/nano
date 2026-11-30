@@ -97,6 +97,18 @@ try {
     return r.exitCode === 0 && /^y\nstarted\ndone\n\s*542\n$/.test(r.stdout) || JSON.stringify(r.stdout);
   });
 
+  // Stage B: forked processes in Workers (new Worker(new URL("./vm-worker.mjs", …))).
+  await test("parallel processes (Workers): concurrent pipelines, yes | head", page, async () => {
+    const { NanoVM } = await import("/runners/riscv/host/nanovm.mjs");
+    const [wasm, bb] = await Promise.all(["/wasm/nano.wasm", "/runners/riscv/images/busybox"].map((u) => fetch(u).then((r) => r.arrayBuffer())));
+    const vm = await NanoVM.create({ ramMB: 256, wasm: new Uint8Array(wasm), parallel: true });
+    vm.addFile("/bin/busybox", new Uint8Array(bb), 0o755);
+    vm.addFile("/tmp/w.sh", "(busybox seq 1 2000 | busybox wc -l > /tmp/a) & (busybox seq 1 3000 | busybox wc -l > /tmp/b) & wait\nbusybox cat /tmp/a /tmp/b\nyes | busybox head -1\n");
+    const r = await vm.run("busybox sh /tmp/w.sh", { maxSteps: 4_000_000_000 });
+    vm.destroy();
+    return r.exitCode === 0 && /^\s*2000\n\s*3000\ny\n$/.test(r.stdout) || JSON.stringify(r.stdout);
+  });
+
   await test("guest crash reports a signal, the VM stays usable", page, async () => {
     const vm = self.__vm;
     vm.addFile("/tmp/c.sh", "kill -SEGV $$\n");

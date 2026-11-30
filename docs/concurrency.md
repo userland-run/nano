@@ -121,6 +121,35 @@ process to a few MiB.
   modes), and became the default in 0.5.0. Serialized fork stays available for
   memory-constrained hosts (`fork: "serialized"`).
 
+## Stage B: parallel processes (opt-in)
+
+`NanoVM.create({ parallel: true })` (or `NANO_PARALLEL=1`) runs forked processes in Workers,
+on several cores, as the spike below designed. `runners/riscv/host/vm-worker.mjs` drives
+one process's `vm_step` slices on that process's shared memory, through its own instance;
+`parallel.mjs` dispatches them:
+- the process `run()` started stays on the main thread
+- every other runnable process gets a slice in a pooled Worker
+- the main thread serves whichever process is ready first (a finished slice, the root, or
+  a parked request to retry), and when every process is parked it wakes as soon as a slice
+  finishes, not after a fixed tick
+- console output travels with each slice
+- `host_pipe_state` reads a table refreshed before each slice
+- `kill` and a child's SIGCHLD to a running parent wait until no slice is in flight
+  (`_quiesce`), since they write into another process's memory; nothing else does
+
+With a single process there are no Workers, and so no overhead. It's off while the in-wasm
+terminal grid is on, since `term_feed` runs on the main thread's instance.
+
+| (Node, M3 Max) | instances | parallel |
+|---|---:|---:|
+| 2 CPU-bound background jobs | 6.1 s | 2.1 s |
+| 4 CPU-bound background jobs | 8.5 s | 2.1 s |
+| `seq 60000 \| sed \| grep -v \| wc -l` | 4.9 s | 3.2 s |
+
+The concurrency suite runs in both modes (`test/run_tests.sh`), and the browser e2e runs a
+parallel case on Chromium, Firefox and WebKit. It stays opt-in until it has soaked like Stage
+A did.
+
 ## The Stage B spike: processes in Workers (2026-11-30)
 
 Stage B runs the processes of Stage A (one wasm instance each, on its own shared

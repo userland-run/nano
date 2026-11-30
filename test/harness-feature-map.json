@@ -373,6 +373,17 @@
       "busybox.shell.ash",
       "emulator.net.bind-listen-accept",
       "emulator.syscall.getrandom"
+    ],
+    "parallel processes (Workers)": [
+      "emulator.process.fork",
+      "emulator.process.execve",
+      "emulator.ipc.pipe",
+      "busybox.shell.ash"
+    ],
+    "browser: parallel processes (Workers)": [
+      "emulator.process.fork",
+      "emulator.ipc.pipe",
+      "busybox.shell.ash"
     ]
   },
   "unmapped": {

@@ -43,6 +43,9 @@ function spawnWorker(entryUrl, workerData, transfer = [], browserWorker = null) 
       // The worker thread ended (Node only; a browser Worker has no such event).
       onExit: (fn) => w.on("exit", fn),
       terminate: () => w.terminate(),
+      // Whether an idle worker keeps the Node process alive (no-ops in a browser).
+      ref: () => w.ref(),
+      unref: () => w.unref(),
     };
   }
   // `browserWorker` is the caller's literal `new Worker(new URL("…", import.meta.url),
@@ -56,6 +59,8 @@ function spawnWorker(entryUrl, workerData, transfer = [], browserWorker = null) 
     onError: (fn) => w.addEventListener("error", fn),
     onExit: () => {},
     terminate: () => w.terminate(),
+    ref: () => {},
+    unref: () => {},
   };
 }
 

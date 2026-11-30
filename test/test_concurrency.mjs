@@ -75,8 +75,13 @@ await test("a child's exit status reaches wait (sh -c 'exit 3')", async () => {
 });
 
 await test("kill reaches a running child; wait reports 128+SIGTERM", async () => {
+  // ash prints "Terminated" when the child dies while it's in `wait` (Linux,
+  // parallel); when the child is scheduled first and dies before the wait,
+  // ash has already reaped it and prints only the status. Both are legal.
   const { out } = await sh("sleep 5 & p=$!; kill $p; wait $p; echo rc=$?", 20000);
-  eq(out.trim(), "rc=143", "status");
+  const lines = out.trim().split("\n");
+  eq(lines.at(-1), "rc=143", "status");
+  if (lines.length > 1) eq(lines.slice(0, -1).join("|"), "Terminated", "job message");
 });
 
 await test("writer and reader interleave ((echo a; sleep; echo b) | cat)", async () => {
