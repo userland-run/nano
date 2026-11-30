@@ -380,9 +380,9 @@ elif [ "$BB_STATE" != "ok" ]; then
     skip "shipped host" "runners/riscv/images/busybox $BB_STATE"
 else
     run_suite "shipped host" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_nanovm_host.mjs"
-    # The same suite with every fork as a new wasm instance (WS-4 Stage A,
+    # The same suite with serialized fork (the pre-0.5 default, still an option:
     # docs/concurrency.md), and the cases only concurrent processes can pass.
-    run_suite "shipped host (fork: instances)" env NANOVM_WASM="$WASM" NANO_FORK=instances node "$SCRIPT_DIR/test_nanovm_host.mjs"
+    run_suite "shipped host (fork: serialized)" env NANOVM_WASM="$WASM" NANO_FORK=serialized node "$SCRIPT_DIR/test_nanovm_host.mjs"
     run_suite "concurrent processes (fork: instances)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_concurrency.mjs"
     # Dynamically linked programs: Alpine's musl userland (test/alpine/fetch.sh).
     run_suite "Alpine (dynamic musl)" node "$SCRIPT_DIR/test_alpine.mjs"

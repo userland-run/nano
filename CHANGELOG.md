@@ -31,9 +31,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   `tools/gen-js-api.mjs`: every export of every entry point, and every public member of
   the exported classes. CI checks that it's current and that nothing exported is
   undocumented. Plumbing the runners share is tagged `@internal`.
-- Concurrent guest processes, opt-in: with `NanoVM.create({ fork: "instances" })` (or
-  `NANO_FORK=instances`), every fork is a new wasm instance and a scheduler runs them in
-  turn.
+- Concurrent guest processes (the default, see Changed): every fork is a new wasm instance
+  and a scheduler runs them in turn.
   - Pipes are bounded (64 KiB) and block; `wait4` waits for a running child; signals
     interrupt a blocked call.
   - `yes | head -1` terminates, and fork+exec is about 17× faster.
@@ -104,6 +103,9 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   spawner's capabilities (narrowed by any it requests).
 
 ### Changed
+- Concurrent guest processes are the default: every fork is a new wasm instance (Stage A).
+  `NanoVM.create({ fork: "serialized" })` or `NANO_FORK=serialized` keeps the one-at-a-time
+  model, which uses less memory. The full strict suite passes in both modes.
 - `runners/riscv/host/nanovm.mjs` is split: its private machinery moved to `processes.mjs`,
   `exec-bridge.mjs`, `guest-io.mjs` and `net-device.mjs`, mixed into `NanoVM.prototype` like
   `fs-dispatch.mjs` (2,951 → 1,939 lines). The public API is unchanged; `cwd()` now declares

@@ -336,18 +336,6 @@
     "nodert SIGKILL across tiers": [
       "kernel.proc.signals"
     ],
-    "shipped host (fork: instances)": [
-      "emulator.process.fork",
-      "emulator.process.execve",
-      "emulator.ipc.pipe",
-      "emulator.syscall.mmap",
-      "emulator.syscall.munmap",
-      "emulator.syscall.dup",
-      "emulator.syscall.fcntl",
-      "busybox.shell.ash",
-      "emulator.net.bind-listen-accept",
-      "emulator.syscall.getrandom"
-    ],
     "concurrent processes (fork: instances)": [
       "emulator.process.fork",
       "emulator.process.execve",
@@ -373,6 +361,18 @@
     "nodert outbound": [
       "nodert.http",
       "nodert.net"
+    ],
+    "shipped host (fork: serialized)": [
+      "emulator.process.fork",
+      "emulator.process.execve",
+      "emulator.ipc.pipe",
+      "emulator.syscall.mmap",
+      "emulator.syscall.munmap",
+      "emulator.syscall.dup",
+      "emulator.syscall.fcntl",
+      "busybox.shell.ash",
+      "emulator.net.bind-listen-accept",
+      "emulator.syscall.getrandom"
     ]
   },
   "unmapped": {

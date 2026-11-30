@@ -189,7 +189,7 @@ await test("fork → execve(other image at the parent's resume pc) → parent re
   // Serialized fork only: it hooks _forkSnapshot, and the hazard (a child's
   // decoded blocks left in the parent's instance) can't occur when the child
   // is its own instance (fork: "instances").
-  if (vm._forkMode === "instances") return;
+  if (vm._forkMode !== "serialized") return;
   // The child execs an image whose code lives at the exact pc the parent
   // resumes at after clone(). Decoded blocks are keyed by address, so unless
   // the block cache is dropped when the parent is restored, the parent would

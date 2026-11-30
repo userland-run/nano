@@ -38,10 +38,9 @@ In a browser, pass the URL instead: `NanoVM.create({ wasm: "/nano.busybox.wasm" 
 bare `nano.wasm` from the package, add a BusyBox ELF first:
 `vm.addFile("/bin/busybox", bytes, 0o755)`.
 
-Pipelines run one stage at a time by default (serialized fork). With
-`NanoVM.create({ fork: "instances" })`, every forked process is its own wasm instance and they
-run concurrently: `yes | head -1` terminates, and background jobs run beside the shell
-([concurrency.md](concurrency.md)).
+Every forked process is its own wasm instance, and processes run concurrently: `yes | head -1`
+terminates, and background jobs run beside the shell ([concurrency.md](concurrency.md)).
+`NanoVM.create({ fork: "serialized" })` runs one process at a time instead, with less memory.
 
 `run(command)` splits `command` on whitespace, with no shell quoting. For anything with
 quotes, pipes or redirections, write a script and run it:

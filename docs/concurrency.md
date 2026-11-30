@@ -1,13 +1,14 @@
 # Concurrency (WS-4): design and spike results
 
-Status: Stage A is implemented as an opt-in, `NanoVM.create({ fork: "instances" })` (or
-`NANO_FORK=instances`). The default is still one guest process at a time ("serialized
-fork"). This page records the measurements that gate the change, the design, and what the
+Status: Stage A is the default since 0.5.0: every forked process is its own wasm instance,
+and they run concurrently. `NanoVM.create({ fork: "serialized" })` (or
+`NANO_FORK=serialized`) keeps the old model, one guest process at a time, which needs less
+memory. This page records the measurements that gated the change, the design, and what the
 implementation does today.
 
-## Stage A today (opt-in)
+## Stage A today
 
-| | serialized (default) | `fork: "instances"` |
+| | `fork: "serialized"` | instances (default) |
 |---|---|---|
 | `yes \| head -1` | never terminates | 0.3 s, prints `y` |
 | fork+exec ×50 (`/bin/true` in a loop) | 6.5 s | 0.4 s |
@@ -116,9 +117,9 @@ process to a few MiB.
   shared by parent and child (a forking server) would diverge. Sockets move to a host-side
   owner shared by every process, or are pinned to the instance that created them with I/O
   forwarded. This is the part of Stage A with the most design risk.
-- **Rollout.** The mode is opt-in (`NanoVM.create({ fork: "instances" })`) until the suite
-  passes under it, then it becomes the default. Serialized fork stays available for
-  memory-constrained hosts.
+- **Rollout.** The mode was opt-in until the full suite passed under it (81/81 in both
+  modes), and became the default in 0.5.0. Serialized fork stays available for
+  memory-constrained hosts (`fork: "serialized"`).
 
 Stage B (instances in Workers) and Stage C (CLONE_VM threads as Workers sharing a memory,
 with real LR/SC reservations and futexes on `memory.atomic.wait`) follow Stage A, each gated

@@ -71,10 +71,10 @@ class NanoVM {
    * @param {string} [opts.nodeUrl] - URL to a node ELF (if not bundled)
    * @param {string|ArrayBuffer|Uint8Array} [opts.boaWasm] - boa.wasm for the scripting layer (lazy)
    * @param {import("../../../kernel/kernel.mjs").Kernel} [opts.kernel] - share an existing Kernel (else a private one)
-   * @param {"serialized"|"instances"} [opts.fork="serialized"] - how fork works: "serialized" runs
-   *   a child to completion inside the parent's instance; "instances" makes every process its own
-   *   wasm instance, run concurrently (docs/concurrency.md). Default: the NANO_FORK environment
-   *   variable, else "serialized"
+   * @param {"instances"|"serialized"} [opts.fork="instances"] - how fork works: "instances" makes
+   *   every process its own wasm instance, run concurrently (docs/concurrency.md); "serialized"
+   *   runs a child to completion inside the parent's instance (less memory, no concurrency).
+   *   Default: the NANO_FORK environment variable, else "instances"
    * @returns {Promise<NanoVM>}
    */
   static async create(opts = {}) {
@@ -160,9 +160,10 @@ class NanoVM {
     const instance = await WebAssembly.instantiate(this._module, imports);
     this._exports = instance.exports;
     checkAbi(this._exports, this._memory);
-    // `fork` option, else NANO_FORK in the environment (lets a test suite run in either mode).
+    // `fork` option, else NANO_FORK in the environment (lets a test suite run in either
+    // mode). Concurrent processes (one wasm instance each) are the default since 0.5.0.
     const forkMode = opts.fork ?? globalThis.process?.env?.NANO_FORK;
-    this._forkMode = forkMode === "instances" ? "instances" : "serialized";
+    this._forkMode = forkMode === "serialized" ? "serialized" : "instances";
     // Guest processes (Stage A): the root, plus forked instances. With
     // serialized fork this stays [root].
     this._rootProc = { pid: 0, ppid: 0, exports: this._exports, memory: this._memory, parked: false, vforkChild: 0 };
