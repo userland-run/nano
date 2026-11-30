@@ -18,6 +18,11 @@ F_GETFD pipe cloexec: 1
 write without reader: -EPIPE
 ppoll timeout zero, no fds: 0
 ppoll 2ms sleep: 0
+ppoll blocks until a writer writes: 1
+ppoll blocked revents: 0x1
+ppoll times out on an empty pipe with a writer: 0
+ppoll negative nsec: -EINVAL
+ppoll timeout pointer unmapped: -EFAULT
 eventfd2: 3
 eventfd write: 8
 eventfd read: 8

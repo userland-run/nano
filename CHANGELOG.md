@@ -39,6 +39,13 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - The terminal grid showed only the current process's output.
   - An exec dropped typed-ahead input.
   - The window size and SIGWINCH reached one process.
+- `poll` on pipes waits. With nothing ready it returned 0 at once, even with no timeout,
+  so a `while read` loop over a pipe ended early whenever it outran its writer:
+  `(echo a; sleep 1; echo b) | while read l; ...` saw only `a`. Parallel processes hit
+  it all the time. It now blocks until an fd is ready, the timeout passes or a signal
+  arrives, while the other processes run.
+- Parallel processes: the pipe-state table Workers read is rewritten under a seqlock,
+  and a pipe it doesn't list yet reads as open, not as "no writer left" (EOF).
 - ^C echoes as `^C`, as on Linux; the shell starts the new line. Before, it was
   followed by a blank line.
 - Kernel VFS: each mount has its own `st_dev`. Inode numbers are per mount, so two files

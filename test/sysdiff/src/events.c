@@ -43,6 +43,34 @@ int main(void) {
   T("ppoll timeout zero, no fds", sc5(NR_ppoll, 0, 0, &zero, 0, 8));
   struct timespec shortw = {0, 2000000};
   T("ppoll 2ms sleep", sc5(NR_ppoll, 0, 0, &shortw, 0, 8));
+  // ppoll blocks until an fd is ready: here the write end's other holder, a
+  // child, writes after a short sleep (a timeout of 0 used to come back at once).
+  {
+    int q[2];
+    sc2(NR_pipe2, q, 0);
+    i64 c = sc5(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (c == 0) {
+      struct { i64 sec, nsec; } nap = { 0, 30000000 };
+      sc2(NR_nanosleep, &nap, 0);
+      sc3(NR_write, q[1], "w", 1);
+      sc1(NR_exit_group, 0);
+    }
+    struct pollfd wp = { q[0], POLLIN, 0 };
+    T("ppoll blocks until a writer writes", sc5(NR_ppoll, &wp, 1, 0, 0, 8));
+    H("ppoll blocked revents", (u16)wp.revents);
+    char b;
+    sc3(NR_read, q[0], &b, 1);
+    struct { i64 sec, nsec; } tmo = { 0, 20000000 };
+    wp.revents = 0;
+    T("ppoll times out on an empty pipe with a writer", sc5(NR_ppoll, &wp, 1, &tmo, 0, 8));
+    struct { i64 sec, nsec; } badts = { 0, -1 };
+    T("ppoll negative nsec", sc5(NR_ppoll, &wp, 1, &badts, 0, 8));
+    T("ppoll timeout pointer unmapped", sc5(NR_ppoll, &wp, 1, 8, 0, 8));
+    i32 st;
+    sc4(NR_wait4, c, &st, 0, 0);
+    sc1(NR_close, q[0]);
+    sc1(NR_close, q[1]);
+  }
 
   // eventfd: counter semantics
   i64 efd = T("eventfd2", sc2(NR_eventfd2, 3, 0));

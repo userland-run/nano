@@ -89,6 +89,20 @@ await test("writer and reader interleave ((echo a; sleep; echo b) | cat)", async
   eq(out, "a\nb\n", "output");
 });
 
+await test("a read loop waits for a slow writer (poll blocks until the pipe has data)", async () => {
+  // BusyBox's read builtin polls before each byte; a poll that came back at
+  // once on an empty pipe ended the loop at "a".
+  const { out } = await sh("(echo a; sleep 0.2; echo b) | while read l; do echo got $l; done");
+  eq(out, "got a\ngot b\n", "both lines");
+});
+
+await test("a read loop over a busy pipeline counts every line, run after run", async () => {
+  for (let k = 0; k < 3; k++) {
+    const { out } = await sh("(i=0; while [ $i -lt 2000 ]; do i=$((i+1)); echo $i; done) | (n=0; while read l; do n=$((n+1)); done; echo $n)");
+    eq(out, "2000\n", `run ${k + 1}`);
+  }
+});
+
 await test("two background pipelines don't share a pipe (per-process pipe ids)", async () => {
   // Each subshell is its own instance with a copy of the parent's pipe-id
   // counter; both used to create the same id and share one host buffer.

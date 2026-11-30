@@ -22,17 +22,34 @@ let pipeStates = null; // Int32Array [id, state] pairs the main thread refreshes
 let out = [];
 let ledger = [];
 
-function pipeState(id) {
-  if (!pipeStates) return 0;
+// A pipe the table doesn't list yet (nothing written to it before the last
+// refresh): both ends open, nothing buffered. Not ready, so a poll parks and
+// the main thread decides on the live state. Reporting 0 would mean "no writer
+// left", which is EOF.
+const UNLISTED = ((1 << 24) | (1 << 25)) >>> 0;
+
+function lookup(id) {
   // Open addressing over (id, state) pairs; the main thread writes the same layout.
-  const slots = pipeStates.length >> 1;
+  const slots = (pipeStates.length - 2) >> 1;
   for (let k = 0, i = (id * 2654435761) >>> 0; k < slots; k++, i++) {
     const s = i % slots;
-    const key = Atomics.load(pipeStates, s * 2);
-    if (key === id) return Atomics.load(pipeStates, s * 2 + 1) >>> 0;
-    if (key === 0) return 0;
+    const key = pipeStates[s * 2];
+    if (key === id) return pipeStates[s * 2 + 1] >>> 0;
+    if (key === 0) return UNLISTED;
   }
-  return 0;
+  return UNLISTED;
+}
+
+function pipeState(id) {
+  if (!pipeStates) return UNLISTED;
+  // Seqlock: retry a lookup that overlapped a rewrite (the seq word follows the pairs).
+  const seqAt = pipeStates.length - 2;
+  for (;;) {
+    const before = Atomics.load(pipeStates, seqAt);
+    if (before & 1) continue;
+    const v = lookup(id);
+    if (Atomics.load(pipeStates, seqAt) === before) return v;
+  }
 }
 
 function imports() {

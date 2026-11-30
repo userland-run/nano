@@ -23,6 +23,8 @@ import { VM } from "./vm-layout.generated.mjs";
 import { STATUS_OK, STATUS_RUNNING, SC_LEDGER } from "./vm-constants.mjs";
 
 const PIPE_SLOTS = 4096;
+/** The table's seqlock word, after the (id, state) pairs: odd while being rewritten. */
+const PIPE_SEQ = PIPE_SLOTS * 2;
 
 class ParallelMethods {
   /** Whether this VM runs forked processes in Workers. */
@@ -37,21 +39,26 @@ class ParallelMethods {
     this._sliceId = 0;
     // (pipe id, state) pairs the Workers' host_pipe_state reads; refreshed
     // before each slice is dispatched.
-    this._pipeStatesSab = this._parallel ? new SharedArrayBuffer(PIPE_SLOTS * 8) : null;
+    this._pipeStatesSab = this._parallel ? new SharedArrayBuffer(PIPE_SLOTS * 8 + 8) : null;
     this._pipeStates = this._pipeStatesSab ? new Int32Array(this._pipeStatesSab) : null;
   }
 
+  /**
+   * Rewrite the table under a seqlock: a Worker's slice may be reading it
+   * right now (another process's), and retries a lookup that overlapped.
+   */
   _refreshPipeStates() {
     const t = this._pipeStates;
     if (!t) return;
-    t.fill(0);
-    if (!this._pipes) return;
-    for (const id of this._pipes.keys()) {
+    Atomics.add(t, PIPE_SEQ, 1); // odd: rewriting
+    t.fill(0, 0, PIPE_SEQ);
+    for (const id of this._pipes ? this._pipes.keys() : []) {
       for (let k = 0, i = (id * 2654435761) >>> 0; k < PIPE_SLOTS; k++, i++) {
         const s = i % PIPE_SLOTS;
-        if (t[s * 2] === 0) { t[s * 2 + 1] = this._pipeState(id) | 0; Atomics.store(t, s * 2, id); break; }
+        if (t[s * 2] === 0) { t[s * 2 + 1] = this._pipeState(id) | 0; t[s * 2] = id; break; }
       }
     }
+    Atomics.add(t, PIPE_SEQ, 1); // even: consistent
   }
 
   /** A Worker from the pool, or a new one. */

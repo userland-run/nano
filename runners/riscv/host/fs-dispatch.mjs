@@ -52,6 +52,14 @@ export const fsDispatch = {
       this._blockedOnTimer = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
       return;
     }
+    // A parked ppoll on pipes / sockets only (fd = -1: no terminal in the set):
+    // re-check every fd; while nothing is ready the process stays parked and
+    // the others run (a pipe's writer is one of them).
+    if (X.vm_io_retry && syscallNr === SYS_PPOLL && gfd < 0) {
+      X.vm_io_retry(this._vmPtr);
+      if (vmStatus(X, this._vmPtr) === STATUS_FS_PENDING) this._parkCurrent();
+      return;
+    }
     if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL)) {
       const isStdin = syscallNr === SYS_PPOLL ||
         (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);

@@ -2637,6 +2637,8 @@ unsafe fn sys_clock_getres(vm: &mut Vm, _clk_id: i32, res: u64) -> i64 {
 
 /// Deadline (host ms) and `rem` pointer of the parked nanosleep/clock_nanosleep.
 static mut SLEEP_UNTIL_MS: f64 = 0.0;
+/// A parked ppoll's deadline (host_now_ms; infinity for no timeout).
+static mut PPOLL_UNTIL_MS: f64 = 0.0;
 static mut SLEEP_REM: u64 = 0;
 
 unsafe fn sys_nanosleep(vm: &mut Vm, req: u64, rem: u64) -> i64 {
@@ -3712,16 +3714,9 @@ unsafe fn fd_readiness(vm: &Vm, fd: i32) -> u32 {
     }
 }
 
-unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
-    // nfds beyond RLIMIT_NOFILE is EINVAL — and bounds this guest-driven loop.
-    if nfds > 1024 {
-        return EINVAL;
-    }
-    if nfds > 0 && !mem::range_ok(fds, nfds as u64 * 8) {
-        return EFAULT;
-    }
-    // revents for every entry; remember a stdin fd polled for POLLIN (the
-    // only source an interactive run can wait on).
+/// revents for every pollfd in [fds, fds + nfds): the ready count, and the
+/// index of a stdin entry polled for POLLIN (-1 if none).
+unsafe fn ppoll_scan(vm: &Vm, fds: u64, nfds: u32) -> (i64, i64) {
     let mut stdin_idx: i64 = -1;
     let mut ready = 0i64;
     let mut i = 0u32;
@@ -3749,30 +3744,52 @@ unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
         }
         i += 1;
     }
+    (ready, stdin_idx)
+}
+
+unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
+    // nfds beyond RLIMIT_NOFILE is EINVAL — and bounds this guest-driven loop.
+    if nfds > 1024 {
+        return EINVAL;
+    }
+    if nfds > 0 && !mem::range_ok(fds, nfds as u64 * 8) {
+        return EFAULT;
+    }
+    let mut until = f64::INFINITY;
+    if timeout != 0 {
+        if !mem::user_readable(timeout, 16) {
+            return EFAULT;
+        }
+        let sec = mem::read_i64(vm.ram_base, timeout);
+        let nsec = mem::read_i64(vm.ram_base, timeout + 8);
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return EINVAL;
+        }
+        until = host::host_now_ms() + sec as f64 * 1000.0 + nsec as f64 / 1e6;
+    }
+    let (ready, stdin_idx) = ppoll_scan(vm, fds, nfds);
     if ready > 0 {
         return ready;
     }
-
-    if stdin_idx < 0 {
-        return 0; // nothing we model is ready — behave as a timeout
-    }
-    if crate::tty::pollin() {
+    if stdin_idx >= 0 && crate::tty::pollin() {
         let pfd = fds + (stdin_idx as u64) * 8;
         mem::write_u16(vm.ram_base, pfd + 6, POLLIN);
         return 1;
     }
-    // Not ready. A non-NULL timeout of {0,0} means "poll, don't block".
-    if timeout != 0 {
-        let sec = mem::read_i64(vm.ram_base, timeout);
-        let nsec = mem::read_i64(vm.ram_base, timeout + 8);
-        if sec == 0 && nsec == 0 {
-            return 0;
-        }
-    }
-    if !crate::tty::interactive() {
+    // Not ready. A {0,0} timeout means "poll, don't block".
+    if timeout != 0 && until <= host::host_now_ms() {
         return 0;
     }
-    // Park until input; host retries via vm_io_retry (fd field = the stdin index).
+    // A batch run's stdin is at its end (an empty read returns EOF): readable.
+    if stdin_idx >= 0 && !crate::tty::interactive() {
+        let pfd = fds + (stdin_idx as u64) * 8;
+        mem::write_u16(vm.ram_base, pfd + 6, POLLIN);
+        return 1;
+    }
+    // Wait, as Linux does, until an fd is ready, the timeout passes or a signal
+    // arrives: park, and the host retries (vm_io_retry) while other processes
+    // run (a pipe's writer is one of them). fd = the stdin entry, or -1.
+    PPOLL_UNTIL_MS = until;
     vm.fs_request.syscall_nr = SYS_PPOLL as i32;
     vm.fs_request.fd = stdin_idx as i32;
     vm.fs_request.buf_ptr = fds as u32;
@@ -3875,16 +3892,21 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
             vm.status = STATUS_OK;
             1
         }
+        // A parked ppoll: every fd again (another process may have written a
+        // pipe), the terminal, then the deadline.
         SYS_PPOLL => {
-            if crate::tty::pollin() {
-                let pfd = vm.fs_request.buf_ptr as u64 + (vm.fs_request.fd as u64) * 8;
-                mem::write_u16(vm.ram_base, pfd + 6, POLLIN);
-                vm.x[10] = 1;
-                vm.status = STATUS_OK;
-                1
-            } else {
-                0
+            let (fds, nfds, stdin_idx) = (vm.fs_request.buf_ptr as u64, vm.fs_request.arg1 as u32, vm.fs_request.fd);
+            let (mut ready, _) = ppoll_scan(vm, fds, nfds);
+            if ready == 0 && stdin_idx >= 0 && crate::tty::pollin() {
+                mem::write_u16(vm.ram_base, fds + (stdin_idx as u64) * 8 + 6, POLLIN);
+                ready = 1;
             }
+            if ready == 0 && host::host_now_ms() < PPOLL_UNTIL_MS {
+                return 0;
+            }
+            vm.x[10] = ready as u64;
+            vm.status = STATUS_OK;
+            1
         }
         _ => 1,
     }
