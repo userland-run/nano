@@ -85,7 +85,9 @@ Syscalls are handled in two ways:
 | 98 | futex | WAIT / WAKE, WAIT_BITSET / WAKE_BITSET, REQUEUE / CMP_REQUEUE, WAKE_OP, with Linux's argument checks (EINVAL unaligned or a zero bitset, EFAULT bad timeout, ENOSYS the PI ops). Threads are cooperative: a wait switches to another runnable thread, and times out at once when there is none |
 | 124 | sched_yield | Yields to another runnable thread |
 | 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers); `#!` scripts run their interpreter (one optional argument, up to 4 nested, then ELOOP) |
-| 260 | wait4 | Reaps a serialized-fork child (exit status; WIFSIGNALED for signal deaths) |
+| 260 | wait4 | Reaps a child: a pid, any (-1), the caller's group (0) or group -pgid; WNOHANG; exit status or WIFSIGNALED; EINVAL for unknown options; rusage reads zero |
+| 95 | waitid | P_ALL / P_PID / P_PGID with WEXITED, WNOHANG, WNOWAIT; fills siginfo (CLD_EXITED / CLD_KILLED, si_pid, si_status); no process stops, so WSTOPPED / WCONTINUED never report |
+| 165 | getrusage | RUSAGE_SELF / CHILDREN / THREAD; usage isn't tracked, so every field reads zero |
 | 153 | times | Process times |
 | 99 | set_robust_list | Accepted (returns 0) |
 | 293 | rseq | Not supported (glibc falls back) |

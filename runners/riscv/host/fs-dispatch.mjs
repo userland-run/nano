@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -166,33 +166,63 @@ export const fsDispatch = {
       return done(gfd >= 0 && gfd < MAX_FDS ? this._ttyIoctl(dv, this._fdRead(dv, gfd), arg1 >>> 0, arg2) : -ERRNO.EBADF);
     }
 
-    if (syscallNr === SYS_WAIT4) {
-      const wpid = arg1 | 0; // -1 / 0 = any child
-      const statusPtr = arg2 >>> 0;
+    // wait4(pid, status, options, rusage) / waitid(idtype, id, infop, options, rusage).
+    if (syscallNr === SYS_WAIT4 || syscallNr === SYS_WAITID) {
+      const waitid = syscallNr === SYS_WAITID;
+      const options = arg3, nohang = (options & 1) !== 0, nowait = waitid && (options & 0x1000000) !== 0;
+      const rusagePtr = bufPtr >>> 0;
+      const outPtr = (arg2 >>> 0), outLen = waitid ? 128 : 4;
       const myPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
-      const mine = (z) => z.ppid === undefined || z.ppid === myPid || !z.ppid;
-      let zi = -1;
-      for (let i = 0; i < this._zombies.length; i++) {
-        if ((wpid <= 0 || this._zombies[i].pid === wpid) && mine(this._zombies[i])) { zi = i; break; }
+      const myPg = this._pgOf(myPid).pgid;
+      // Which children: wait4 pid > 0 that one, -1 any, 0 my group, < -1 group -pid;
+      // waitid P_ALL (0), P_PID (1), P_PGID (2; id 0 = my group).
+      let pick;
+      if (waitid) {
+        const id = arg1 | 0;
+        pick = gfd === 0 ? () => true : gfd === 1 ? (pid) => pid === id : (pid) => this._pgOf(pid).pgid === (id || myPg);
+      } else {
+        const w = arg1 | 0;
+        pick = w > 0 ? (pid) => pid === w : w === -1 ? () => true : (pid) => this._pgOf(pid).pgid === (w === 0 ? myPg : -w);
       }
+      const mine = (z) => z.ppid === undefined || z.ppid === myPid || !z.ppid;
+      if (outPtr && !this._guestOk(outPtr, outLen)) return done(-ERRNO.EFAULT);
+      if (rusagePtr && !this._guestOk(rusagePtr, 144)) return done(-ERRNO.EFAULT);
+      // Exits are what can be waited for (no process stops); waitid reports them only with WEXITED.
+      const exits = !waitid || (options & 4) !== 0;
+      const zi = exits ? this._zombies.findIndex((z) => mine(z) && pick(z.pid)) : -1;
       if (zi < 0) {
-        // fork: "instances" — a child still running: WNOHANG says so, otherwise wait.
-        const live = this._procs.some((p) => p.ppid === myPid && (wpid <= 0 || p.pid === wpid));
-        if (live) {
-          if (arg3 & 1) return done(0); // WNOHANG
+        // A child still running: WNOHANG says so, otherwise wait.
+        const live = this._procs.some((p) => p.ppid === myPid && pick(p.pid));
+        if (live || (zi < 0 && this._zombies.some((z) => mine(z) && pick(z.pid)))) {
+          if (nohang) {
+            if (waitid && outPtr) { new Uint8Array(this._memory.buffer, this._ramPtr + outPtr, 128).fill(0); this._noteWrite(outPtr, 128); }
+            return done(0);
+          }
           if (this._parkCurrent()) return;
           return; // interrupted: vm_interrupt_pending completed it
         }
         return done(-ERRNO.ECHILD);
       }
-      if (statusPtr && !this._guestOk(statusPtr, 4)) return done(-ERRNO.EFAULT);
-      const z = this._zombies.splice(zi, 1)[0];
-      // wait status: WEXITSTATUS = (status >> 8) & 0xff.
-      if (statusPtr) {
+      const z = nowait ? this._zombies[zi] : this._zombies.splice(zi, 1)[0];
+      if (rusagePtr) { new Uint8Array(this._memory.buffer, this._ramPtr + rusagePtr, 144).fill(0); this._noteWrite(rusagePtr, 144); }
+      if (waitid) {
+        // siginfo: si_signo SIGCHLD, si_code CLD_EXITED (1) / CLD_KILLED (2), si_pid, si_uid 0, si_status.
+        if (outPtr) {
+          const at = this._ramPtr + outPtr;
+          new Uint8Array(this._memory.buffer, at, 128).fill(0);
+          dv.setInt32(at, 17, true);
+          dv.setInt32(at + 8, z.signal ? 2 : 1, true);
+          dv.setInt32(at + 16, z.pid, true);
+          dv.setInt32(at + 24, z.signal || z.exitCode, true);
+          this._noteWrite(outPtr, 128);
+        }
+        return done(0);
+      }
+      if (outPtr) {
         // Linux wait status: WIFSIGNALED → the signal number in the low 7
         // bits; WIFEXITED → the exit code in bits 8..15.
-        dv.setInt32(this._ramPtr + statusPtr, z.signal ? z.signal & 0x7f : (z.exitCode & 0xff) << 8, true);
-        this._noteWrite(statusPtr, 4);
+        dv.setInt32(this._ramPtr + outPtr, z.signal ? z.signal & 0x7f : (z.exitCode & 0xff) << 8, true);
+        this._noteWrite(outPtr, 4);
       }
       return done(z.pid);
     }

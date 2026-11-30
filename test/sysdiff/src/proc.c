@@ -96,6 +96,44 @@ int main(void) {
   }
   sc4(NR_wait4, c, &st, 0, 0);
   T("group/session checks child exit", wexitstatus(st));
+  // wait4 options and selection, waitid, getrusage.
+  {
+    struct { i64 sec, nsec; } nap = { 0, 40000000 };
+    c = fork_();
+    if (c == 0) { sc2(NR_nanosleep, &nap, 0); sc1(NR_exit_group, 3); }
+    T("wait4 WNOHANG, child running", sc4(NR_wait4, c, &st, 1, 0));
+    T("wait4 unknown option", sc4(NR_wait4, c, &st, 0x10, 0));
+    u64 ru[18];
+    B("wait4 reaps it", sc4(NR_wait4, c, &st, 0, ru) == c);
+    T("its status", wexitstatus(st));
+    // A child in its own group: wait4(0) (my group) has none to wait for; wait4(-pgid) does.
+    c = fork_();
+    if (c == 0) { sc2(NR_nanosleep, &nap, 0); sc1(NR_exit_group, 4); }
+    sc2(154, c, c);
+    T("wait4(0) WNOHANG, my group has no children", sc4(NR_wait4, 0, &st, 1, 0));
+    B("wait4(-pgid) reaps the child in that group", sc4(NR_wait4, -c, &st, 0, 0) == c);
+    T("its status", wexitstatus(st));
+    // waitid: WNOHANG zeroes si_pid; WNOWAIT leaves the zombie; WEXITED fills siginfo.
+    struct { i32 signo, errno_, code, pad; i32 pid, uid, status; u8 rest[100]; } si;
+    c = fork_();
+    if (c == 0) { sc2(NR_nanosleep, &nap, 0); sc1(NR_exit_group, 5); }
+    si.pid = -1;
+    T("waitid WNOHANG, child running", sc5(95, 1, c, &si, 4 | 1, 0));
+    T("waitid WNOHANG si_pid", si.pid);
+    T("waitid WNOWAIT", sc5(95, 1, c, &si, 4 | 0x1000000, 0));
+    B("waitid si_pid", si.pid == c);
+    T("waitid si_signo", si.signo);
+    T("waitid si_code", si.code);
+    T("waitid si_status", si.status);
+    T("waitid again (WNOWAIT left it)", sc5(95, 0, 0, &si, 4, 0));
+    B("  si_pid", si.pid == c);
+    T("waitid no children", sc5(95, 0, 0, &si, 4, 0));
+    T("waitid no options", sc5(95, 0, 0, &si, 0, 0));
+    T("waitid bad idtype", sc5(95, 7, 0, &si, 4, 0));
+    T("getrusage self", sc2(165, 0, ru));
+    T("getrusage children", sc2(165, -1, ru));
+    T("getrusage bad who", sc2(165, 5, ru));
+  }
   T("wait4 no children", sc4(NR_wait4, -1, &st, 0, 0));
   T("wait4 WNOHANG no children", sc4(NR_wait4, -1, &st, 1, 0));
 

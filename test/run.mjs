@@ -891,6 +891,10 @@ function processFsRequest() {
       break;
     }
 
+    case 260: case 95: // wait4 / waitid: this harness runs one process, so no children
+      result = -10;
+      break;
+
     default: {
       console.error(`  [fs] unhandled syscall ${syscallNr} – returning -38 (ENOSYS)`);
       result = -38;

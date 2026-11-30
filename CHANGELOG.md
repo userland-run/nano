@@ -33,6 +33,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   control. 118 syscalls.
 - futex `WAIT_BITSET` / `WAKE_BITSET`, `CMP_REQUEUE` and `WAKE_OP`, with Linux's
   argument checks. Before, they returned 0 without doing anything.
+- `waitid` (P_ALL / P_PID / P_PGID, WEXITED / WNOHANG / WNOWAIT, siginfo) and
+  `getrusage` (usage isn't tracked: it reads zero). 120 syscalls.
 - `FIONREAD` reports a terminal's, a pipe's or a file's readable bytes. It always
   reported 0.
 
@@ -47,6 +49,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   - The terminal grid showed only the current process's output.
   - An exec dropped typed-ahead input.
   - The window size and SIGWINCH reached one process.
+- `wait4` ignored its options: WNOHANG was read from whatever an earlier request
+  left behind, so a non-blocking wait could block. It now honors WNOHANG and rejects
+  unknown options with EINVAL. `wait4(0)` and `wait4(-pgid)` wait for that process
+  group, not for any child.
 - `poll` on pipes waits. With nothing ready it returned 0 at once, even with no timeout,
   so a `while read` loop over a pipe ended early whenever it outran its writer:
   `(echo a; sleep 1; echo b) | while read l; ...` saw only `a`. Parallel processes hit

@@ -35,6 +35,28 @@ the child leads it: yes
 kill(-child group, SIGKILL): 0
 the group's member died of SIGKILL: yes
 group/session checks child exit: 0
+wait4 WNOHANG, child running: 0
+wait4 unknown option: -EINVAL
+wait4 reaps it: yes
+its status: 3
+wait4(0) WNOHANG, my group has no children: -ECHILD
+wait4(-pgid) reaps the child in that group: yes
+its status: 4
+waitid WNOHANG, child running: 0
+waitid WNOHANG si_pid: 0
+waitid WNOWAIT: 0
+waitid si_pid: yes
+waitid si_signo: 17
+waitid si_code: 1
+waitid si_status: 5
+waitid again (WNOWAIT left it): 0
+  si_pid: yes
+waitid no children: -ECHILD
+waitid no options: -EINVAL
+waitid bad idtype: -EINVAL
+getrusage self: 0
+getrusage children: 0
+getrusage bad who: -EINVAL
 wait4 no children: -ECHILD
 wait4 WNOHANG no children: -ECHILD
 uname: 0

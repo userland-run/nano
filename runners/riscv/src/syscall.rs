@@ -96,6 +96,8 @@ const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_WAIT4: u64 = 260;
+const SYS_WAITID: u64 = 95;
+const SYS_GETRUSAGE: u64 = 165;
 const SYS_MMAP: u64 = 222;
 const SYS_MPROTECT: u64 = 226;
 const SYS_PRLIMIT64: u64 = 261;
@@ -1356,9 +1358,42 @@ pub unsafe fn handle(vm: &mut Vm) {
             sys_execve(vm, a0, a1, a2);
             return;
         }
+        // wait4(pid, status, options, rusage): WNOHANG, WUNTRACED, WCONTINUED and
+        // the __W* flags; the host keeps the children.
+        SYS_WAIT4 if a2 & !(1 | 2 | 8 | 0xE000_0000) != 0 => EINVAL,
         SYS_WAIT4 => {
-            sys_wait4(vm, a0, a1);
+            sys_wait4(vm, a0, a1, a2, a3);
             return;
+        }
+        // waitid(idtype, id, infop, options, rusage): P_ALL / P_PID / P_PGID
+        // (P_PIDFD: there are no pidfds); options need WEXITED, WSTOPPED or WCONTINUED.
+        SYS_WAITID if a0 == 3 => EBADF,
+        SYS_WAITID if a0 > 3 || a3 & !(1 | 2 | 4 | 8 | 0x0100_0000 | 0xE000_0000) != 0 || a3 & (2 | 4 | 8) == 0 => EINVAL,
+        SYS_WAITID => {
+            vm.fs_request.syscall_nr = SYS_WAITID as i32;
+            vm.fs_request.fd = a0 as i32;
+            vm.fs_request.arg1 = a1 as i64;
+            vm.fs_request.arg2 = a2 as i64;
+            vm.fs_request.arg3 = a3 as i64;
+            vm.fs_request.buf_ptr = a4 as u32;
+            vm.status = STATUS_FS_PENDING;
+            return;
+        }
+        // getrusage(who, usage): the usage isn't tracked, so it reads zero.
+        SYS_GETRUSAGE => {
+            let who = a0 as i64;
+            if who != 0 && who != -1 && who != 1 {
+                EINVAL
+            } else if !mem::range_ok(a1, 144) {
+                EFAULT
+            } else {
+                let mut i = 0u64;
+                while i < 144 {
+                    mem::write_u64(vm.ram_base, a1 + i, 0);
+                    i += 8;
+                }
+                0
+            }
         }
 
         SYS_DUP => sys_dup(vm, a0 as i32),
@@ -3171,10 +3206,12 @@ unsafe fn sys_execve(vm: &mut Vm, path_addr: u64, argv: u64, envp: u64) {
 
 /// wait4(pid, wstatus, options, rusage). Marshals to the host, which holds the
 /// serialized children's exit codes (zombies) and writes the wait status word.
-unsafe fn sys_wait4(vm: &mut Vm, pid: u64, wstatus: u64) {
+unsafe fn sys_wait4(vm: &mut Vm, pid: u64, wstatus: u64, options: u64, rusage: u64) {
     vm.fs_request.syscall_nr = SYS_WAIT4 as i32;
     vm.fs_request.arg1 = pid as i64;
     vm.fs_request.arg2 = wstatus as i64;
+    vm.fs_request.arg3 = options as i64;
+    vm.fs_request.buf_ptr = rusage as u32;
     vm.status = STATUS_FS_PENDING;
 }
 

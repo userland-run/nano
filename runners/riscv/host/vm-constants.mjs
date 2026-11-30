@@ -142,6 +142,7 @@ export const SYS_MMAP       = 222;
 export const SYS_CLONE      = 220;
 export const SYS_EXECVE     = 221;
 export const SYS_WAIT4      = 260;
+export const SYS_WAITID     = 95;
 export const SYS_MKDIRAT    = 34;
 export const SYS_UNLINKAT   = 35;
 export const SYS_FACCESSAT  = 48;
