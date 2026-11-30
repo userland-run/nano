@@ -121,6 +121,51 @@ process to a few MiB.
   modes), and became the default in 0.5.0. Serialized fork stays available for
   memory-constrained hosts (`fork: "serialized"`).
 
+## The Stage B spike: processes in Workers (2026-11-30)
+
+Stage B runs the processes of Stage A (one wasm instance each, on its own shared
+`WebAssembly.Memory`) on several cores. The design the spike measured: **Workers execute,
+the main thread serves.** A process's `vm_step` slices run in a Worker that has its own
+instance on the process's memory. When the guest needs the host (FS_PENDING), the Worker
+posts the request and waits; the main thread runs the existing dispatcher against that
+memory (it's shared) and answers. Every host structure (VFS, pipes, process table, sockets)
+stays on the main thread, single-threaded, as today.
+
+Measurements (`node`: Node 24 on an M3 Max, 16 cores; browsers via Playwright):
+
+| | Node | Firefox | WebKit |
+|---|---:|---:|---:|
+| host-syscall round trip, `postMessage` | 7.5 µs | 18 µs | 20 µs |
+| host-syscall round trip, SAB mailbox (`Atomics.wait` / `waitAsync`) | 7.4 µs | hangs | 24 µs |
+| a new Worker + instantiate the compiled module | 16.2 ms | 6.5 ms | 2.8 ms |
+| instantiate in a pooled Worker | 0.9 ms | 2.2 ms | 1.5 ms |
+
+Four VMs running a CPU-bound BusyBox loop in four Workers took the same wall time as one
+(13.5 s against 14.3 s): guest execution scales with cores.
+
+Host syscalls per workload today, and what a ~20 µs browser round trip would add:
+
+| workload | time | host syscalls | added at 20 µs |
+|---|---:|---:|---:|
+| Node.js in the VM (`node -e`, 1e6 loop) | 3.0 s | 48 | 0.03% |
+| a CPU-bound shell loop | 2.9 s | 4 | 0 |
+| 3-stage pipeline (`seq \| grep \| sort \| uniq \| wc`) | 2.6 s | 8,743 | 6.6% (before its stages run in parallel) |
+| fork+exec ×100 | 1.0 s | 704 | 1.4%, plus 100 pooled instantiates: 1.23× in all |
+| 300 appends to a file in a shell loop | 95 ms | 1,356 | 1.3× |
+
+Gate: fork+exec at most 1.5× today. It passes with **pooled Workers** (a cold Worker per fork
+would be 2.6× in Node). Decisions for the implementation:
+- Wake the main thread with `postMessage`: a SharedArrayBuffer mailbox hangs on Firefox's
+  main thread, and isn't faster where it works.
+- Keep a pool of warm Workers; a fork takes one.
+- Run a process on the main thread while it's the only runnable one (no round trips at
+  all), and move processes to Workers when several are runnable. A process can switch
+  between threads at any slice boundary, since its instance memory is shared.
+- `console_write` output travels with the slice's completion message, so a process's
+  output keeps its order relative to the host-served writes.
+- `host_pipe_state` (ppoll / epoll readiness) needs the main thread's pipe state
+  synchronously from a Worker: a shared table the main thread updates on every pipe change.
+
 Stage B (instances in Workers) and Stage C (CLONE_VM threads as Workers sharing a memory,
 with real LR/SC reservations and futexes on `memory.atomic.wait`) follow Stage A, each gated
 the same way.
