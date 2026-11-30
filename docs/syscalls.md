@@ -55,6 +55,11 @@ Syscalls are handled in two ways:
 | 267 | syncfs | Returns 0 |
 | 17 | getcwd | Get working directory |
 | 49 | chdir | Change working directory |
+| 50 | fchdir | Change to the directory a fd is open on (ENOTDIR for a file) |
+| 436 | close_range | Close fds first..last (CLOSE_RANGE_CLOEXEC marks them instead; UNSHARE is a no-op) |
+| 47 | fallocate | Mode 0 extends the file, KEEP_SIZE allocates nothing, PUNCH_HOLE\|KEEP_SIZE zeroes; other modes EOPNOTSUPP |
+| 32 | flock | Shared / exclusive advisory locks owned by the open file description (dups and forks share them), LOCK_NB, released when its last fd closes |
+| 279 | memfd_create | An anonymous file (MFD_CLOEXEC; the sealing flags are accepted, seals aren't enforced) |
 
 ### Memory Management (internal)
 

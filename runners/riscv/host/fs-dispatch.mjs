@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -227,10 +227,18 @@ export const fsDispatch = {
       return done(z.pid);
     }
 
-    if (syscallNr === SYS_CHDIR) {
-      if (typeof path === "number") return done(path);
-      if (!rawPath) return done(-ERRNO.ENOENT);
-      const node = memfs.resolve(path, true);
+    if (syscallNr === SYS_CHDIR || syscallNr === SYS_FCHDIR) {
+      let node;
+      if (syscallNr === SYS_FCHDIR) {
+        // fchdir(fd): the directory the fd is open on, wherever it is now.
+        const desc = this._desc(this._fdRead(dv, gfd));
+        if (!desc) return done(-ERRNO.EBADF);
+        node = desc.node;
+      } else {
+        if (typeof path === "number") return done(path);
+        if (!rawPath) return done(-ERRNO.ENOENT);
+        node = memfs.resolve(path, true);
+      }
       if (!node) return done(-ERRNO.ENOENT);
       if (!node.isDir) return done(-ERRNO.ENOTDIR);
       // Store the canonical (physical) path, like the kernel's getcwd().
@@ -367,6 +375,63 @@ export const fsDispatch = {
             result = newGfd;
           }
         }
+        break;
+      }
+
+      case SYS_CLOSE_RANGE: {
+        // The host-owned fds in [gfd, arg1] (Rust closed the rest): drop each,
+        // then free what only they held.
+        const dropped = [];
+        for (let i = Math.max(0, gfd); i <= Math.min(arg1, MAX_FDS - 1); i++) {
+          const fe = this._fdRead(dv, i);
+          if (fe.fd_type !== FD_TYPE_FILE && fe.fd_type !== FD_TYPE_DIR && fe.fd_type !== FD_TYPE_PIPE) continue;
+          this._fdClear(dv, i);
+          dropped.push(fe);
+        }
+        for (const fe of dropped) this._releaseHost(fe.fd_type, fe.host_fd);
+        result = 0;
+        break;
+      }
+
+      case SYS_FALLOCATE: {
+        // arg1 = mode (0, KEEP_SIZE 1, PUNCH_HOLE|KEEP_SIZE 3), arg2 = offset, arg3 = len.
+        const fe = this._fdRead(dv, gfd);
+        const desc = this._desc(fe);
+        if (!desc || (desc.flags & 3) === 0) { result = -ERRNO.EBADF; break; }
+        const end = arg2 + arg3, size = desc.node.size;
+        if (arg1 === 0) {
+          result = end > size ? memfs.ftruncate(fe.host_fd, end) : 0;
+        } else if (arg1 === 3) {
+          // Punch a hole: the bytes read zero, the size stays.
+          const n = Math.max(0, Math.min(end, size) - arg2);
+          result = n > 0 ? Math.min(0, memfs.writeFrom(fe.host_fd, new Uint8Array(n), arg2)) : 0;
+        } else {
+          result = 0; // KEEP_SIZE: allocation only, nothing to change
+        }
+        break;
+      }
+
+      case SYS_FLOCK: {
+        // Locks belong to the open file description (dups and forks share it).
+        const fe = this._fdRead(dv, gfd);
+        const desc = this._desc(fe);
+        if (!desc) { result = -ERRNO.EBADF; break; }
+        result = this._flock(desc.node, fe.host_fd, arg1);
+        if (result === null) { if (this._parkCurrent()) return; return; } // wait for the holder
+        break;
+      }
+
+      case SYS_MEMFD_CREATE: {
+        // An anonymous file: created, then unlinked; it lives while fds hold it.
+        if (new TextEncoder().encode(rawPath).length > 249) { result = -ERRNO.EINVAL; break; }
+        const tmp = `/.memfd-${dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1}-${this._memfdSeq = (this._memfdSeq || 0) + 1}`;
+        const hostFd = memfs.open(tmp, 0x2 | 0x40 | 0x80, 0o600); // O_RDWR | O_CREAT | O_EXCL
+        if (hostFd < 0) { result = hostFd; break; }
+        memfs.unlink(tmp, 0);
+        const newGfd = this._fdAlloc(dv);
+        if (newGfd < 0) { memfs.close(hostFd); result = newGfd; break; }
+        this._fdWrite(dv, newGfd, FD_TYPE_FILE, hostFd, 0, 0x2 | ((arg1 & 1) ? O_CLOEXEC : 0));
+        result = newGfd;
         break;
       }
 

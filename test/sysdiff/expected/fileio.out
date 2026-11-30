@@ -5,6 +5,44 @@ fchownat own uid:gid: 0
 fchownat missing: -ENOENT
 fchown open fd: 0
 fchown bad fd: -EBADF
+fchdir dir: 0
+fchdir: getcwd is the dir: yes
+fchdir a file: -ENOTDIR
+fchdir bad fd: -EBADF
+close_range CLOEXEC: 0
+  F_GETFD: 1
+close_range: 0
+  closed: -EBADF
+close_range bad flags: -EINVAL
+close_range first > last: -EINVAL
+fallocate grow: 0
+  size: 8192
+fallocate KEEP_SIZE past the end: 0
+  size kept: 8192
+fallocate PUNCH_HOLE|KEEP_SIZE: 0
+  hole reads zero: yes
+fallocate len 0: -EINVAL
+fallocate PUNCH_HOLE alone: -EOPNOTSUPP
+fallocate read-only fd: -EBADF
+fallocate pipe: -ESPIPE
+flock EX: 0
+flock EX|NB from another description: -EAGAIN
+flock SH|NB from another description: -EAGAIN
+flock UN through a dup: 0
+flock SH|NB now: 0
+flock SH|NB shared: 0
+flock EX|NB while another shares: -EAGAIN
+flock EX|NB after the other closed: 0
+flock bad op: -EINVAL
+flock bad fd: -EBADF
+memfd_create: yes
+  write: 5
+  read back: 5
+  size: 5
+  nlink: 0
+  F_GETFD: 1
+memfd_create bad flags: -EINVAL
+memfd_create name too long: -EINVAL
 FIONREAD file: 0
 FIONREAD file bytes past the offset: 7
 statfs dir: 0

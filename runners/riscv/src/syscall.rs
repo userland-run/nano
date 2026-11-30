@@ -20,6 +20,11 @@ const SYS_MKDIRAT: u64 = 34;
 const SYS_UNLINKAT: u64 = 35;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_CHDIR: u64 = 49;
+const SYS_FCHDIR: u64 = 50;
+const SYS_FLOCK: u64 = 32;
+const SYS_FALLOCATE: u64 = 47;
+const SYS_MEMFD_CREATE: u64 = 279;
+const SYS_CLOSE_RANGE: u64 = 436;
 const SYS_FCHMODAT: u64 = 53;
 const SYS_FCHOWNAT: u64 = 54;
 const SYS_FCHOWN: u64 = 55;
@@ -148,6 +153,7 @@ const EINPROGRESS: i64 = -115;
 const EAFNOSUPPORT: i64 = -97;
 const EFAULT: i64 = -14;
 const ENODEV: i64 = -19;
+const ENOTDIR: i64 = -20;
 const EEXIST: i64 = -17;
 const ENOSPC: i64 = -28;
 const EMFILE: i64 = -24;
@@ -1196,6 +1202,88 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_FCHMOD => {
             sys_fs_request(vm, SYS_FCHMOD as i32, a0 as i32, 0, (a1 & 0o7777) as i64, 0);
             return;
+        }
+        // fchdir(fd): the host knows which directory a DIR fd is open on.
+        SYS_FCHDIR => match fd_type_of(vm, a0 as i32) {
+            FD_TYPE_NONE => EBADF,
+            FD_TYPE_DIR => {
+                sys_fs_request(vm, SYS_FCHDIR as i32, a0 as i32, 0, 0, 0);
+                return;
+            }
+            _ => ENOTDIR,
+        },
+        // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC (4) marks instead of
+        // closing; CLOSE_RANGE_UNSHARE (2) has no fd table to unshare.
+        SYS_CLOSE_RANGE => {
+            let (first, last, flags) = (a0 as u32, a1 as u32, a2);
+            if flags & !(2 | 4) != 0 || first > last {
+                EINVAL
+            } else if (first as usize) >= MAX_FDS {
+                0
+            } else {
+                let end = (last as usize).min(MAX_FDS - 1);
+                let mut host = false;
+                let mut fd = first as usize;
+                while fd <= end {
+                    let t = vm.fd_table[fd].fd_type;
+                    if t != FD_TYPE_NONE {
+                        if flags & 4 != 0 {
+                            vm.fd_table[fd].fd_flags |= FD_CLOEXEC;
+                        } else if host_owned(t) {
+                            epoll_forget_unheld(vm, fd);
+                            host = true; // the host clears these and frees what only they held
+                        } else {
+                            drop_fd_local(vm, fd);
+                        }
+                    }
+                    fd += 1;
+                }
+                if host {
+                    sys_fs_request(vm, SYS_CLOSE_RANGE as i32, first as i32, 0, end as i64, 0);
+                    return;
+                }
+                0
+            }
+        }
+        // fallocate(fd, mode, offset, len): mode 0, KEEP_SIZE, PUNCH_HOLE|KEEP_SIZE.
+        SYS_FALLOCATE => {
+            let (off, len) = (a2 as i64, a3 as i64);
+            match fd_type_of(vm, a0 as i32) {
+                FD_TYPE_NONE => EBADF,
+                _ if off < 0 || len <= 0 => EINVAL,
+                _ if a1 & !3 != 0 || a1 == 2 => -95, // EOPNOTSUPP (PUNCH_HOLE needs KEEP_SIZE)
+                FD_TYPE_PIPE => ESPIPE,
+                FD_TYPE_DIR => EBADF, // open read-only
+                FD_TYPE_FILE => {
+                    sys_fs_request(vm, SYS_FALLOCATE as i32, a0 as i32, 0, a1 as i64, off);
+                    vm.fs_request.arg3 = len;
+                    return;
+                }
+                _ => ENODEV,
+            }
+        }
+        // flock(fd, op): advisory locks on the open file description (the host's).
+        SYS_FLOCK => {
+            let cmd = a1 & !4; // LOCK_NB
+            match fd_type_of(vm, a0 as i32) {
+                FD_TYPE_NONE => EBADF,
+                _ if cmd != 1 && cmd != 2 && cmd != 8 => EINVAL,
+                FD_TYPE_FILE | FD_TYPE_DIR => {
+                    sys_fs_request(vm, SYS_FLOCK as i32, a0 as i32, 0, a1 as i64, 0);
+                    return;
+                }
+                _ => 0, // a pipe, socket, tty: nothing else can hold it
+            }
+        }
+        // memfd_create(name, flags): an anonymous file (the host's MemFS).
+        // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_NOEXEC_SEAL, MFD_EXEC; no huge pages.
+        SYS_MEMFD_CREATE => {
+            if a1 & !(1 | 2 | 8 | 0x10) != 0 {
+                EINVAL
+            } else {
+                sys_fs_request(vm, SYS_MEMFD_CREATE as i32, -1, a0, a1 as i64, 0);
+                return;
+            }
         }
         // statfs(path, buf) / fstatfs(fd, buf): the host knows the mounts.
         SYS_STATFS => {

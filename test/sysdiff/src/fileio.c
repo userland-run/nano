@@ -31,6 +31,82 @@ int main(void) {
   T("fchownat missing", sc5(54, AT_FDCWD, D "/nope", uid, gid, 0));
   T("fchown open fd", sc3(55, fd, uid, gid));
   T("fchown bad fd", sc3(55, 999, uid, gid));
+  // fchdir, close_range, fallocate, flock, memfd_create.
+  {
+    char cwd[256];
+    i64 d = sc4(NR_openat, AT_FDCWD, D, 0x10000 /* O_DIRECTORY */, 0);
+    T("fchdir dir", sc1(50, d));
+    i64 n = sc2(NR_getcwd, cwd, sizeof cwd);
+    B("fchdir: getcwd is the dir", n > 0 && mem_eq(cwd, D, slen(D) + 1));
+    T("fchdir a file", sc1(50, fd));
+    T("fchdir bad fd", sc1(50, 999));
+    sc1(NR_chdir, "/");
+    sc1(NR_close, d);
+
+    i64 a1 = sc1(NR_dup, fd), a2 = sc1(NR_dup, fd);
+    T("close_range CLOEXEC", sc3(436, a1, a2, 4));
+    T("  F_GETFD", sc3(NR_fcntl, a2, 1 /* F_GETFD */, 0));
+    T("close_range", sc3(436, a1, a2, 0));
+    T("  closed", sc3(NR_fcntl, a1, 1, 0));
+    T("close_range bad flags", sc3(436, a1, a2, 1));
+    T("close_range first > last", sc3(436, 9, 3, 0));
+
+    i64 f = sc4(NR_openat, AT_FDCWD, D "/falloc", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; u8 rest[72]; } st;
+    T("fallocate grow", sc4(47, f, 0, 0, 8192));
+    sc2(NR_fstat, f, &st);
+    T("  size", st.size);
+    T("fallocate KEEP_SIZE past the end", sc4(47, f, 1, 8192, 4096));
+    sc2(NR_fstat, f, &st);
+    T("  size kept", st.size);
+    sc4(NR_pwrite64, f, "xxxxxxxx", 8, 100);
+    T("fallocate PUNCH_HOLE|KEEP_SIZE", sc4(47, f, 3, 100, 8));
+    char hb[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    sc4(NR_pread64, f, hb, 8, 100);
+    B("  hole reads zero", hb[0] == 0 && hb[7] == 0);
+    T("fallocate len 0", sc4(47, f, 0, 0, 0));
+    T("fallocate PUNCH_HOLE alone", sc4(47, f, 2, 0, 8));
+    i64 ro = sc4(NR_openat, AT_FDCWD, D "/falloc", O_RDONLY, 0);
+    T("fallocate read-only fd", sc4(47, ro, 0, 0, 8));
+    int fp[2];
+    sc2(NR_pipe2, fp, 0);
+    T("fallocate pipe", sc4(47, fp[1], 0, 0, 8));
+    sc1(NR_close, fp[0]); sc1(NR_close, fp[1]);
+
+    // flock: owned by the open file description (f and ro are two; a dup shares).
+    T("flock EX", sc2(32, f, 2));
+    T("flock EX|NB from another description", sc2(32, ro, 2 | 4));
+    T("flock SH|NB from another description", sc2(32, ro, 1 | 4));
+    i64 fd2 = sc1(NR_dup, f);
+    T("flock UN through a dup", sc2(32, fd2, 8));
+    T("flock SH|NB now", sc2(32, ro, 1 | 4));
+    T("flock SH|NB shared", sc2(32, f, 1 | 4));
+    T("flock EX|NB while another shares", sc2(32, f, 2 | 4));
+    sc1(NR_close, ro);
+    T("flock EX|NB after the other closed", sc2(32, f, 2 | 4));
+    T("flock bad op", sc2(32, f, 16));
+    T("flock bad fd", sc2(32, 999, 2));
+    sc1(NR_close, fd2);
+    sc1(NR_close, f);
+    sc3(NR_unlinkat, AT_FDCWD, D "/falloc", 0);
+
+    i64 m = sc2(279, "nano", 1 /* MFD_CLOEXEC */);
+    B("memfd_create", m >= 0);
+    T("  write", sc3(NR_write, m, "hello", 5));
+    sc3(NR_lseek, m, 0, 0);
+    char mb[8];
+    T("  read back", sc3(NR_read, m, mb, 8));
+    sc2(NR_fstat, m, &st);
+    T("  size", st.size);
+    T("  nlink", st.nlink);
+    T("  F_GETFD", sc3(NR_fcntl, m, 1, 0));
+    sc1(NR_close, m);
+    T("memfd_create bad flags", sc2(279, "x", 0x100));
+    char longname[300];
+    for (int i = 0; i < 299; i++) longname[i] = 'n';
+    longname[299] = 0;
+    T("memfd_create name too long", sc2(279, longname, 0));
+  }
   // FIONREAD on a regular file: the bytes from the offset to the end.
   {
     i64 f = sc4(NR_openat, AT_FDCWD, D "/fionread", O_CREAT | O_RDWR | O_TRUNC, 0644);

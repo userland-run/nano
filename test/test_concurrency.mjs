@@ -112,6 +112,12 @@ await test("two background pipelines don't share a pipe (per-process pipe ids)",
 
 // A guard against a pathological slowdown, not a benchmark: 0.4 s on an M3,
 // 6.5 s under serialized fork. Coverage instrumentation (c8) is far slower.
+await test("flock: a waiter blocks until the holder lets go; -n reports a held lock", async () => {
+  const { out } = await sh("(flock -x 9; sleep 0.3; echo holder-done) 9>/tmp/l & sleep 0.1; flock -x /tmp/l -c 'echo waiter-got'; wait; " +
+    "flock -n /tmp/l2 -c 'flock -n /tmp/l2 -c \"echo inner\" || echo busy'");
+  eq(out, "holder-done\nwaiter-got\nbusy\n", "lock order");
+});
+
 await test("without working Workers, processes run on the main thread (one warning, no hang)", async () => {
   // A bundle without vm-worker.mjs, a CSP, or shared memory that can't be posted:
   // the Worker can't be spawned, or the attach can't be sent.

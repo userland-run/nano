@@ -8,6 +8,7 @@
 // Mixed into NanoVM.prototype by nanovm.mjs, so `this` is the VM.
 
 import { VM } from "./vm-layout.generated.mjs";
+import { ERRNO } from "../../../kernel/index.mjs";
 import { VM_STRUCT_SIZE, FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_PIPE, FD_CLOEXEC, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, STATUS_OK, REG, FD_TYPE_SOCKET, FD_TYPE_EPOLL, FD_TYPE_EVENTFD, FD_TYPE_TIMERFD } from "./vm-constants.mjs";
 
 class ProcessMethods {
@@ -305,13 +306,49 @@ class ProcessMethods {
     return n;
   }
 
+  /**
+   * flock(2) on `node` for the open file description `owner` (a host fd):
+   * op LOCK_SH 1 / LOCK_EX 2 / LOCK_UN 8, | LOCK_NB 4. Returns 0, -EAGAIN
+   * (LOCK_NB and held), or null: the caller must wait (park and retry).
+   */
+  _flock(node, owner, op) {
+    const locks = (this._flocks ??= new Map());
+    let l = locks.get(node);
+    if (!l) locks.set(node, (l = { ex: -1, sh: new Set() }));
+    const cmd = op & ~4;
+    if (cmd === 8) {
+      if (l.ex === owner) l.ex = -1;
+      l.sh.delete(owner);
+    } else {
+      const others = l.sh.size - (l.sh.has(owner) ? 1 : 0);
+      const busy = cmd === 2 ? (l.ex !== -1 && l.ex !== owner) || others > 0 : l.ex !== -1 && l.ex !== owner;
+      if (busy) return (op & 4) ? -ERRNO.EAGAIN : null;
+      if (cmd === 2) { l.sh.delete(owner); l.ex = owner; } else { if (l.ex === owner) l.ex = -1; l.sh.add(owner); }
+    }
+    if (l.ex === -1 && !l.sh.size) locks.delete(node);
+    return 0;
+  }
+
+  /** The open file description `owner` closed: its flock is released. */
+  _flockDrop(owner) {
+    if (!this._flocks) return;
+    for (const [node, l] of this._flocks) {
+      if (l.ex === owner) l.ex = -1;
+      l.sh.delete(owner);
+      if (l.ex === -1 && !l.sh.size) this._flocks.delete(node);
+    }
+  }
+
   /** A fd referencing (fdType, hostFd) went away: free the object if it was the last. */
   _releaseHost(fdType, hostFd) {
     if (hostFd < 0) return; // sentinel fds (/dev/__snapshot__, /dev/__net__)
     if (fdType !== FD_TYPE_FILE && fdType !== FD_TYPE_DIR && fdType !== FD_TYPE_PIPE) return;
     if (this._hostRefs(fdType, hostFd) > 0) return;
     if (fdType === FD_TYPE_PIPE) { if (this._pipes) this._pipes.delete(hostFd); }
-    else this._memfs.close(hostFd);
+    else {
+      this._flockDrop(hostFd); // the description's flock goes with it
+      this._memfs.close(hostFd);
+    }
   }
 
   /** Clear guest fds (all, or only FD_CLOEXEC ones) in the current table and release what they held. */

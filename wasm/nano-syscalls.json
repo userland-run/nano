@@ -11,6 +11,7 @@
     24,
     25,
     29,
+    32,
     34,
     35,
     36,
@@ -19,8 +20,10 @@
     44,
     45,
     46,
+    47,
     48,
     49,
+    50,
     52,
     53,
     54,
@@ -119,9 +122,11 @@
     267,
     276,
     278,
+    279,
     291,
     293,
-    425
+    425,
+    436
   ],
   "names": {
     "17": "getcwd",
@@ -133,6 +138,7 @@
     "24": "dup3",
     "25": "fcntl",
     "29": "ioctl",
+    "32": "flock",
     "34": "mkdirat",
     "35": "unlinkat",
     "36": "symlinkat",
@@ -141,8 +147,10 @@
     "44": "fstatfs",
     "45": "truncate",
     "46": "ftruncate",
+    "47": "fallocate",
     "48": "faccessat",
     "49": "chdir",
+    "50": "fchdir",
     "52": "fchmod",
     "53": "fchmodat",
     "54": "fchownat",
@@ -241,8 +249,10 @@
     "267": "syncfs",
     "276": "renameat2",
     "278": "getrandom",
+    "279": "memfd_create",
     "291": "statx",
     "293": "rseq",
-    "425": "io_uring_setup"
+    "425": "io_uring_setup",
+    "436": "close_range"
   }
 }
