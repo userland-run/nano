@@ -1,6 +1,6 @@
 {
   "name": "@userland-run/nano",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "NanoVM \u2014 a RISC-V Linux userland emulator, a host-engine Node.js runtime, a WASI runner and a sandboxed JS engine for the browser (userland.run)",
   "type": "module",
   "license": "AGPL-3.0-only OR LicenseRef-UEL",

@@ -1,5 +1,5 @@
 {
-  "nano_version": "0.4.0",
+  "nano_version": "0.5.0",
   "source": "runners/riscv/src/syscall.rs",
   "supported": [
     17,
