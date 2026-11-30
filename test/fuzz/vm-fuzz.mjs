@@ -174,6 +174,14 @@ const TARGETS = {
     const dv = new DataView(data.buffer);
     dv.setBigUint64(IOV, BigInt(DATA), true); dv.setBigUint64(IOV + 8, 64n, true);
     dv.setBigUint64(IOV + 16, BigInt(DATA + ESC), true); dv.setBigUint64(IOV + 24, BigInt(r.pick([0, 1, 1024, 0x7fffffff])), true);
+    // A struct itimerval { interval 0, value 2 s } for the case's first call:
+    // a call that blocks for good (a read of its own empty pipe — real
+    // blocking since concurrent processes) ends the case with SIGALRM, as a
+    // syscall fuzzer on Linux arms alarm(); it also exercises a signal
+    // interrupting a parked call. Fixed bytes, so no randomness is consumed
+    // and earlier repro seeds stay valid.
+    const ITV = IOV + 32;
+    dv.setBigUint64(ITV + 16, 2n, true);
     const SCRATCH = BigInt(DATA + 0x1000);
     const arg = () => r.pick([
       () => BigInt(r.int(8)), () => BigInt(r.int(16)) - 4n, () => r.u64(), () => BigInt(r.u32()),
@@ -181,9 +189,12 @@ const TARGETS = {
       () => BigInt(r.pick([0, 1, 2, 64, 1024, 4096, 65536])), () => -100n & 0xffffffffffffffffn, // AT_FDCWD
     ])();
     const n = 4 + r.int(40);
-    const table = new Uint8Array((n + 1) * 56);
+    const table = new Uint8Array((n + 2) * 56);
     const tv = new DataView(table.buffer);
-    for (let i = 0; i < n; i++) {
+    tv.setBigUint64(0, 103n, true); // setitimer(ITIMER_REAL, &itv, NULL)
+    tv.setBigUint64(16, BigInt(DATA + ITV), true);
+    for (let j = 0; j < n; j++) {
+      const i = j + 1;
       const nr = r.int(10) === 0 ? r.int(500) : r.pick(NRS);
       if (NO.has(nr)) { tv.setBigUint64(i * 56, 172n, true); continue; } // getpid instead
       tv.setBigUint64(i * 56, BigInt(nr), true);
@@ -194,7 +205,7 @@ const TARGETS = {
         tv.setBigUint64(i * 56 + 24, BigInt(r.int(1024)), true);
       }
     }
-    tv.setBigUint64(n * 56, 94n, true); // exit_group(0)
+    tv.setBigUint64((n + 1) * 56, 94n, true); // exit_group(0)
     // t0 = &table; loop { a7,a0..a5 = *t0; ecall; t0 += 56 }
     const TABLE_AT = 0x2000; // file offset, after the code page
     // auipc t0, 1 → t0 = pc + 4096 = the table (TABLE_AT = CODE_OFF + 0x1000).
@@ -205,7 +216,7 @@ const TARGETS = {
   },
 };
 // The table must fit between the code page and the data area.
-if (56 * 45 > 0x1000) throw new Error("syscall table overflows its page");
+if (56 * 46 > 0x1000) throw new Error("syscall table overflows its page");
 
 const DEFAULT_CASES = { decode: 400, elf: 300, sys: 300 };
 if (process.env.FUZZ_DUMP) { // write one case's ELF for debugging: FUZZ_DUMP=path --target T --case I
