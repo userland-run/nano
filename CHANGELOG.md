@@ -10,6 +10,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Breaking
 - **wasm ABI 2** (`vm_abi_version()` = 2). The host refuses an ABI 1 `nano.wasm`, and a
   wasm without the handshake, which 0.4 still accepted with a warning. Use the host and the
@@ -333,7 +335,8 @@ What to change when upgrading from 0.4 (details below):
 - First release: an RV64GC Linux userland emulator compiled to WebAssembly. It runs BusyBox
   and Node.js in the browser, with an in-memory filesystem and snapshots.
 
-[Unreleased]: https://github.com/userland-run/nano/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/userland-run/nano/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/userland-run/nano/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/userland-run/nano/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/userland-run/nano/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/userland-run/nano/compare/v0.2.2...v0.3.0
