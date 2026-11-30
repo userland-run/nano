@@ -131,6 +131,10 @@ const SYS_CONNECT: u64 = 203;
 const SYS_GETSOCKNAME: u64 = 204;
 const SYS_GETPEERNAME: u64 = 205;
 const SYS_SENDTO: u64 = 206;
+const SYS_SENDMSG: u64 = 211;
+const SYS_RECVMSG: u64 = 212;
+const SYS_SENDFILE: u64 = 71;
+const SYS_COPY_FILE_RANGE: u64 = 285;
 const SYS_RECVFROM: u64 = 207;
 const SYS_SETSOCKOPT: u64 = 208;
 const SYS_GETSOCKOPT: u64 = 209;
@@ -1562,6 +1566,45 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_GETSOCKOPT => sys_getsockopt(vm, a0 as i32, a1 as i32, a2 as i32, a3, a4),
         SYS_SHUTDOWN => sys_shutdown(vm, a0 as i32, a1 as i32),
         SYS_SENDTO => sys_sendto(vm, a0 as i32, a1, a2 as u32, a3 as i32),
+        SYS_SENDMSG => sys_msg(vm, a0 as i32, a1, true),
+        SYS_RECVMSG => sys_msg(vm, a0 as i32, a1, false),
+        // sendfile(out_fd, in_fd, offset*, count): a file to a file, pipe or the
+        // console (the host's). A socket isn't supported: EINVAL, which callers
+        // (busybox, libuv) answer by falling back to read / write.
+        SYS_SENDFILE => {
+            let (to, ti) = (fd_type_of(vm, a0 as i32), fd_type_of(vm, a1 as i32));
+            if to == FD_TYPE_NONE || ti == FD_TYPE_NONE {
+                EBADF
+            } else if ti != FD_TYPE_FILE || !matches!(to, FD_TYPE_FILE | FD_TYPE_PIPE | FD_TYPE_STDOUT | FD_TYPE_STDERR) {
+                EINVAL
+            } else if a2 != 0 && !mem::range_ok(a2, 8) {
+                EFAULT
+            } else {
+                sys_fs_request(vm, SYS_SENDFILE as i32, a0 as i32, 0, a1 as i64, a2 as i64);
+                vm.fs_request.arg3 = a3.min(0x7fff_f000) as i64;
+                return;
+            }
+        }
+        // copy_file_range(fd_in, off_in*, fd_out, off_out*, len, flags): file to file.
+        SYS_COPY_FILE_RANGE => {
+            let (ti, to) = (fd_type_of(vm, a0 as i32), fd_type_of(vm, a2 as i32));
+            if a5 != 0 {
+                EINVAL
+            } else if ti == FD_TYPE_NONE || to == FD_TYPE_NONE {
+                EBADF
+            } else if ti == FD_TYPE_DIR || to == FD_TYPE_DIR {
+                -21 // EISDIR
+            } else if ti != FD_TYPE_FILE || to != FD_TYPE_FILE {
+                EINVAL
+            } else if (a1 != 0 && !mem::range_ok(a1, 8)) || (a3 != 0 && !mem::range_ok(a3, 8)) {
+                EFAULT
+            } else {
+                sys_fs_request(vm, SYS_COPY_FILE_RANGE as i32, a0 as i32, 0, a1 as i64, a2 as i64);
+                vm.fs_request.arg3 = a3 as i64;
+                vm.fs_request.buf_ptr = a4.min(0x7fff_f000) as u32;
+                return;
+            }
+        }
         SYS_RECVFROM => sys_recvfrom(vm, a0 as i32, a1, a2 as u32, a3 as i32),
         SYS_SOCKETPAIR => sys_socketpair(vm, a0 as i32, a1 as i32, a2 as i32, a3),
 
@@ -4994,6 +5037,62 @@ unsafe fn sys_shutdown(vm: &mut Vm, fd: i32, _how: i32) -> i64 {
     // Wake epoll threads so peer sees the shutdown
     wake_epoll_threads(vm);
     0
+}
+
+/// sendmsg / recvmsg(fd, msghdr, flags) on a socket: the iovecs in turn, as
+/// writev / readv do (a receive stops at a short read). No ancillary data:
+/// passing fds (SCM_RIGHTS) isn't supported, EOPNOTSUPP. A receive reports
+/// no source address, no control data and no flags.
+unsafe fn sys_msg(vm: &mut Vm, fd: i32, msg: u64, send: bool) -> i64 {
+    // struct msghdr { name; u32 namelen; iov; u64 iovlen; control; u64 controllen; i32 flags; }
+    if !mem::user_readable(msg, 56) {
+        return EFAULT;
+    }
+    if get_socket_slot(vm, fd) < 0 {
+        return not_a_socket(vm, fd);
+    }
+    let iov = mem::read_u64(vm.ram_base, msg + 16);
+    let iovlen = mem::read_u64(vm.ram_base, msg + 24);
+    if iovlen > IOV_MAX as u64 {
+        return -90; // EMSGSIZE
+    }
+    if !mem::range_ok(iov, iovlen * 16) {
+        return EFAULT;
+    }
+    if send && mem::read_u64(vm.ram_base, msg + 40) != 0 {
+        return -95; // EOPNOTSUPP: ancillary data
+    }
+    if !send {
+        // Set up front: a receive that parks completes as a plain read.
+        mem::write_u32(vm.ram_base, msg + 8, 0); // msg_namelen
+        mem::write_u64(vm.ram_base, msg + 40, 0); // msg_controllen
+        mem::write_u32(vm.ram_base, msg + 48, 0); // msg_flags
+    }
+    let mut total: i64 = 0;
+    let mut i = 0u64;
+    while i < iovlen {
+        let base = mem::read_u64(vm.ram_base, iov + i * 16);
+        let len = mem::read_u64(vm.ram_base, iov + i * 16 + 8) as u32;
+        // A later buffer is read only if data is there (a wait would lose what we have).
+        if !send && total > 0 && fd_readiness(vm, fd) & EPOLLIN == 0 {
+            break;
+        }
+        if len > 0 {
+            let r = if send { sock_write(vm, fd, base, len) } else { sock_read(vm, fd, base, len) };
+            if r < 0 || vm.status == STATUS_FS_PENDING {
+                if total > 0 && r < 0 {
+                    break;
+                }
+                return if r < 0 { r } else { total + r };
+            }
+            total += r;
+            if !send && (r as u32) < len {
+                break; // a stream receive returns what's there
+            }
+        }
+        i += 1;
+    }
+    total
 }
 
 unsafe fn sys_sendto(vm: &mut Vm, fd: i32, buf: u64, count: u32, _flags: i32) -> i64 {

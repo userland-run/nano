@@ -72,6 +72,22 @@ int main(void) {
   if (sv[0] >= 0) {
     T("socketpair write", sc3(NR_write, sv[0], "hi", 2));
     T("socketpair read", sc3(NR_read, sv[1], buf, 16));
+    // sendmsg / recvmsg: the iovecs in turn.
+    struct iov { const void *base; u64 len; } out[2] = {{"ab", 2}, {"cde", 3}};
+    struct { void *name; u32 namelen, pad; void *iov; u64 iovlen; void *control; u64 controllen; i32 flags, pad2; } mh = {0};
+    mh.iov = out; mh.iovlen = 2;
+    T("sendmsg two iovecs", sc3(211, sv[0], (i64)&mh, 0));
+    char r1[3] = {0}, r2[8] = {0};
+    struct iov in[2] = {{r1, 2}, {r2, 8}};
+    struct { void *name; u32 namelen, pad; void *iov; u64 iovlen; void *control; u64 controllen; i32 flags, pad2; } rh = {0};
+    rh.iov = in; rh.iovlen = 2; rh.namelen = 99; rh.flags = 7;
+    T("recvmsg two iovecs", sc3(212, sv[1], (i64)&rh, 0));
+    S("  first iovec", r1);
+    S("  second iovec", r2);
+    T("  msg_namelen", rh.namelen);
+    T("  msg_flags", rh.flags);
+    T("sendmsg on a non-socket", sc3(211, 1, (i64)&mh, 0));
+    T("recvmsg bad msghdr", sc3(212, sv[1], 8, 0));
   }
   return 0;
 }

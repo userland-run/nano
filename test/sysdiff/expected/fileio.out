@@ -58,6 +58,22 @@ mmap SHARED|PROT_WRITE on a read-only fd: -EACCES
 mmap PRIVATE|PROT_WRITE on a read-only fd ok: 0
 mmap a write-only fd: -EACCES
 mmap neither SHARED nor PRIVATE: -EINVAL
+sendfile file to pipe, offset pointer: 5
+  offset advanced: 7
+  file offset untouched: 10
+  pipe got: 23456
+sendfile file to file, file offset: 3
+  source offset: 10
+sendfile from a pipe: -EINVAL
+sendfile bad fd: -EBADF
+copy_file_range with offsets: 4
+  off_in: 4
+  off_out: 7
+  dst: 7890123
+copy_file_range flags: -EINVAL
+copy_file_range overlapping in one file: -EINVAL
+copy_file_range to a pipe: -EINVAL
+copy_file_range to O_APPEND: -EBADF
 FIONREAD file: 0
 FIONREAD file bytes past the offset: 7
 statfs dir: 0

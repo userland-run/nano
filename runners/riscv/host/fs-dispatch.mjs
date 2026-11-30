@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_PSELECT6, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_PSELECT6, SYS_SENDFILE, SYS_COPY_FILE_RANGE, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -376,6 +376,50 @@ export const fsDispatch = {
             result = newGfd;
           }
         }
+        break;
+      }
+
+      case SYS_SENDFILE:
+      case SYS_COPY_FILE_RANGE: {
+        // sendfile: gfd = out, arg1 = in, arg2 = &offset (or 0), arg3 = count.
+        // copy_file_range: gfd = in, arg1 = &off_in, arg2 = out, arg3 = &off_out, bufPtr = len.
+        const sf = syscallNr === SYS_SENDFILE;
+        const inFe = this._fdRead(dv, sf ? arg1 : gfd), outFe = this._fdRead(dv, sf ? gfd : arg2);
+        const inDesc = this._desc(inFe);
+        const inPtr = (sf ? arg2 : arg1) >>> 0, outPtr = sf ? 0 : arg3 >>> 0;
+        const want = sf ? arg3 : bufPtr;
+        if (!inDesc || (inDesc.flags & 3) === 1) { result = -ERRNO.EBADF; break; }
+        const outDesc = outFe.fd_type === FD_TYPE_FILE ? this._desc(outFe) : null;
+        if (outFe.fd_type === FD_TYPE_FILE && (!outDesc || (outDesc.flags & 3) === 0)) { result = -ERRNO.EBADF; break; }
+        if (!sf && (outDesc.flags & O_APPEND)) { result = -ERRNO.EBADF; break; }
+        const readI64 = (p) => Number(dv.getBigInt64(ramPtr + p, true));
+        const inPos = inPtr ? readI64(inPtr) : inDesc.offset;
+        const outPos = outPtr ? readI64(outPtr) : outDesc ? outDesc.offset : 0;
+        if (inPos < 0 || outPos < 0) { result = -ERRNO.EINVAL; break; }
+        if (!sf && inDesc.node === outDesc.node && inPos < outPos + want && outPos < inPos + want) { result = -ERRNO.EINVAL; break; }
+        let n = Math.max(0, Math.min(want, inDesc.node.size - inPos));
+        if (outFe.fd_type === FD_TYPE_PIPE) {
+          if (this._pipeBroken(outFe.host_fd)) { result = -ERRNO.EPIPE; break; }
+          const room = this.constructor.PIPE_CAPACITY - (this._pipes?.get(outFe.host_fd)?.avail ?? 0);
+          if (n > 0 && room <= 0) {
+            if (outFe.flags & O_NONBLOCK) { result = -ERRNO.EAGAIN; break; }
+            this._parkCurrent();
+            return;
+          }
+          n = Math.min(n, Math.max(room, 0));
+        }
+        const bytes = new Uint8Array(n);
+        if (n) memfs.readInto(inFe.host_fd, bytes, 0, n, inPos);
+        if (n && sf) this._bridgeWrite(outFe, gfd, bytes);
+        else if (n) {
+          const w = memfs.writeFrom(outFe.host_fd, bytes, outPos);
+          if (w < 0) { result = w; break; }
+          n = w;
+        }
+        // Advance the offsets: the pointed-to ones, else the descriptions'.
+        if (inPtr) { dv.setBigInt64(ramPtr + inPtr, BigInt(inPos + n), true); this._noteWrite(inPtr, 8); } else inDesc.offset = inPos + n;
+        if (!sf) { if (outPtr) { dv.setBigInt64(ramPtr + outPtr, BigInt(outPos + n), true); this._noteWrite(outPtr, 8); } else outDesc.offset = outPos + n; }
+        result = n;
         break;
       }
 

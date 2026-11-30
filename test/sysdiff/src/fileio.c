@@ -154,6 +154,42 @@ int main(void) {
     sc1(NR_close, ro); sc1(NR_close, wo); sc1(NR_close, f);
     sc3(NR_unlinkat, AT_FDCWD, D "/shared", 0);
   }
+  // sendfile / copy_file_range.
+  {
+    i64 src = sc4(NR_openat, AT_FDCWD, D "/src", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    sc3(NR_write, src, "0123456789", 10);
+    int sp[2];
+    sc2(NR_pipe2, sp, 0);
+    i64 off = 2;
+    T("sendfile file to pipe, offset pointer", sc4(NR_sendfile, sp[1], src, &off, 5));
+    T("  offset advanced", off);
+    T("  file offset untouched", sc3(NR_lseek, src, 0, 1 /* SEEK_CUR */));
+    char pb[8] = {0};
+    sc3(NR_read, sp[0], pb, 8);
+    S("  pipe got", pb);
+    sc3(NR_lseek, src, 7, 0);
+    i64 dst = sc4(NR_openat, AT_FDCWD, D "/dst", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    T("sendfile file to file, file offset", sc4(NR_sendfile, dst, src, 0, 100));
+    T("  source offset", sc3(NR_lseek, src, 0, 1));
+    T("sendfile from a pipe", sc4(NR_sendfile, dst, sp[0], 0, 4));
+    T("sendfile bad fd", sc4(NR_sendfile, dst, 999, 0, 4));
+    i64 oi = 0, oo = 3;
+    T("copy_file_range with offsets", sc6(285, src, (i64)&oi, dst, (i64)&oo, 4, 0));
+    T("  off_in", oi);
+    T("  off_out", oo);
+    char db[16] = {0};
+    sc4(NR_pread64, dst, db, 15, 0);
+    S("  dst", db);
+    T("copy_file_range flags", sc6(285, src, (i64)&oi, dst, (i64)&oo, 4, 1));
+    oi = 0; oo = 2;
+    T("copy_file_range overlapping in one file", sc6(285, src, (i64)&oi, src, (i64)&oo, 4, 0));
+    T("copy_file_range to a pipe", sc6(285, src, (i64)&oi, sp[1], 0, 4, 0));
+    i64 ap = sc4(NR_openat, AT_FDCWD, D "/dst", O_RDWR | 0x400 /* O_APPEND */, 0);
+    T("copy_file_range to O_APPEND", sc6(285, src, (i64)&oi, ap, 0, 4, 0));
+    sc1(NR_close, ap); sc1(NR_close, sp[0]); sc1(NR_close, sp[1]); sc1(NR_close, src); sc1(NR_close, dst);
+    sc3(NR_unlinkat, AT_FDCWD, D "/src", 0);
+    sc3(NR_unlinkat, AT_FDCWD, D "/dst", 0);
+  }
   // FIONREAD on a regular file: the bytes from the offset to the end.
   {
     i64 f = sc4(NR_openat, AT_FDCWD, D "/fionread", O_CREAT | O_RDWR | O_TRUNC, 0644);

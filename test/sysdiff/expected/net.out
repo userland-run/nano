@@ -34,3 +34,11 @@ getsockopt on non-socket: -ENOTSOCK
 socketpair AF_UNIX: 0
 socketpair write: 2
 socketpair read: 2
+sendmsg two iovecs: 5
+recvmsg two iovecs: 5
+  first iovec: ab
+  second iovec: cde
+  msg_namelen: 0
+  msg_flags: 0
+sendmsg on a non-socket: -ENOTSOCK
+recvmsg bad msghdr: -EFAULT
