@@ -15,6 +15,7 @@ marked *undocumented* are exported but not yet documented, so they carry no prom
 The in-memory POSIX filesystem behind the VFS root: inodes with hardlinks, symlinks, and open-file descriptions that dup'd and forked fds share.
 
 - `static deserialize(data: any)` — A MemFS rebuilt from `serialize()` output.
+- `dev: number` — The device number stat reports (st_dev). Inode numbers are per MemFS, so KernelVfs gives each mount its own device, as Linux does: (st_dev, st_ino) then names one file across mounts.
 - `root` — The root directory node.
 - `openFiles: Map<any, any>` — Open-file descriptions by host fd: `{ node, flags, offset }`. Guest fds that were dup'd or forked share one entry, so they share the offset and status flags.
 - `nextHostFd: number` — The next host fd `open()` hands out.

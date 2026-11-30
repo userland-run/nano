@@ -1,7 +1,7 @@
 mkdirat: 0
 mkdirat exists: -EEXIST
 openat creat: 3
-fchownat root:root: 0
+fchownat own uid:gid: 0
 fchownat missing: -ENOENT
 fchown open fd: 0
 fchown bad fd: -EBADF

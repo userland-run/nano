@@ -24,11 +24,13 @@ int main(void) {
   T("mkdirat", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
   T("mkdirat exists", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
   i64 fd = T("openat creat", sc4(NR_openat, AT_FDCWD, D "/a", O_CREAT | O_RDWR | O_TRUNC, 0644));
-  // chown as root: to root:root succeeds for what exists (nano stores no owners).
-  T("fchownat root:root", sc5(54, AT_FDCWD, D "/a", 0, 0, 0));
-  T("fchownat missing", sc5(54, AT_FDCWD, D "/nope", 0, 0, 0));
-  T("fchown open fd", sc3(55, fd, 0, 0));
-  T("fchown bad fd", sc3(55, 999, 0, 0));
+  // chown to the caller's own uid:gid succeeds for any user (the oracle runs
+  // unprivileged, nano as root); nano stores no owners.
+  i64 uid = sc6(174, 0, 0, 0, 0, 0, 0), gid = sc6(176, 0, 0, 0, 0, 0, 0);
+  T("fchownat own uid:gid", sc5(54, AT_FDCWD, D "/a", uid, gid, 0));
+  T("fchownat missing", sc5(54, AT_FDCWD, D "/nope", uid, gid, 0));
+  T("fchown open fd", sc3(55, fd, uid, gid));
+  T("fchown bad fd", sc3(55, 999, uid, gid));
   // statfs / fstatfs: the figures differ by filesystem; the block size and name
   // length don't (4096 / 255 on tmpfs, ext4 and overlayfs alike).
   {
