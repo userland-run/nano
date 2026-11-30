@@ -73,6 +73,11 @@
     "busybox seq": [
       "busybox.seq"
     ],
+    "busybox ls": [
+      "busybox.ls",
+      "emulator.syscall.getdents64",
+      "emulator.syscall.newfstatat"
+    ],
     "devenv node": [
       "devenv.node"
     ],
@@ -93,7 +98,8 @@
     ],
     "Net bridge streaming unit tests": [
       "kernel.net.ports",
-      "nodert.net.llm"
+      "nodert.net.llm",
+      "catalog.net.bridge"
     ],
     "kernel/test_bus": [
       "kernel.bus.async",
@@ -197,7 +203,8 @@
       "wasm.preopen.escape",
       "wasm.inspect",
       "wasm.cache",
-      "wasm.threads"
+      "wasm.threads",
+      "wasm.stats"
     ],
     "WASI service runner": [
       "wasm.service.runner",
@@ -287,7 +294,19 @@
       "emulator.net.bind-listen-accept",
       "emulator.net.connect",
       "emulator.net.sendto-recvfrom",
-      "emulator.ipc.pipe"
+      "emulator.ipc.pipe",
+      "emulator.syscall.getdents64",
+      "emulator.syscall.readlinkat",
+      "emulator.syscall.renameat2",
+      "emulator.syscall.utimensat",
+      "emulator.syscall.chdir",
+      "emulator.syscall.epoll",
+      "emulator.syscall.mprotect",
+      "emulator.syscall.madvise",
+      "emulator.syscall.ppoll",
+      "emulator.net.socketpair",
+      "emulator.thread.futex",
+      "emulator.syscall.ioctl"
     ],
     "wasi-testsuite (wasip1)": [
       "wasm.wasi.shim"

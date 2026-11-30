@@ -364,6 +364,7 @@ else
     run_bb_test hostname   "nanovm"      grep   hostname
     run_bb_test printf     "42"          grep   printf '%d\n' 42
     run_bb_test seq        "1"           grep   seq 1 3
+    run_bb_test ls         "nums.txt"    grep   ls -la /test
 fi
 
 echo ""
