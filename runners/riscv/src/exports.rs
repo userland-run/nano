@@ -26,6 +26,7 @@ pub extern "C" fn vm_create(ram_size: i32) -> i32 {
 
     // Zero the RAM
     unsafe {
+        crate::syscall::BOOT_MS = crate::host::host_now_ms(); // CLOCK_MONOTONIC's zero
         core::ptr::write_bytes(ram_ptr as *mut u8, 0, ram_size as usize + mem::RAM_GUARD_PAD as usize);
         mem::set_ram_limit(ram_size as u32);
     }
@@ -71,7 +72,9 @@ pub unsafe extern "C" fn vm_step(vm_ptr: u32, budget: i32) -> i32 {
             return budget; // terminated by the signal: nothing executed
         }
     }
+    let t0 = crate::host::host_now_ms();
     let result = cpu::exec(vm, budget);
+    crate::syscall::CPU_MS += crate::host::host_now_ms() - t0; // this process's CPU time
     // An illegal instruction / breakpoint with a handler installed runs it.
     if vm.status == STATUS_FAULT {
         crate::syscall::fault_to_handler(vm);
@@ -317,6 +320,12 @@ pub unsafe extern "C" fn vm_shared_maps_count() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn vm_shared_unmap(start: u32, end: u32) {
     crate::syscall::shared_unmap(start as u64, end as u64);
+}
+
+/// This instance is a forked child: it has no timers and no CPU time yet.
+#[no_mangle]
+pub unsafe extern "C" fn vm_fork_child() {
+    crate::syscall::fork_child_reset();
 }
 
 /// Raise a signal on the VM from the host (e.g. SIGWINCH on resize, SIGTERM).

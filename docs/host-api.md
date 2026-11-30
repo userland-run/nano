@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-96 exports, from `runners/riscv/src/*.rs`.
+97 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -63,6 +63,7 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_evloop_load` | `()` | — |
 | `vm_evloop_size` | `() -> u32` | Event-loop statics (epoll interest list, eventfd/timerfd tables + counters) that reset_statics() clears. dump copies them into a scratch buffer and returns its address; the host reads it into snapshot() and writes it back before load() in restoreAndRun() — so a warm-restored server's libuv loop keeps its fd watches. Paired with vm_sockets_ptr/size. |
 | `vm_exit_code` | `(vm_ptr: u32) -> i32` | — |
+| `vm_fork_child` | `()` | This instance is a forked child: it has no timers and no CPU time yet. |
 | `vm_fork_exit` | `(vm_ptr: u32)` | The forked child exited: release its VM-local fds and pop the parent's recorded table. Called before the host restores the parent's Vm struct. |
 | `vm_fork_hold` | `(vm_ptr: u32) -> i32` | Serialized fork: record the parent's fd table so a child closing an inherited socket / eventfd / timerfd / epoll fd doesn't free the parent's object. Called by the host when it snapshots the parent at clone(). Returns 0, or -1 if fork nesting is too deep (then skip vm_fork_exit for it). |
 | `vm_fs_path_cap` | `() -> u32` | Capacity of each vm_fs_path*_ptr buffer, including the NUL. |

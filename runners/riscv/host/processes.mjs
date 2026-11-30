@@ -161,8 +161,10 @@ class ProcessMethods {
     const cX = this._exports, cdv = new DataView(this._memory.buffer);
     if (cX.vm_reset_blocks) cX.vm_reset_blocks();
     if (cX.vm_set_pid) cX.vm_set_pid(v, childPid, parentPid);
-    // Pending terminal input stays with the terminal (tty-device.mjs), not copied.
+    // Pending terminal input stays with the terminal (tty-device.mjs), not copied;
+    // timers and CPU time aren't inherited either.
     cX.vm_stdin_reset?.();
+    cX.vm_fork_child?.();
     this._pgFork(parentPid, childPid);
     this._shmFork(parentPid, childPid);
     if (stack) cdv.setBigUint64(v + REG(2), BigInt(stack), true);

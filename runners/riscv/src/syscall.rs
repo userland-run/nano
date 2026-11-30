@@ -77,6 +77,11 @@ const SYS_RT_SIGPENDING: u64 = 136;
 const SYS_RT_SIGSUSPEND: u64 = 133;
 const SYS_RT_SIGTIMEDWAIT: u64 = 137;
 const SYS_GETITIMER: u64 = 102;
+const SYS_TIMER_CREATE: u64 = 107;
+const SYS_TIMER_GETTIME: u64 = 108;
+const SYS_TIMER_GETOVERRUN: u64 = 109;
+const SYS_TIMER_SETTIME: u64 = 110;
+const SYS_TIMER_DELETE: u64 = 111;
 const SYS_SETITIMER: u64 = 103;
 const SYS_TKILL: u64 = 130;
 const SYS_TGKILL: u64 = 131;
@@ -418,6 +423,7 @@ const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
 pub const SI_TKILL: i32 = -6;
+pub const SI_TIMER: i32 = -2;
 
 // rt_sigframe layout (Linux riscv64).
 const FRAME_SIZE: u64 = 128 + 960;
@@ -449,6 +455,54 @@ static mut SUSPEND_MASK: u64 = 0;
 static mut SUSPENDED: bool = false;
 
 /// ITIMER_REAL (setitimer/alarm): next expiry and period, host ms (0 = off).
+/// The VM's boot instant (host ms): CLOCK_MONOTONIC / BOOTTIME count from it.
+/// Set by vm_create; a forked process has its parent's.
+pub static mut BOOT_MS: f64 = 0.0;
+/// Host time this process has spent executing (its vm_step slices): the
+/// CPU-time clocks, times() and getrusage.
+pub static mut CPU_MS: f64 = 0.0;
+
+/// Time since boot (ms): CLOCK_MONOTONIC.
+pub unsafe fn mono_ms() -> f64 {
+    host::host_now_ms() - BOOT_MS
+}
+
+/// Clock `clk` now (ms), or None for a clock that doesn't exist.
+unsafe fn clock_ms(clk: i32) -> Option<f64> {
+    match clk {
+        0 | 5 | 8 | 11 => Some(host::host_now_ms()), // REALTIME, _COARSE, _ALARM, TAI
+        1 | 4 | 6 | 7 | 9 => Some(mono_ms()),        // MONOTONIC, _RAW, _COARSE, BOOTTIME, _ALARM
+        2 | 3 => Some(CPU_MS),                        // PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID
+        _ => None,
+    }
+}
+
+/// A POSIX timer (timer_create): its clock, how it notifies, and its next
+/// expiry in that clock's time (ms).
+#[derive(Clone, Copy)]
+struct PTimer {
+    used: bool,
+    armed: bool,
+    clock: i32,
+    notify: i32,
+    signo: u32,
+    value: u64,
+    deadline: f64,
+    interval: f64,
+    overrun: i32,
+}
+const PT0: PTimer = PTimer { used: false, armed: false, clock: 0, notify: 0, signo: 0, value: 0, deadline: 0.0, interval: 0.0, overrun: 0 };
+const MAX_PTIMERS: usize = 32;
+static mut PTIMERS: [PTimer; MAX_PTIMERS] = [PT0; MAX_PTIMERS];
+
+/// A forked child: no timers, no CPU time yet (Linux doesn't inherit them).
+pub unsafe fn fork_child_reset() {
+    PTIMERS = [PT0; MAX_PTIMERS];
+    ITIMER_DEADLINE = 0.0;
+    ITIMER_INTERVAL = 0.0;
+    CPU_MS = 0.0;
+}
+
 static mut ITIMER_DEADLINE: f64 = 0.0;
 static mut ITIMER_INTERVAL: f64 = 0.0;
 
@@ -620,6 +674,10 @@ unsafe fn setup_frame(vm: &mut Vm, sig: u32) {
     mem::write_u32(base, frame + 8, info.code as u32);
     if matches!(sig, 4 | 5 | 7 | 8 | 11) && info.code > 0 {
         mem::write_u64(base, frame + 16, info.addr); // si_addr (a fault)
+    } else if info.code == SI_TIMER {
+        mem::write_u32(base, frame + 16, info.pid as u32); // si_timerid
+        mem::write_u32(base, frame + 20, info.status as u32); // si_overrun
+        mem::write_u64(base, frame + 24, info.addr); // si_value
     } else {
         mem::write_u32(base, frame + 16, info.pid as u32); // si_pid
         mem::write_u32(base, frame + 20, 0); // si_uid
@@ -697,6 +755,7 @@ pub unsafe fn fault_to_handler(vm: &mut Vm) -> bool {
 
 /// Raise SIGALRM if the ITIMER_REAL timer is due (re-arming a periodic one).
 pub unsafe fn check_timers(vm: &mut Vm) {
+    check_ptimers(vm);
     if ITIMER_DEADLINE <= 0.0 {
         return;
     }
@@ -706,6 +765,130 @@ pub unsafe fn check_timers(vm: &mut Vm) {
     }
     raise_signal_info(vm, 14, SigInfo { code: SI_KERNEL, pid: 0, status: 0, addr: 0 });
     ITIMER_DEADLINE = if ITIMER_INTERVAL > 0.0 { (ITIMER_DEADLINE + ITIMER_INTERVAL).max(now) } else { 0.0 };
+}
+
+/// Fire the POSIX timers that are due. A periodic one that missed expiries
+/// counts them as overruns, and so does one whose signal is still pending
+/// (Linux queues a timer's signal once).
+unsafe fn check_ptimers(vm: &mut Vm) {
+    let mut i = 0;
+    while i < MAX_PTIMERS {
+        let t = PTIMERS[i];
+        if t.used && t.armed {
+            let now = clock_ms(t.clock).unwrap_or(0.0);
+            if now >= t.deadline {
+                let mut extra = 0i32;
+                if t.interval > 0.0 {
+                    let n = ((now - t.deadline) / t.interval) as u64 as f64; // whole periods missed
+                    extra = n.min(i32::MAX as f64) as i32;
+                    PTIMERS[i].deadline = t.deadline + (n + 1.0) * t.interval;
+                } else {
+                    PTIMERS[i].armed = false;
+                }
+                if t.notify != 1 {
+                    let s = t.signo as usize;
+                    let queued = vm.sig_pending & (1u64 << (s - 1)) != 0
+                        && SIG_INFO[s].code == SI_TIMER
+                        && SIG_INFO[s].pid == i as i32;
+                    if queued {
+                        PTIMERS[i].overrun = PTIMERS[i].overrun.saturating_add(1 + extra);
+                        SIG_INFO[s].status = PTIMERS[i].overrun;
+                    } else {
+                        PTIMERS[i].overrun = extra;
+                        raise_signal_info(vm, t.signo, SigInfo { code: SI_TIMER, pid: i as i32, status: extra, addr: t.value });
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// timer_create(clockid, sevp, timerid): SIGEV_SIGNAL (default: SIGALRM with
+/// the id as its value), SIGEV_NONE, SIGEV_THREAD_ID (a thread of ours).
+unsafe fn sys_timer_create(vm: &mut Vm, clk: i32, sevp: u64, idp: u64) -> i64 {
+    if clock_ms(clk).is_none() {
+        return EINVAL;
+    }
+    let (mut value, mut signo, mut notify) = (0u64, 14u32, 0i32);
+    if sevp != 0 {
+        if !mem::range_ok(sevp, 20) {
+            return EFAULT;
+        }
+        value = mem::read_u64(vm.ram_base, sevp);
+        signo = mem::read_u32(vm.ram_base, sevp + 8);
+        notify = mem::read_i32(vm.ram_base, sevp + 12);
+        let tid = mem::read_i32(vm.ram_base, sevp + 16);
+        match notify {
+            1 => {}
+            // SIGEV_SIGNAL, SIGEV_THREAD (the kernel signals; the C library makes the thread),
+            // SIGEV_THREAD_ID.
+            0 | 2 | 4 if signo >= 1 && signo as usize <= NSIG => {
+                if notify == 4 && !vm.thread_tids.iter().any(|&t| t == tid) && tid != vm.pid.max(1) {
+                    return EINVAL;
+                }
+            }
+            _ => return EINVAL, // a bad signal, an unknown kind
+        }
+    }
+    if !mem::range_ok(idp, 4) {
+        return EFAULT;
+    }
+    let slot = match (0..MAX_PTIMERS).find(|&i| !PTIMERS[i].used) {
+        Some(s) => s,
+        None => return EAGAIN,
+    };
+    if sevp == 0 {
+        value = slot as u64;
+    }
+    PTIMERS[slot] = PTimer { used: true, armed: false, clock: clk, notify, signo, value, deadline: 0.0, interval: 0.0, overrun: 0 };
+    mem::write_u32(vm.ram_base, idp, slot as u32);
+    0
+}
+
+unsafe fn ptimer_of(id: u64) -> Option<usize> {
+    let i = id as i32;
+    if i >= 0 && (i as usize) < MAX_PTIMERS && PTIMERS[i as usize].used { Some(i as usize) } else { None }
+}
+
+/// struct itimerspec { interval, value } of timer `i` at `at`.
+unsafe fn write_ptimer(vm: &mut Vm, i: usize, at: u64) {
+    let t = PTIMERS[i];
+    let left = if t.armed { (t.deadline - clock_ms(t.clock).unwrap_or(0.0)).max(0.000001) } else { 0.0 };
+    for (off, ms) in [(0u64, t.interval), (16, left)] {
+        let ns = (ms * 1e6) as u64;
+        mem::write_u64(vm.ram_base, at + off, ns / 1_000_000_000);
+        mem::write_u64(vm.ram_base, at + off + 8, ns % 1_000_000_000);
+    }
+}
+
+unsafe fn sys_timer_settime(vm: &mut Vm, id: u64, flags: u64, new: u64, old: u64) -> i64 {
+    let i = match ptimer_of(id) {
+        Some(i) => i,
+        None => return EINVAL,
+    };
+    if !mem::range_ok(new, 32) || (old != 0 && !mem::range_ok(old, 32)) {
+        return EFAULT;
+    }
+    let rd = |o: u64| mem::read_u64(vm.ram_base, new + o) as i64;
+    let (is, ins, vs, vns) = (rd(0), rd(8), rd(16), rd(24));
+    if is < 0 || vs < 0 || !(0..1_000_000_000).contains(&ins) || !(0..1_000_000_000).contains(&vns) {
+        return EINVAL;
+    }
+    if old != 0 {
+        write_ptimer(vm, i, old);
+    }
+    let value = vs as f64 * 1000.0 + vns as f64 / 1e6;
+    let t = &mut PTIMERS[i];
+    t.interval = is as f64 * 1000.0 + ins as f64 / 1e6;
+    t.overrun = 0;
+    if value == 0.0 {
+        t.armed = false; // disarm
+    } else {
+        t.armed = true;
+        t.deadline = if flags & 1 != 0 { value } else { clock_ms(t.clock).unwrap_or(0.0) + value };
+    }
+    0
 }
 
 /// True when a pending, unblocked signal is deliverable at the next boundary.
@@ -813,6 +996,10 @@ unsafe fn sigwait_take(vm: &mut Vm) -> i64 {
         mem::write_u32(vm.ram_base, SIGWAIT_INFO, sig);
         mem::write_u32(vm.ram_base, SIGWAIT_INFO + 8, info.code as u32);
         mem::write_u32(vm.ram_base, SIGWAIT_INFO + 16, info.pid as u32);
+        if info.code == SI_TIMER {
+            mem::write_u32(vm.ram_base, SIGWAIT_INFO + 20, info.status as u32); // si_overrun
+            mem::write_u64(vm.ram_base, SIGWAIT_INFO + 24, info.addr); // si_value
+        }
     }
     sig as i64
 }
@@ -1005,6 +1192,7 @@ pub unsafe fn evloop_load() {
 /// Reset all static mut globals to their initial state.
 /// Must be called before each new program execution to avoid stale state.
 pub unsafe fn reset_statics() {
+    PTIMERS = [PT0; MAX_PTIMERS]; // exec deletes POSIX timers
     SOCKETS = [EMPTY_SOCKET; MAX_SOCKETS];
     EPOLL_ENTRIES = [EMPTY_EPOLL; MAX_EPOLL_ENTRIES];
     EPOLL_COUNT = 0;
@@ -1382,9 +1570,33 @@ pub unsafe fn handle(vm: &mut Vm) {
         }
 
         // Known clock ids: 0-9 and CLOCK_TAI (11); 10 and negatives are invalid here.
-        SYS_CLOCK_GETTIME => match a0 as i32 {
-            0..=9 | 11 => sys_clock_gettime(vm, a0 as i32, a1),
-            _ => EINVAL,
+        SYS_CLOCK_GETTIME => sys_clock_gettime(vm, a0 as i32, a1),
+        SYS_TIMER_CREATE => sys_timer_create(vm, a0 as i32, a1, a2),
+        SYS_TIMER_SETTIME => sys_timer_settime(vm, a0, a1, a2, a3),
+        SYS_TIMER_GETTIME => match ptimer_of(a0) {
+            None => EINVAL,
+            Some(_) if !mem::range_ok(a1, 32) => EFAULT,
+            Some(i) => {
+                write_ptimer(vm, i, a1);
+                0
+            }
+        },
+        SYS_TIMER_GETOVERRUN => match ptimer_of(a0) {
+            None => EINVAL,
+            Some(i) => PTIMERS[i].overrun as i64,
+        },
+        SYS_TIMER_DELETE => match ptimer_of(a0) {
+            None => EINVAL,
+            Some(i) => {
+                // Its signal, if still pending, goes with it (as on Linux).
+                let s = PTIMERS[i].signo as usize;
+                if s >= 1 && s <= NSIG && SIG_INFO[s].code == SI_TIMER && SIG_INFO[s].pid == i as i32 {
+                    vm.sig_pending &= !(1u64 << (s - 1));
+                    SIG_INFO[s] = NO_INFO;
+                }
+                PTIMERS[i] = PT0;
+                0
+            }
         },
         SYS_NANOSLEEP => sys_nanosleep(vm, a0, a1),
         SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(vm, a0 as i32, a1, a2, a3),
@@ -1496,7 +1708,8 @@ pub unsafe fn handle(vm: &mut Vm) {
             vm.status = STATUS_FS_PENDING;
             return;
         }
-        // getrusage(who, usage): the usage isn't tracked, so it reads zero.
+        // getrusage(who, usage): this process's CPU time as ru_utime; the rest
+        // (and children's usage) isn't tracked, so it reads zero.
         SYS_GETRUSAGE => {
             let who = a0 as i64;
             if who != 0 && who != -1 && who != 1 {
@@ -1504,10 +1717,11 @@ pub unsafe fn handle(vm: &mut Vm) {
             } else if !mem::range_ok(a1, 144) {
                 EFAULT
             } else {
-                let mut i = 0u64;
-                while i < 144 {
-                    mem::write_u64(vm.ram_base, a1 + i, 0);
-                    i += 8;
+                mem::zero_mem(vm.ram_base, a1, 144);
+                if who != -1 {
+                    let us = (CPU_MS * 1000.0) as u64;
+                    mem::write_u64(vm.ram_base, a1, us / 1_000_000); // ru_utime.tv_sec
+                    mem::write_u64(vm.ram_base, a1 + 8, us % 1_000_000); // ru_utime.tv_usec
                 }
                 0
             }
@@ -1543,7 +1757,18 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_SYSLOG => 0,      // stub
         SYS_UMASK => 0o022,   // stub: return old mask
         SYS_CAPGET => sys_capget(vm, a0, a1),
-        SYS_TIMES => 0,        // stub
+        // times(buf): this process's CPU time and the time since boot, in USER_HZ (100) ticks.
+        SYS_TIMES => {
+            if a0 != 0 && !mem::range_ok(a0, 32) {
+                EFAULT
+            } else {
+                if a0 != 0 {
+                    mem::zero_mem(vm.ram_base, a0, 32);
+                    mem::write_u64(vm.ram_base, a0, (CPU_MS / 10.0) as u64); // tms_utime
+                }
+                (mono_ms() / 10.0) as i64
+            }
+        }
         SYS_CLOCK_GETRES => sys_clock_getres(vm, a0 as i32, a1),
         SYS_PRCTL => 0,        // stub: always succeed
         // timerfd clocks: REALTIME, MONOTONIC, BOOTTIME (+ the _ALARM variants).
@@ -2860,20 +3085,31 @@ unsafe fn sys_getcwd(vm: &mut Vm, buf: u64, size: u32) -> i64 {
     buf as i64
 }
 
-unsafe fn sys_clock_gettime(vm: &mut Vm, _clk_id: i32, tp: u64) -> i64 {
-    let ms = host::host_now_ms();
-    let secs = (ms / 1000.0) as i64;
-    let nsecs = ((ms % 1000.0) * 1_000_000.0) as i64;
-    mem::write_u64(vm.ram_base, tp, secs as u64);
-    mem::write_u64(vm.ram_base, tp + 8, nsecs as u64);
+unsafe fn sys_clock_gettime(vm: &mut Vm, clk: i32, tp: u64) -> i64 {
+    let ms = match clock_ms(clk) {
+        Some(m) => m,
+        None => return EINVAL,
+    };
+    if !mem::range_ok(tp, 16) {
+        return EFAULT;
+    }
+    let ns = (ms.max(0.0) * 1e6) as u64;
+    mem::write_u64(vm.ram_base, tp, ns / 1_000_000_000);
+    mem::write_u64(vm.ram_base, tp + 8, ns % 1_000_000_000);
     0
 }
 
-unsafe fn sys_clock_getres(vm: &mut Vm, _clk_id: i32, res: u64) -> i64 {
+unsafe fn sys_clock_getres(vm: &mut Vm, clk: i32, res: u64) -> i64 {
+    if clock_ms(clk).is_none() {
+        return EINVAL;
+    }
     if res != 0 {
-        // 1ms resolution
-        mem::write_u64(vm.ram_base, res, 0);        // tv_sec
-        mem::write_u64(vm.ram_base, res + 8, 1_000_000); // tv_nsec = 1ms
+        if !mem::range_ok(res, 16) {
+            return EFAULT;
+        }
+        // The host clock's microsecond, or a coarse clock's 4 ms tick.
+        mem::write_u64(vm.ram_base, res, 0);
+        mem::write_u64(vm.ram_base, res + 8, if clk == 5 || clk == 6 { 4_000_000 } else { 1_000 });
     }
     0
 }
@@ -2900,7 +3136,12 @@ unsafe fn sys_nanosleep(vm: &mut Vm, req: u64, rem: u64) -> i64 {
 /// clock_nanosleep(clockid, flags, req, rem): REALTIME / MONOTONIC / BOOTTIME
 /// (all on the host clock); TIMER_ABSTIME (1) takes an absolute deadline.
 unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: u64) -> i64 {
-    if !matches!(clk, 0 | 1 | 7) {
+    // REALTIME, MONOTONIC, BOOTTIME, TAI; sleeping on a CPU-time clock isn't
+    // supported (EOPNOTSUPP, as Linux answers for a thread's).
+    if clk == 2 || clk == 3 {
+        return -95;
+    }
+    if !matches!(clk, 0 | 1 | 7 | 11) {
         return EINVAL;
     }
     if !mem::range_ok(req, 16) {
@@ -2913,7 +3154,8 @@ unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: 
     }
     let ms = secs as f64 * 1000.0 + nsecs as f64 / 1e6;
     let abs = flags & 1 != 0;
-    let deadline = if abs { ms } else { host::host_now_ms() + ms };
+    // An absolute time is in the clock's own time: the monotonic clocks count from boot.
+    let deadline = if !abs { host::host_now_ms() + ms } else if clk == 1 || clk == 7 { ms + BOOT_MS } else { ms };
     // rem is only written for relative sleeps.
     sleep_park(vm, deadline, if abs { 0 } else { rem }, SYS_CLOCK_NANOSLEEP)
 }

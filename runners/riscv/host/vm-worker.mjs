@@ -70,7 +70,7 @@ function imports() {
         }
       },
       host_pipe_state(id) { return pipeState(id); },
-      host_now_ms() { return Date.now(); },
+      host_now_ms() { return performance.timeOrigin + performance.now(); },
       emscripten_date_now() { return Date.now(); },
       // The guest may reuse its buffer before the main thread looks: copy now,
       // and the bytes travel with the slice's result, in order.

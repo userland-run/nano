@@ -144,7 +144,8 @@ class NanoVM {
         emscripten_random() { return Math.random(); }, // pre-0.4 wasm builds only
         host_random_fill(ptr, len) { randomFill(self._memory.buffer, ptr >>> 0, len >>> 0); },
         host_pipe_state(id) { return self._pipeState(id); },
-        host_now_ms() { return Date.now(); },
+        // Wall-clock ms with sub-ms precision that never jumps back (the guest's clocks).
+        host_now_ms() { return performance.timeOrigin + performance.now(); },
         emscripten_date_now() { return Date.now(); }, // pre-ABI-1 wasm builds only
         // This instance's memory: the terminal owner echoes while another
         // process may be current (a forked instance gets its own closure).

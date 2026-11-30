@@ -36,9 +36,16 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 - `waitid` (P_ALL / P_PID / P_PGID, WEXITED / WNOHANG / WNOWAIT, siginfo) and
   `getrusage` (usage isn't tracked: it reads zero).
 - `pselect6`: select on the poll readiness model, blocking like `ppoll`.
+- POSIX timers (`timer_create` / `settime` / `gettime` / `getoverrun` / `delete`) on any
+  clock, with SI_TIMER siginfo and overruns; 32 per process, not inherited by fork,
+  deleted by exec.
+- Real clocks: CLOCK_MONOTONIC and BOOTTIME count from the VM's boot and never go
+  back, and the CPU-time clocks, `times` and `getrusage` report the host time the
+  process actually ran. Before, every clock returned the wall clock, at millisecond
+  precision. `rdtime` reads the monotonic clock at 10 MHz (it read 0).
 - `sendfile` (from a file into a file, pipe or the console; into a socket it's EINVAL,
   so callers fall back to read / write), `copy_file_range`, and `sendmsg` / `recvmsg`
-  on sockets (iovecs; no ancillary data). 131 syscalls.
+  on sockets (iovecs; no ancillary data). 136 syscalls.
 - MAP_SHARED file mappings write back to their files: the changed pages, within the
   file's size, at `msync` (new), `munmap`, exec and exit (a forked child's too). Before,
   their stores never reached the file. `mmap` checks the fd's access mode (EACCES) and

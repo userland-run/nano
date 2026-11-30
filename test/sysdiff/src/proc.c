@@ -6,6 +6,8 @@ struct timespec { i64 sec; i64 nsec; };
 struct rlimit { u64 cur, max; };
 struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domain[65]; };
 
+#define NR_rt_sigtimedwait 137
+
 static int wexitstatus(i32 s) { return (s >> 8) & 0xff; }
 static int wtermsig(i32 s) { return s & 0x7f; }
 static int wifexited(i32 s) { return (s & 0x7f) == 0; }
@@ -183,6 +185,82 @@ int main(void) {
   T("clock_gettime REALTIME", sc2(NR_clock_gettime, CLOCK_REALTIME, &t0));
   B("realtime after 2020", t0.sec > 1577836800);
   T("clock_gettime bad clock", sc2(NR_clock_gettime, 99, &t0));
+
+  // Clocks: CPU time grows with work; resolutions; an absolute monotonic sleep; times().
+  {
+    struct timespec c0, c1, m0, m1, res;
+    sc2(NR_clock_gettime, 2, &c0);
+    volatile u64 spin = 0;
+    for (u64 i = 0; i < 20000000; i++) spin += i;
+    sc2(NR_clock_gettime, 2, &c1);
+    B("CPU-time clock advances with work", c1.sec * 1000000000 + c1.nsec > c0.sec * 1000000000 + c0.nsec);
+    T("clock_gettime THREAD_CPUTIME", sc2(NR_clock_gettime, 3, &c0));
+    T("clock_gettime BOOTTIME", sc2(NR_clock_gettime, 7, &m0));
+    T("clock_getres MONOTONIC", sc2(114, 1, &res));
+    B("  at most 1 ms", res.sec == 0 && res.nsec > 0 && res.nsec <= 1000000);
+    T("clock_getres bad clock", sc2(114, 99, &res));
+    sc2(NR_clock_gettime, 1, &m0);
+    struct timespec until = {m0.sec, m0.nsec + 20000000};
+    if (until.nsec >= 1000000000) { until.sec++; until.nsec -= 1000000000; }
+    T("clock_nanosleep MONOTONIC TIMER_ABSTIME", sc4(115, 1, 1, &until, 0));
+    sc2(NR_clock_gettime, 1, &m1);
+    B("  woke at or after the deadline", m1.sec > until.sec || (m1.sec == until.sec && m1.nsec >= until.nsec));
+    struct timespec shortw = {0, 1000000};
+    T("clock_nanosleep on THREAD_CPUTIME", sc4(115, 3, 0, &shortw, 0));
+    u64 tms[4];
+    B("times: ticks since boot", sc1(153, tms) > 0);
+    B("times: user CPU time", (i64)tms[0] >= 0);
+  }
+
+  // POSIX timers: SIGALRM taken with sigtimedwait (si_code SI_TIMER, the id as value).
+  {
+    u64 set = 1ull << 13, oldset = 0;
+    sc4(NR_rt_sigprocmask, 0 /* SIG_BLOCK */, &set, &oldset, 8);
+    i32 id = -1;
+    T("timer_create (default: SIGALRM, value = id)", sc3(107, 1, 0, &id));
+    B("  an id", id >= 0);
+    struct { struct timespec interval, value; } its = {{0, 0}, {0, 30000000}}, cur;
+    T("timer_settime 30 ms", sc4(110, id, 0, &its, 0));
+    T("timer_gettime", sc2(108, id, &cur));
+    B("  armed, at most 30 ms left", cur.value.sec == 0 && cur.value.nsec > 0 && cur.value.nsec <= 30000000);
+    struct { i32 signo, errno_, code, pad; i32 tid, overrun; u64 value; u8 rest[96]; } si;
+    struct timespec wait1 = {1, 0};
+    T("sigtimedwait: the timer's SIGALRM", sc4(NR_rt_sigtimedwait, &set, &si, &wait1, 8));
+    T("  si_code", si.code);
+    T("timer_getoverrun", sc1(109, id));
+    T("timer_gettime once it fired", sc2(108, id, &cur));
+    T("  nothing left", cur.value.nsec);
+    its.interval.nsec = 10000000;
+    its.value.nsec = 10000000;
+    sc4(110, id, 0, &its, 0);
+    int got = 0;
+    for (int k = 0; k < 3; k++) if (sc4(NR_rt_sigtimedwait, &set, &si, &wait1, 8) == 14) got++;
+    T("periodic timer: signals taken", got);
+    T("timer_delete", sc1(111, id));
+    T("timer_delete again", sc1(111, id));
+    // An explicit sigevent: its value arrives as si_value. (A default timer's is
+    // its id, but qemu-user, the oracle, hands out ids of its own.)
+    struct { u64 value; i32 signo, notify, tid; u8 pad[44]; } sv = {0x1234, 14, 0, 0, {0}};
+    T("timer_create with a sigevent value", sc3(107, 1, &sv, &id));
+    its.interval.nsec = 0;
+    its.value.nsec = 10000000;
+    sc4(110, id, 0, &its, 0);
+    T("sigtimedwait: its SIGALRM", sc4(NR_rt_sigtimedwait, &set, &si, &wait1, 8));
+    H("  si_value", (u32)si.value);
+    sc1(111, id);
+    T("timer_create bad clock", sc3(107, 99, 0, &id));
+    struct { u64 value; i32 signo, notify, tid; u8 pad[44]; } sev = {0, 99, 0, 0, {0}};
+    T("timer_create bad signal", sc3(107, 1, &sev, &id));
+    sev.signo = 10;
+    sev.notify = 2;
+    T("timer_create SIGEV_THREAD (the C library's)", sc3(107, 1, &sev, &id));
+    sev.notify = 1;
+    T("timer_create SIGEV_NONE", sc3(107, 1, &sev, &id));
+    its.value.nsec = 1000000000;
+    T("timer_settime bad nsec", sc4(110, id, 0, &its, 0));
+    sc1(111, id);
+    sc4(NR_rt_sigprocmask, 2 /* SIG_SETMASK */, &oldset, 0, 8);
+  }
   struct timespec bad = {0, 2000000000};
   T("nanosleep bad nsec", sc2(NR_nanosleep, &bad, 0));
   u8 si[128];

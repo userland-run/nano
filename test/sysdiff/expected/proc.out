@@ -81,6 +81,38 @@ monotonic advanced >= 2ms: yes
 clock_gettime REALTIME: 0
 realtime after 2020: yes
 clock_gettime bad clock: -EINVAL
+CPU-time clock advances with work: yes
+clock_gettime THREAD_CPUTIME: 0
+clock_gettime BOOTTIME: 0
+clock_getres MONOTONIC: 0
+  at most 1 ms: yes
+clock_getres bad clock: -EINVAL
+clock_nanosleep MONOTONIC TIMER_ABSTIME: 0
+  woke at or after the deadline: yes
+clock_nanosleep on THREAD_CPUTIME: -EOPNOTSUPP
+times: ticks since boot: yes
+times: user CPU time: yes
+timer_create (default: SIGALRM, value = id): 0
+  an id: yes
+timer_settime 30 ms: 0
+timer_gettime: 0
+  armed, at most 30 ms left: yes
+sigtimedwait: the timer's SIGALRM: 14
+  si_code: -ENOENT
+timer_getoverrun: 0
+timer_gettime once it fired: 0
+  nothing left: 0
+periodic timer: signals taken: 3
+timer_delete: 0
+timer_delete again: -EINVAL
+timer_create with a sigevent value: 0
+sigtimedwait: its SIGALRM: 14
+  si_value: 0x1234
+timer_create bad clock: -EINVAL
+timer_create bad signal: -EINVAL
+timer_create SIGEV_THREAD (the C library's): 0
+timer_create SIGEV_NONE: 0
+timer_settime bad nsec: -EINVAL
 nanosleep bad nsec: -EINVAL
 sysinfo: 0
 mmap anon: yes

@@ -97,8 +97,8 @@ Syscalls are handled in two ways:
 | 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers); `#!` scripts run their interpreter (one optional argument, up to 4 nested, then ELOOP) |
 | 260 | wait4 | Reaps a child: a pid, any (-1), the caller's group (0) or group -pgid; WNOHANG; exit status or WIFSIGNALED; EINVAL for unknown options; rusage reads zero |
 | 95 | waitid | P_ALL / P_PID / P_PGID with WEXITED, WNOHANG, WNOWAIT; fills siginfo (CLD_EXITED / CLD_KILLED, si_pid, si_status); no process stops, so WSTOPPED / WCONTINUED never report |
-| 165 | getrusage | RUSAGE_SELF / CHILDREN / THREAD; usage isn't tracked, so every field reads zero |
-| 153 | times | Process times |
+| 165 | getrusage | RUSAGE_SELF / CHILDREN / THREAD: the process's CPU time as ru_utime (the host time its slices ran); the rest, and children's usage, read zero |
+| 153 | times | The process's CPU time (tms_utime), and ticks since boot (USER_HZ 100) |
 | 99 | set_robust_list | Accepted (returns 0) |
 | 293 | rseq | Not supported (glibc falls back) |
 | 116 | syslog | Returns 0 |
@@ -132,10 +132,15 @@ signals are ignored (there is no job control).
 
 | Nr | Name | Notes |
 |----|------|-------|
-| 113 | clock_gettime | Returns real wall-clock time via `Date.now()` |
-| 114 | clock_getres | Reports 1ms resolution |
+| 113 | clock_gettime | REALTIME (+COARSE, ALARM, TAI): wall-clock time with sub-ms precision (`performance.timeOrigin + performance.now()`); MONOTONIC (+RAW, COARSE), BOOTTIME: since the VM booted, never backwards; PROCESS / THREAD_CPUTIME: the host time the process's slices ran. EINVAL for other clocks |
+| 114 | clock_getres | 1 µs (4 ms for the COARSE clocks) |
 | 101 | nanosleep | Sleeps on the host clock (the VM parks; EINTR + `rem` on a signal). With other runnable guest threads it returns at once instead of stalling them |
-| 115 | clock_nanosleep | As nanosleep; CLOCK_REALTIME/MONOTONIC/BOOTTIME, TIMER_ABSTIME |
+| 115 | clock_nanosleep | As nanosleep; REALTIME / MONOTONIC / BOOTTIME / TAI, TIMER_ABSTIME in the clock's own time; EOPNOTSUPP on a CPU-time clock |
+| 107 | timer_create | POSIX timers on any clock: SIGEV_SIGNAL (default SIGALRM, the id as value), SIGEV_THREAD, SIGEV_THREAD_ID, SIGEV_NONE; 32 per process; not inherited by fork, deleted by exec |
+| 110 | timer_settime | One-shot or periodic, relative or TIMER_ABSTIME; the signal carries SI_TIMER, the id, the overrun count and the value |
+| 108 | timer_gettime | Time left and the interval |
+| 109 | timer_getoverrun | Expirations missed while the signal was pending |
+| 111 | timer_delete | Also discards its pending signal |
 | 103 | setitimer | ITIMER_REAL raises SIGALRM (one-shot or periodic; `alarm()` uses it); VIRTUAL/PROF accepted, never fire |
 | 102 | getitimer | Remaining time and interval of ITIMER_REAL |
 

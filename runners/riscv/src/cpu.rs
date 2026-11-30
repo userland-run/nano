@@ -1499,12 +1499,12 @@ fn exec_csr(
         return false;
     }
 
-    let old = match csr {
-        0x001 => *fcsr & 0x1F,
-        0x002 => (*fcsr >> 5) & 0x7,
-        0x003 => *fcsr & 0xFF,
+    let old: u64 = match csr {
+        0x001 => (*fcsr & 0x1F) as u64,
+        0x002 => ((*fcsr >> 5) & 0x7) as u64,
+        0x003 => (*fcsr & 0xFF) as u64,
         0xC00 => 0,
-        0xC01 => 0,
+        0xC01 => unsafe { (crate::syscall::mono_ms() * 10_000.0) as u64 }, // time: 10 MHz since boot
         0xC02 => 0,
         _ => 0,
     };

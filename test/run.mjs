@@ -117,7 +117,7 @@ const imports = {
     // No pipe buffer in this harness: report "empty, both ends open".
     host_pipe_state() { return (1 << 24) | (1 << 25); },
     emscripten_date_now() { return Date.now(); },
-    host_now_ms() { return Date.now(); },
+    host_now_ms() { return performance.timeOrigin + performance.now(); },
     console_write(fd, ptr, len) {
       const bytes = new Uint8Array(memory.buffer, ptr, len);
       const text = new TextDecoder().decode(bytes);
