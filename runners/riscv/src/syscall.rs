@@ -21,6 +21,9 @@ const SYS_UNLINKAT: u64 = 35;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_CHDIR: u64 = 49;
 const SYS_FCHDIR: u64 = 50;
+const SYS_INOTIFY_INIT1: u64 = 26;
+const SYS_INOTIFY_ADD_WATCH: u64 = 27;
+const SYS_INOTIFY_RM_WATCH: u64 = 28;
 const SYS_FLOCK: u64 = 32;
 const SYS_FALLOCATE: u64 = 47;
 const SYS_MEMFD_CREATE: u64 = 279;
@@ -1419,6 +1422,27 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_FCHMOD => {
             sys_fs_request(vm, SYS_FCHMOD as i32, a0 as i32, 0, (a1 & 0o7777) as i64, 0);
             return;
+        }
+        // inotify: the host's (an instance is a pipe read end holding its events).
+        SYS_INOTIFY_INIT1 => {
+            if a0 & !(0x800 | 0x80000) != 0 {
+                EINVAL // IN_NONBLOCK, IN_CLOEXEC only
+            } else {
+                sys_fs_request(vm, SYS_INOTIFY_INIT1 as i32, -1, 0, a0 as i64, 0);
+                return;
+            }
+        }
+        SYS_INOTIFY_ADD_WATCH | SYS_INOTIFY_RM_WATCH => {
+            if fd_type_of(vm, a0 as i32) == FD_TYPE_NONE {
+                EBADF
+            } else if nr == SYS_INOTIFY_ADD_WATCH && a1 == 0 {
+                EFAULT
+            } else {
+                let path = if nr == SYS_INOTIFY_ADD_WATCH { a1 } else { 0 };
+                let arg = if nr == SYS_INOTIFY_ADD_WATCH { a2 } else { a1 };
+                sys_fs_request(vm, nr as i32, a0 as i32, path, arg as i64, 0);
+                return;
+            }
         }
         // fchdir(fd): the host knows which directory a DIR fd is open on.
         SYS_FCHDIR => match fd_type_of(vm, a0 as i32) {

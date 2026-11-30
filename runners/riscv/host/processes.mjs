@@ -215,6 +215,8 @@ class ProcessMethods {
 
   /** Number of open fds on pipe `id`'s write end (writer) or read end, all processes. */
   _pipeEnds(id, writer) {
+    // An inotify instance has a phantom writer: an empty queue blocks, it isn't EOF.
+    if (writer && this._inotify && this._inotify.has(id)) return 1;
     const count = (buf, off) => {
       const dv = new DataView(buf, off, MAX_FDS * FD_ENTRY_SIZE);
       let n = 0;
@@ -260,6 +262,7 @@ class ProcessMethods {
    * rescan from the first chunk ever written — and drops drained chunks.
    */
   _pipeRead(id, dstPhys, count) {
+    if (this._inotify && this._inotify.has(id)) return this._inotifyRead(id, dstPhys, count); // whole events
     const p = this._pipes.get(id);
     if (!p || p.avail <= 0 || count <= 0) return 0;
     const n = Math.min(count, p.avail);
@@ -349,9 +352,12 @@ class ProcessMethods {
     if (hostFd < 0) return; // sentinel fds (/dev/__snapshot__, /dev/__net__)
     if (fdType !== FD_TYPE_FILE && fdType !== FD_TYPE_DIR && fdType !== FD_TYPE_PIPE) return;
     if (this._hostRefs(fdType, hostFd) > 0) return;
-    if (fdType === FD_TYPE_PIPE) { if (this._pipes) this._pipes.delete(hostFd); }
-    else {
+    if (fdType === FD_TYPE_PIPE) {
+      if (this._pipes) this._pipes.delete(hostFd);
+      if (this._inotify) this._inotify.delete(hostFd);
+    } else {
       this._flockDrop(hostFd); // the description's flock goes with it
+      this._inotifyClosed(hostFd); // IN_CLOSE_WRITE
       this._memfs.close(hostFd);
     }
   }

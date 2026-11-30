@@ -73,20 +73,21 @@ class KernelVfs {
 
   _addMount(prefix, backend, kind) {
     backend.dev = prefix === "/" ? 1 : ++this._lastDev;
-    backend.onMutate = (path, eventKind) => this._mutated(prefix === "/" ? path : prefix + path, eventKind);
+    backend.onMutate = (path, eventKind, detail) => this._mutated(prefix === "/" ? path : prefix + path, eventKind, detail);
     this._mounts.push({ prefix, backend, kind });
     // Longest prefix first so resolveMount finds the most specific mount.
     this._mounts.sort((a, b) => b.prefix.length - a.prefix.length);
   }
 
-  _mutated(path, kind) {
+  _mutated(path, kind, detail) {
     this.watch.emit(path, kind);
-    if (this._taps) for (const t of this._taps) t(path, kind);
+    if (this._taps) for (const t of this._taps) t(path, kind, detail);
   }
 
   /**
-   * Call `fn(path, kind)` after every change anywhere in the VFS (unlike
-   * `watch`, which reports one directory level). Returns an untap function.
+   * Call `fn(path, kind, detail)` after every change anywhere in the VFS
+   * (unlike `watch`, which reports one directory level), synchronously.
+   * `detail` says what happened (MemFS._notify). Returns an untap function.
    * @internal
    */
   tap(fn) {
@@ -126,7 +127,7 @@ class KernelVfs {
     const old = mount.backend;
     mount.backend = memfs;
     memfs.dev = 1;
-    memfs.onMutate = (path, kind) => this._mutated(path, kind);
+    memfs.onMutate = (path, kind, detail) => this._mutated(path, kind, detail);
     this._makeMountpoints();
     if (old) old.onMutate = null;
     this._mutated("/", "rename"); // a new tree: everything may have changed

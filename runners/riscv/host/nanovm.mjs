@@ -26,6 +26,7 @@ import { netDeviceMethods } from "./net-device.mjs";
 import { parallelMethods } from "./parallel.mjs";
 import { ttyMethods } from "./tty-device.mjs";
 import { sharedMapMethods } from "./shared-maps.mjs";
+import { inotifyMethods } from "./inotify.mjs";
 import { MountedFs } from "./mounted-fs.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
@@ -1988,7 +1989,7 @@ class NanoVM {
 
 // NanoVM's private machinery, by area, in its own modules (each method's `this`
 // is the VM). Descriptors, not Object.assign, so getters stay getters.
-for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods, ttyMethods, sharedMapMethods]) {
+for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods, ttyMethods, sharedMapMethods, inotifyMethods]) {
   const d = Object.getOwnPropertyDescriptors(methods);
   delete d.constructor;
   Object.defineProperties(NanoVM.prototype, d);

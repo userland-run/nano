@@ -190,6 +190,67 @@ int main(void) {
     sc3(NR_unlinkat, AT_FDCWD, D "/src", 0);
     sc3(NR_unlinkat, AT_FDCWD, D "/dst", 0);
   }
+  // inotify: create, write, close, unlink in a watched directory; a rename's cookies.
+  {
+    i64 in = sc1(26, 0x800 /* IN_NONBLOCK */);
+    B("inotify_init1", in >= 0);
+    i64 wd = sc3(27, in, D, 0x100 | 0x200 | 0x2 | 0x8 | 0x40 | 0x80);
+    T("inotify_add_watch", wd);
+    T("  the same path again: the same wd", sc3(27, in, D, 0x100 | 0x200 | 0x2 | 0x8 | 0x40 | 0x80));
+    i64 f = sc4(NR_openat, AT_FDCWD, D "/ino", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    sc3(NR_write, f, "x", 1);
+    sc1(NR_close, f);
+    sc5(NR_renameat2, AT_FDCWD, D "/ino", AT_FDCWD, D "/ino2", 0);
+    sc3(NR_unlinkat, AT_FDCWD, D "/ino2", 0);
+    char eb[512];
+    i64 n = sc3(NR_read, in, eb, sizeof eb);
+    B("read events", n > 0);
+    u32 c1 = 0;
+    for (i64 o = 0; o + 16 <= n;) {
+      u32 m = *(u32 *)(eb + o + 4), ck = *(u32 *)(eb + o + 8), len = *(u32 *)(eb + o + 12);
+      H("  event", m);
+      S("    name", len ? eb + o + 16 : "");
+      if (m == 0x40) c1 = ck;
+      if (m == 0x80) B("    cookie pairs it with its MOVED_FROM", ck == c1 && ck != 0);
+      o += 16 + len;
+    }
+    T("read, nothing queued (IN_NONBLOCK)", sc3(NR_read, in, eb, sizeof eb));
+    f = sc4(NR_openat, AT_FDCWD, D "/ino3", O_CREAT | O_RDWR, 0644);
+    char small[8];
+    T("read into a buffer too small for the event", sc3(NR_read, in, small, sizeof small));
+    sc1(NR_close, f);
+    sc3(NR_unlinkat, AT_FDCWD, D "/ino3", 0);
+    sc3(NR_read, in, eb, sizeof eb);
+    T("inotify_rm_watch", sc2(28, in, wd));
+    n = sc3(NR_read, in, eb, sizeof eb);
+    T("  its event", n);
+    H("  IN_IGNORED", *(u32 *)(eb + 4));
+    T("inotify_rm_watch again", sc2(28, in, wd));
+    T("add_watch a missing path", sc3(27, in, D "/nope", 0x100));
+    T("add_watch no events", sc3(27, in, D, 0));
+    T("add_watch IN_ONLYDIR on a file", sc3(27, in, D "/a", 0x100 | 0x01000000));
+    T("add_watch on a non-inotify fd", sc3(27, fd, D, 0x100));
+    T("inotify_init1 bad flags", sc1(26, 1));
+    sc1(NR_close, in);
+    // A blocking read waits for another process's change.
+    in = sc1(26, 0);
+    sc3(27, in, D, 0x100);
+    i64 c = sc5(NR_clone, 17, 0, 0, 0, 0);
+    if (c == 0) {
+      struct { i64 s, ns; } nap = {0, 30000000};
+      sc2(NR_nanosleep, &nap, 0);
+      i64 g = sc4(NR_openat, AT_FDCWD, D "/late", O_CREAT | O_RDWR, 0644);
+      sc1(NR_close, g);
+      sc1(NR_exit_group, 0);
+    }
+    n = sc3(NR_read, in, eb, sizeof eb);
+    B("a blocking read gets a child's create", n >= 16 && *(u32 *)(eb + 4) == 0x100);
+    S("  name", n >= 16 && *(u32 *)(eb + 12) ? eb + 16 : "");
+    i32 cst;
+    sc4(NR_wait4, c, &cst, 0, 0);
+    sc3(NR_unlinkat, AT_FDCWD, D "/late", 0);
+    sc1(NR_close, in);
+  }
   // FIONREAD on a regular file: the bytes from the offset to the end.
   {
     i64 f = sc4(NR_openat, AT_FDCWD, D "/fionread", O_CREAT | O_RDWR | O_TRUNC, 0644);

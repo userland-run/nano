@@ -181,8 +181,13 @@ class MemFS {
     this.onMutate = null;
   }
 
-  _notify(path, kind) {
-    if (this.onMutate) this.onMutate(path, kind);
+  /**
+   * Report a change: `kind` as fs.watch has it ("rename" / "change"), and
+   * `detail`, what happened (create, mkdir, delete, rmdir, move-from, move-to,
+   * move-from-dir, move-to-dir, modify, attrib), for inotify-style consumers.
+   */
+  _notify(path, kind, detail) {
+    if (this.onMutate) this.onMutate(path, kind, detail);
   }
 
   /** Canonical path of a live node (hardlinks report their primary name). */
@@ -347,7 +352,7 @@ class MemFS {
       node.size = 0;
       stampNow(node); // a created file's mtime is its creation time
       dir.children.set(L.name, node);
-      this._notify(this._pathOf(node), "rename");
+      this._notify(this._pathOf(node), "rename", "create");
     }
 
     if ((flags & O_DIRECTORY) && !node.isDir) return ENOTDIR;
@@ -374,7 +379,7 @@ class MemFS {
       node.data = new Uint8Array(0);
       node.size = 0;
       stampNow(node);
-      this._notify(this._pathOf(node), "change");
+      this._notify(this._pathOf(node), "change", "modify");
     }
 
     const hostFd = this.nextHostFd++;
@@ -424,7 +429,7 @@ class MemFS {
     e.node._buf.set(src, offset);
     e.node.size = Math.max(e.node.size, end);
     stampNow(e.node);
-    this._notify(this._pathOf(e.node), "change");
+    this._notify(this._pathOf(e.node), "change", "modify");
     return count;
   }
 
@@ -625,7 +630,7 @@ class MemFS {
     newDir.nlink = 2;
     stampNow(newDir);
     dir.children.set(L.name, newDir);
-    this._notify(this._pathOf(newDir), "rename");
+    this._notify(this._pathOf(newDir), "rename", "mkdir");
     return 0;
   }
 
@@ -653,7 +658,7 @@ class MemFS {
     }
     const canon = this._childPath(dir, name);
     dir.children.delete(name);
-    this._notify(canon, "rename");
+    this._notify(canon, "rename", flags & 0x200 ? "rmdir" : "delete");
     return 0;
   }
 
@@ -705,8 +710,8 @@ class MemFS {
     node.name = dst.name;
     node.parent = dst.dir;
     dst.dir.children.set(dst.name, node);
-    this._notify(oldCanon, "rename");
-    this._notify(newCanon, "rename");
+    this._notify(oldCanon, "rename", node.isDir ? "move-from-dir" : "move-from");
+    this._notify(newCanon, "rename", node.isDir ? "move-to-dir" : "move-to");
     return 0;
   }
 
@@ -786,7 +791,7 @@ class MemFS {
     e.node._buf.set(src, pos);
     e.node.size = Math.max(e.node.size, end);
     stampNow(e.node);
-    this._notify(this._pathOf(e.node), "change");
+    this._notify(this._pathOf(e.node), "change", "modify");
     return src.length;
   }
 
@@ -816,7 +821,7 @@ class MemFS {
     if (node.isDir) return EPERM; // hardlinks to directories are not allowed
     dst.dir.children.set(dst.name, node);
     node.nlink++;
-    this._notify(this._childPath(dst.dir, dst.name), "rename");
+    this._notify(this._childPath(dst.dir, dst.name), "rename", "create");
     return 0;
   }
 
@@ -837,7 +842,7 @@ class MemFS {
     node.size = new TextEncoder().encode(target).length;
     stampNow(node);
     dir.children.set(L.name, node);
-    this._notify(this._childPath(dir, L.name), "rename");
+    this._notify(this._childPath(dir, L.name), "rename", "create");
     return 0;
   }
 
@@ -859,7 +864,7 @@ class MemFS {
     { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     if (!L.node) return ENOENT;
     L.node.mode = (L.node.mode & ~0o7777) | (mode & 0o7777);
-    this._notify(path, "change");
+    this._notify(path, "change", "attrib");
     return 0;
   }
 
@@ -870,7 +875,7 @@ class MemFS {
     { const w = this._writable(L); if (typeof w === "number") return w; if (w) L = { ...L, node: w }; }
     if (!L.node) return ENOENT;
     L.node.mtime = mtimeSec;
-    this._notify(path, "change");
+    this._notify(path, "change", "attrib");
     return 0;
   }
 
@@ -903,7 +908,7 @@ class MemFS {
       node.mtime = mtime.sec;
       node.mtimeNsec = mtime.nsec ?? 0;
     }
-    this._notify(path, "change");
+    this._notify(path, "change", "attrib");
     return 0;
   }
 
@@ -920,7 +925,7 @@ class MemFS {
     }
     node.size = length;
     stampNow(node);
-    this._notify(this._pathOf(node), "change");
+    this._notify(this._pathOf(node), "change", "modify");
     return 0;
   }
 
@@ -989,7 +994,7 @@ class MemFS {
     target.mtimeNsec = sub.root.mtimeNsec;
     target.atime = sub.root.atime;
     target.atimeNsec = sub.root.atimeNsec;
-    this._notify(this._pathOf(target), "rename");
+    this._notify(this._pathOf(target), "rename", "create");
     return 0;
   }
 
@@ -1275,7 +1280,7 @@ class MemFS {
     node.data = new Uint8Array(data);
     node.size = data.length;
     dir.children.set(name, node);
-    this._notify(path, "rename");
+    this._notify(path, "rename", "create");
     return node;
   }
 
@@ -1324,7 +1329,7 @@ class MemFS {
     node.target = target;
     node.size = target.length;
     dir.children.set(name, node);
-    this._notify(path, "rename");
+    this._notify(path, "rename", "create");
     return node;
   }
 }

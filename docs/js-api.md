@@ -225,7 +225,7 @@ The kernel VFS every tier shares: a mount table over MemFS backends, kernel fds 
 
 - `static normalize(path: any): string` — Lexically normalize an absolute path: collapse "//", drop ".", and apply ".." (never above "/").
 - `watch` — Change watchers on VFS paths (inotify-style; `watch.watch(path, cb)`).
-- `tap(fn: any): () => any` — Call `fn(path, kind)` after every change anywhere in the VFS (unlike `watch`, which reports one directory level). Returns an untap function. — *(internal: no compatibility promise)*
+- `tap(fn: any): () => any` — Call `fn(path, kind, detail)` after every change anywhere in the VFS (unlike `watch`, which reports one directory level), synchronously. — *(internal: no compatibility promise)*
 - `persist(path: string, opts?)` — Keep the directory `path` and everything under it in persistent storage: the Origin Private File System by default, or `opts.root` (any FileSystemDirectoryHandle).
 - `get rootMem: …` — The root mem backend — the VM's direct MemFS (frozen contract).
 - `replaceRootMem(memfs): void` — Swap the root mem backend (snapshot restore path): rewires the watch hook and invalidates kernel fds that pointed into the old backend.

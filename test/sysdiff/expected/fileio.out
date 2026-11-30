@@ -74,6 +74,36 @@ copy_file_range flags: -EINVAL
 copy_file_range overlapping in one file: -EINVAL
 copy_file_range to a pipe: -EINVAL
 copy_file_range to O_APPEND: -EBADF
+inotify_init1: yes
+inotify_add_watch: 1
+  the same path again: the same wd: 1
+read events: yes
+  event: 0x100
+    name: ino
+  event: 0x2
+    name: ino
+  event: 0x8
+    name: ino
+  event: 0x40
+    name: ino
+  event: 0x80
+    name: ino2
+    cookie pairs it with its MOVED_FROM: yes
+  event: 0x200
+    name: ino2
+read, nothing queued (IN_NONBLOCK): -EAGAIN
+read into a buffer too small for the event: -EINVAL
+inotify_rm_watch: 0
+  its event: 16
+  IN_IGNORED: 0x8000
+inotify_rm_watch again: -EINVAL
+add_watch a missing path: -ENOENT
+add_watch no events: -EINVAL
+add_watch IN_ONLYDIR on a file: -ENOTDIR
+add_watch on a non-inotify fd: -EINVAL
+inotify_init1 bad flags: -EINVAL
+a blocking read gets a child's create: yes
+  name: late
 FIONREAD file: 0
 FIONREAD file bytes past the offset: 7
 statfs dir: 0
