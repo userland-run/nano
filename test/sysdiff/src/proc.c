@@ -57,6 +57,45 @@ int main(void) {
   sc4(NR_wait4, c, &st, 0, 0);
   T("child wrote its own copy (0 = yes)", wexitstatus(st));
   T("parent copy untouched", cell);
+  // Process groups and sessions, in a child: how the corpus itself was started
+  // (a group leader in a container, not one under CI's shell) can't matter.
+  c = fork_();
+  if (c == 0) {
+    i64 cp = sc0(NR_getpid);
+    T("setpgid(0, 0)", sc2(154, 0, 0));
+    B("getpgid(0) == getpid", sc1(155, 0) == cp);
+    B("getpgid(getpid) == getpid", sc1(155, cp) == cp);
+    T("setsid as a group leader", sc0(157));
+    T("getpgid no such pid", sc1(155, 0x7ffffff0));
+    T("getsid no such pid", sc1(156, 0x7ffffff0));
+    T("setpgid negative pgid", sc2(154, 0, -5));
+    T("setpgid no such pid", sc2(154, 0x7ffffff0, 0));
+    T("kill(0, 0): my group", sc2(NR_kill, 0, 0));
+    T("kill(-my pgid, 0)", sc2(NR_kill, -cp, 0));
+    T("kill(-no such group, 0)", sc2(NR_kill, -0x7ffffff0, 0));
+    i64 g = fork_();
+    if (g == 0) {
+      i64 gp = sc0(NR_getpid);
+      B("a child starts in its parent's group", sc1(155, 0) == cp);
+      B("setsid returns the new session (= pid)", sc0(157) == gp);
+      B("getsid(0) == getpid", sc1(156, 0) == gp);
+      B("getpgid(0) == getpid after setsid", sc1(155, 0) == gp);
+      T("setpgid into a group of another session", sc2(154, 0, cp));
+      T("setsid again (a leader now)", sc0(157));
+      sc1(NR_exit_group, 0);
+    }
+    sc4(NR_wait4, g, &st, 0, 0);
+    i64 h = fork_();
+    if (h == 0) { for (;;) sc0(NR_sched_yield); }
+    T("setpgid(child, child): its own group", sc2(154, h, h));
+    B("the child leads it", sc1(155, h) == h);
+    T("kill(-child group, SIGKILL)", sc2(NR_kill, -h, 9));
+    sc4(NR_wait4, h, &st, 0, 0);
+    B("the group's member died of SIGKILL", !wifexited(st) && wtermsig(st) == 9);
+    sc1(NR_exit_group, 0);
+  }
+  sc4(NR_wait4, c, &st, 0, 0);
+  T("group/session checks child exit", wexitstatus(st));
   T("wait4 no children", sc4(NR_wait4, -1, &st, 0, 0));
   T("wait4 WNOHANG no children", sc4(NR_wait4, -1, &st, 1, 0));
 

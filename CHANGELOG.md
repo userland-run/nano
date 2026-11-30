@@ -19,7 +19,28 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   those fds), and `fchown` / `fchownat`, which succeed as they would for root (ownership
   isn't stored). Before, `mv` across a mount printed "can't preserve ownership". 114 syscalls.
 
+- Process groups and sessions: `setpgid`, `getpgid`, `getsid`, `setsid`, `kill(0)` /
+  `kill(-pgid)` / `kill(-1)` across processes, and job control on the terminal
+  (`TIOCGPGRP` / `TIOCSPGRP` / `TIOCGSID`). An interactive ash now runs with job
+  control. 118 syscalls.
+- futex `WAIT_BITSET` / `WAKE_BITSET`, `CMP_REQUEUE` and `WAKE_OP`, with Linux's
+  argument checks. Before, they returned 0 without doing anything.
+- `FIONREAD` reports a terminal's, a pipe's or a file's readable bytes. It always
+  reported 0.
+
 ### Fixed
+- The terminal is one device shared by every guest process, as on Linux. Before, each
+  forked process had its own copy:
+  - `stty -echo` or `stty raw` in one process didn't reach the next
+    (`stty -echo; read pw` echoed the password, and `stty raw` hung the reader).
+  - Keystrokes went to whichever process was current.
+  - ^C signalled one process. Now it reaches the foreground process group, so a
+    script's own trap runs and a script without one ends.
+  - The terminal grid showed only the current process's output.
+  - An exec dropped typed-ahead input.
+  - The window size and SIGWINCH reached one process.
+- ^C echoes as `^C`, as on Linux; the shell starts the new line. Before, it was
+  followed by a blank line.
 - Kernel VFS: each mount has its own `st_dev`. Inode numbers are per mount, so two files
   on different mounts could look identical (`[ a -ef b ]`, `cp`'s same-file check).
 - Kernel VFS: a mountpoint is a directory in the mount above it, so it shows in a listing

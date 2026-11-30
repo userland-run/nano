@@ -5,6 +5,8 @@ fchownat own uid:gid: 0
 fchownat missing: -ENOENT
 fchown open fd: 0
 fchown bad fd: -EBADF
+FIONREAD file: 0
+FIONREAD file bytes past the offset: 7
 statfs dir: 0
 statfs bsize: 4096
 statfs namelen: 255
@@ -16,6 +18,8 @@ fstatfs bsize: 4096
 fstatfs bad fd: -EBADF
 fstatfs pipe: 0
 fstatfs pipe is pipefs: 1
+FIONREAD pipe: 0
+FIONREAD pipe bytes: 5
 openat excl exists: -EEXIST
 openat missing: -ENOENT
 openat dir as file for write: -EISDIR

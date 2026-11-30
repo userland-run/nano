@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-87 exports, from `runners/riscv/src/*.rs`.
+93 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -95,14 +95,20 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_sockets_ptr` | `() -> u32` | Address + byte size of the in-memory socket table. The host copies these bytes into snapshot() and writes them back in restoreAndRun() (after the restore reset) so a warm-restored server keeps its listening/connected sockets. |
 | `vm_sockets_size` | `() -> u32` | — |
 | `vm_status` | `(vm_ptr: u32) -> i32` | The VM's run status (STATUS_*): the canonical name; `debug_status` is a deprecated alias kept until the SDK / catalog tools move to it. |
+| `vm_stdin_avail` | `() -> u32` | Readable bytes in this instance's tty ring. |
+| `vm_stdin_deliver` | `(ptr: u32, len: u32)` | Put `len` already line-disciplined bytes (at `ptr`) into this instance's tty ring, for its next stdin read. |
 | `vm_stdin_eof` | `(_vm_ptr: u32)` | Signal end-of-input on stdin (e.g. host closed the input / Ctrl-D). |
+| `vm_stdin_flush` | `()` | Discard this instance's pending tty input (TCSETSF / TCFLSH). |
 | `vm_stdin_push` | `(vm_ptr: u32, ptr: u32, len: u32)` | Push `len` host input bytes (at linear-memory `ptr`) into the stdin ring, applying the line discipline (cooked echo/erase or raw passthrough). |
+| `vm_stdin_reset` | `()` | Empty this instance's tty ring, edit line and end-of-file mark (a forked instance: pending input stays with the terminal, not duplicated). |
 | `vm_stdin_set_interactive` | `(_vm_ptr: u32, on: i32)` | Mark interactive stdin: when true, an empty read parks (blocks) instead of returning EOF. Batch runs leave this false to preserve EOF-on-empty. |
+| `vm_stdin_take` | `(ptr: u32, cap: u32) -> i32` | Move up to `cap` readable stdin bytes out of this instance's tty ring into linear memory at `ptr` (the host hands them to a reader in another instance). Returns the count, or -1 for an end-of-file mark and no bytes. |
 | `vm_step` | `(vm_ptr: u32, budget: i32) -> i32` | Execute instructions. Returns remaining budget (0 = budget exhausted, <0 = trap/syscall). |
 | `vm_struct_size` | `() -> i32` | — |
 | `vm_term_sig` | `(vm_ptr: u32) -> i32` | The signal that terminated the guest (0 = it exited normally). When nonzero, vm_exit_code() is 128 + this signal. |
 | `vm_tty_enable` | `(vm_ptr: u32, on: i32, cols: u32, rows: u32)` | Enable or disable tty mode for this VM and set the initial window size. When enabled, the std-stream fds report as a terminal (isatty() == true) with cooked-mode termios defaults; when disabled (the default), the tty ioctls return ENOTTY exactly as before. The host (terminal front-end) calls this; batch/node runs leave it off so the V8 init path is unaffected. |
 | `vm_tty_set_size` | `(vm_ptr: u32, cols: u32, rows: u32)` | Update the terminal window size (on resize / font zoom). SIGWINCH delivery is wired in the signal-delivery step. |
+| `vm_tty_take_isig` | `() -> u32` | The signal the tty line discipline generated (^C → SIGINT, ^\ → SIGQUIT), for the host to send to the foreground process group; 0 if none. Taking it clears it. |
 | `vm_version_len` | `() -> u32` | — |
 | `vm_version_ptr` | `() -> u32` | — |
 

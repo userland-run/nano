@@ -31,6 +31,17 @@ int main(void) {
   T("fchownat missing", sc5(54, AT_FDCWD, D "/nope", uid, gid, 0));
   T("fchown open fd", sc3(55, fd, uid, gid));
   T("fchown bad fd", sc3(55, 999, uid, gid));
+  // FIONREAD on a regular file: the bytes from the offset to the end.
+  {
+    i64 f = sc4(NR_openat, AT_FDCWD, D "/fionread", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    sc3(NR_write, f, "0123456789", 10);
+    sc3(NR_lseek, f, 3, 0);
+    int n = -1;
+    T("FIONREAD file", sc3(NR_ioctl, f, 0x541B, &n));
+    T("FIONREAD file bytes past the offset", n);
+    sc1(NR_close, f);
+    sc3(NR_unlinkat, AT_FDCWD, D "/fionread", 0);
+  }
   // statfs / fstatfs: the figures differ by filesystem; the block size and name
   // length don't (4096 / 255 on tmpfs, ext4 and overlayfs alike).
   {
@@ -49,6 +60,10 @@ int main(void) {
       r = sc2(44, pp[0], sf);
       T("fstatfs pipe", r);
       if (r == 0) T("fstatfs pipe is pipefs", sf[0] == 0x50495045);
+      int avail = -1;
+      sc3(NR_write, pp[1], "hello", 5);
+      T("FIONREAD pipe", sc3(NR_ioctl, pp[0], 0x541B, &avail));
+      T("FIONREAD pipe bytes", avail);
       sc1(NR_close, pp[0]); sc1(NR_close, pp[1]);
     }
   }

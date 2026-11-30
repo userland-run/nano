@@ -76,9 +76,13 @@ Syscalls are handled in two ways:
 | 94 | exit_group | Process exit |
 | 172 | getpid | 1 for the first process; a forked child has its own pid (kept across execve) |
 | 173 | getppid | The parent's pid (0 for the first process) |
+| 154 | setpgid | Process groups, kept by the host: a child starts in its parent's group; Linux's EPERM / ESRCH / EINVAL rules (a session leader can't move; the group must exist in the session; a zombie still holds its group) |
+| 155 | getpgid | The process group (ESRCH for no such process) |
+| 156 | getsid | The session |
+| 157 | setsid | A new session and group led by the caller (EPERM for a group leader) |
 | 178 | gettid | Returns thread ID |
 | 96 | set_tid_address | Sets clear_child_tid pointer |
-| 98 | futex | FUTEX_WAIT, FUTEX_WAKE — cooperative thread switching |
+| 98 | futex | WAIT / WAKE, WAIT_BITSET / WAKE_BITSET, REQUEUE / CMP_REQUEUE, WAKE_OP, with Linux's argument checks (EINVAL unaligned or a zero bitset, EFAULT bad timeout, ENOSYS the PI ops). Threads are cooperative: a wait switches to another runnable thread, and times out at once when there is none |
 | 124 | sched_yield | Yields to another runnable thread |
 | 221 | execve | Replaces the image (host-assisted; honors FD_CLOEXEC; bridges foreign tiers); `#!` scripts run their interpreter (one optional argument, up to 4 nested, then ELOOP) |
 | 260 | wait4 | Reaps a serialized-fork child (exit status; WIFSIGNALED for signal deaths) |
@@ -100,7 +104,7 @@ Syscalls are handled in two ways:
 | 137 | rt_sigtimedwait | Takes a pending signal from the set (with siginfo) or waits, EAGAIN on timeout |
 | 132 | sigaltstack | Alternate signal stack (SS_ONSTACK reported while on it, EPERM to change it then, SS_AUTODISARM, ENOMEM below MINSIGSTKSZ) |
 | 136 | rt_sigpending | Signals raised but not yet delivered |
-| 129 | kill | This process (own pid, 0, -1, -pid) locally; a suspended fork parent gets the signal queued until it resumes; a zombie child accepts it; else ESRCH |
+| 129 | kill | Its own pid locally; another pid, 0 (my group), -pgid (that group) and -1 (everyone but init and me) on the host, across processes; a suspended fork parent gets the signal queued until it resumes; a zombie accepts it; else ESRCH |
 | 130 | tkill | A thread of this process (ESRCH otherwise) |
 | 131 | tgkill | A thread of this process (tgid must be its pid) |
 
@@ -168,7 +172,7 @@ Sockets use 16KB ring buffers per slot. Connected sockets have peer indices — 
 
 | Nr | Name | Notes |
 |----|------|-------|
-| 29 | ioctl | TIOCGWINSZ / TCGETS → ENOTTY (so `isatty()` is false — required for V8 init); FIONREAD → 0 |
+| 29 | ioctl | With a terminal (`setTty(true)`) on the std streams: TCGETS / TCSETS* (termios is the terminal's, shared by every process), TIOCGWINSZ / TIOCSWINSZ (SIGWINCH to the foreground group on a change), TCFLSH, TIOCGPGRP / TIOCSPGRP / TIOCGSID (job control). Without one, ENOTTY (so `isatty()` is false, which V8's init needs). FIONREAD: a terminal's, a pipe's or a file's readable bytes |
 | 25 | fcntl | F_GETFL, F_SETFL (O_NONBLOCK), F_GETFD, F_SETFD, F_DUPFD |
 | 23 | dup | Duplicate fd |
 | 24 | dup3 | Duplicate fd to specific number |

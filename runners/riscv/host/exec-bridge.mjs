@@ -204,14 +204,12 @@ class ExecBridgeMethods {
         bytes = out;
       }
     }
-    const X = this._exports;
-    if (this._termEnabled && X && X.term_feed && X.malloc) {
-      if (!this._termScratch || this._termScratchCap < bytes.length) {
-        this._termScratchCap = Math.max(bytes.length, 256);
-        this._termScratch = X.malloc(this._termScratchCap);
-      }
-      new Uint8Array(this._memory.buffer).set(bytes, this._termScratch);
-      X.term_feed(this._termScratch, bytes.length);
+    // The terminal owner's grid (tty-device.mjs).
+    const owner = this._ttyOwner(), OX = owner && this._expOf(owner);
+    if (this._termEnabled && OX && OX.term_feed && OX.malloc) {
+      const at = this._ttyScratch(owner, bytes.length);
+      new Uint8Array(this._memOf(owner).buffer).set(bytes, at);
+      OX.term_feed(at, bytes.length);
     }
     if (this._onStdoutBytes) this._onStdoutBytes(fd, bytes);
     this._consoleText(decoder ? decoder.decode(bytes, { stream: true }) : new TextDecoder().decode(bytes));
@@ -331,7 +329,10 @@ class ExecBridgeMethods {
     const pids = new DataView(this._memory.buffer, v + VM_PID_OFF, 8);
     const pid = pids.getInt32(0, true), ppid = pids.getInt32(4, true);
 
+    // The terminal's pending input survives exec (it isn't the process's).
+    const ttyKeep = this._ttyStash();
     this._resetVM();
+    this._ttyUnstash(ttyKeep);
     // The process (pid, parent) survives its image being replaced.
     if (pid > 0 && X.vm_set_pid) X.vm_set_pid(v, pid, ppid);
     // A vfork child that execs releases its parent (fork: "instances").

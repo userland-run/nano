@@ -36,3 +36,19 @@ epoll_pwait ready: 1
 epoll data: 42
 epoll events: 0x1
 epoll_ctl bad fd: -EBADF
+futex WAIT value changed: -EAGAIN
+futex WAKE no waiters: 0
+futex WAIT times out: -ETIMEDOUT
+futex WAIT unaligned: -EINVAL
+futex WAIT_BITSET bitset 0: -EINVAL
+futex unknown op: -ENOSYS
+futex WAIT bad timeout: -EFAULT
+futex WAKE_BITSET no waiters: 0
+futex CMP_REQUEUE value changed: -EAGAIN
+futex CMP_REQUEUE no waiters: 0
+futex WAKE_OP: 0
+futex WAKE_OP stored: 15
+futex WAKE_OP shift: 0
+futex WAKE_OP shift stored: 31
+futex WAKE_OP bad op: -ENOSYS
+futex CLOCK_REALTIME on WAIT: -ENOSYS

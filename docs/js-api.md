@@ -86,10 +86,10 @@ An RV64 Linux userland in WebAssembly: one emulated machine, its processes, and 
 - `setInteractiveStdin(on?: boolean): void` — Switch stdin between EOF-on-empty (default, preserves non-interactive semantics) and blocking-park-on-empty (for an interactive terminal driving a live shell).
 - `closeStdin(): void` — Signal end-of-input on stdin (e.g. Ctrl-D). The next empty read returns EOF.
 - `termInit(cols?: number, rows?: number): void` — Initialise the in-wasm terminal grid and start feeding it guest stdout.
-- `setTty(on?: boolean): void` — Enable/disable guest tty mode (isatty + winsize + termios on the std fds).
-- `termResize(cols: any, rows: any): void` — Resize the terminal (grid + guest winsize). SIGWINCH delivery is Phase 1's signal step.
+- `setTty(on?: boolean): void` — Enable/disable guest tty mode: the std fds are a terminal (isatty, window size, termios with the line discipline, job control), one device shared by every guest process, as on Linux. ^C signals the foreground process group.
+- `termResize(cols: any, rows: any): void` — Resize the terminal (grid + guest window size); the foreground process group gets SIGWINCH.
 - `termSnapshot(scrollOffset?: number)` — Snapshot the grid for rendering.
-- `termEcho(data: string | Uint8Array<ArrayBufferLike>): void` — Echo bytes straight into the terminal grid WITHOUT sending them to the guest.
+- `termEcho(data: string | Uint8Array<ArrayBufferLike>): void` — Write bytes straight into the terminal grid WITHOUT sending them to the guest (front-end local echo, banners). With setTty(true) the guest's line discipline echoes typed input itself.
 - `destroy(): void` — Release the VM: exits its kernel process and drops the wasm instance.
 - `snapshot(): object` — Capture the VM (registers, heap/mmap and stack RAM, VFS, sockets) for restoreAndRun() or serializeSnapshot().
 - `restoreAndRun(snap: any, script: string, opts?): Promise<{ exitCode: number; stdout: string; }>` — Restore a snapshot and run injected code.

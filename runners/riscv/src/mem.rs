@@ -391,6 +391,23 @@ pub unsafe fn exec_ok(addr: u64) -> bool {
 }
 
 
+/// True when the guest can read all of [addr, addr+len): in RAM, above an
+/// unmapped page 0, and on no page that denies reads. For syscall arguments
+/// Linux reports EFAULT for (most syscall copies use the silent sink instead).
+pub unsafe fn user_readable(addr: u64, len: u64) -> bool {
+    if !range_ok(addr, len) || addr < GUEST_FLOOR {
+        return false;
+    }
+    let mut p = addr & !0xfff;
+    while p < addr + len {
+        if PAGE_DENY[page_of(p)] & DENY_R != 0 {
+            return false;
+        }
+        p += 4096;
+    }
+    true
+}
+
 /// True when [addr, addr+len) lies entirely inside guest RAM.
 #[inline(always)]
 pub unsafe fn range_ok(addr: u64, len: u64) -> bool {

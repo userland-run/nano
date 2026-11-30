@@ -336,6 +336,18 @@
     "nodert SIGKILL across tiers": [
       "kernel.proc.signals"
     ],
+    "terminal (tty)": [
+      "emulator.tty.termios",
+      "emulator.syscall.ioctl",
+      "emulator.term.vte",
+      "busybox.shell.ash"
+    ],
+    "terminal (tty, fork: serialized)": [
+      "emulator.tty.termios",
+      "emulator.syscall.ioctl",
+      "emulator.term.vte",
+      "busybox.shell.ash"
+    ],
     "VM sees kernel mounts": [
       "kernel.vfs.mounts",
       "emulator.syscall.openat",

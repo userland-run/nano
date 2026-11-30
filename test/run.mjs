@@ -795,8 +795,36 @@ function processFsRequest() {
       break;
     }
 
-    case 129: { // kill(pid ≠ self): this harness runs one process — no such pid
-      result = -3;
+    case 129: { // kill(pid ≠ self): this harness runs one process
+      // Its own group (0, -pid) is itself; -1 (everyone but init and me) and other pids: none.
+      const me = dv.getInt32(vmPtr + VM.pid, true) || 1;
+      if (arg1 === 0 || arg1 === -me) {
+        if (arg2) X.vm_raise_signal_info(vmPtr, arg2, 0, me, 0);
+        result = 0;
+      } else result = -3;
+      break;
+    }
+
+    // Process groups (mirrors runners/riscv/host/tty-device.mjs for one process,
+    // which leads its own group and session).
+    case 154: case 155: case 156: case 157: {
+      const me = dv.getInt32(vmPtr + VM.pid, true) || 1;
+      const pid = arg1 === 0 ? me : arg1;
+      if (syscallNr === 157) result = -1;              // setsid: a group leader already (EPERM)
+      else if (syscallNr === 154) {                     // setpgid: a session leader can't move (EPERM)
+        result = (arg2 === 0 ? pid : arg2) < 0 ? -22 : pid !== me ? -3 : -1;
+      } else result = pid === me ? me : -3;             // getpgid / getsid: itself, or ESRCH
+      break;
+    }
+
+    case 29: { // ioctl the guest forwards: FIONREAD on a file (no tty, no pipes here)
+      const fe = fdRead(dv, gfd);
+      const desc = fe && fdDesc(fe);
+      const n = arg1 === 0x541B && desc ? Math.max(0, desc.node.size - desc.offset) : 0;
+      if (arg1 !== 0x541B) { result = -25; break; }
+      if ((arg2 >>> 0) + 4 > ramSize) { result = -14; break; }
+      dv.setInt32(ramPtr + (arg2 >>> 0), n, true);
+      result = 0;
       break;
     }
 

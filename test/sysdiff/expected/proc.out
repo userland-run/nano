@@ -13,6 +13,28 @@ WIFSIGNALED: yes
 WTERMSIG: 15
 child wrote its own copy (0 = yes): 0
 parent copy untouched: 1
+setpgid(0, 0): 0
+getpgid(0) == getpid: yes
+getpgid(getpid) == getpid: yes
+setsid as a group leader: -EPERM
+getpgid no such pid: -ESRCH
+getsid no such pid: -ESRCH
+setpgid negative pgid: -EINVAL
+setpgid no such pid: -ESRCH
+kill(0, 0): my group: 0
+kill(-my pgid, 0): 0
+kill(-no such group, 0): -ESRCH
+a child starts in its parent's group: yes
+setsid returns the new session (= pid): yes
+getsid(0) == getpid: yes
+getpgid(0) == getpid after setsid: yes
+setpgid into a group of another session: -EPERM
+setsid again (a leader now): -EPERM
+setpgid(child, child): its own group: 0
+the child leads it: yes
+kill(-child group, SIGKILL): 0
+the group's member died of SIGKILL: yes
+group/session checks child exit: 0
 wait4 no children: -ECHILD
 wait4 WNOHANG no children: -ECHILD
 uname: 0

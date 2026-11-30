@@ -144,7 +144,9 @@ class ProcessMethods {
     if (bEnd) copy(bEnd, this._ramPtr);
     copy(this._ramPtr, this._ramPtr + lowEnd);
     copy(this._ramPtr + stackStart, src.length);
-    const instance = await WebAssembly.instantiate(this._module, { env: { ...this._importEnv, memory } });
+    const instance = await WebAssembly.instantiate(this._module, {
+      env: { ...this._importEnv, memory, console_write: (fd, ptr, len) => this._consoleWrite(memory, fd, ptr, len) },
+    });
     const child = { pid: childPid, ppid: parentPid, exports: instance.exports, memory, parked: false, vforkChild: 0 };
     // Parent: clone() returns the child's pid (a vfork parent only once the child execs or exits).
     if (vfork) parent.vforkChild = childPid;
@@ -158,6 +160,9 @@ class ProcessMethods {
     const cX = this._exports, cdv = new DataView(this._memory.buffer);
     if (cX.vm_reset_blocks) cX.vm_reset_blocks();
     if (cX.vm_set_pid) cX.vm_set_pid(v, childPid, parentPid);
+    // Pending terminal input stays with the terminal (tty-device.mjs), not copied.
+    cX.vm_stdin_reset?.();
+    this._pgFork(parentPid, childPid);
     if (stack) cdv.setBigUint64(v + REG(2), BigInt(stack), true);
     this._setA0(cdv, 0);
     cdv.setInt32(v + VM.status, STATUS_OK, true);

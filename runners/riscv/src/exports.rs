@@ -259,6 +259,48 @@ pub unsafe extern "C" fn vm_stdin_push(vm_ptr: u32, ptr: u32, len: u32) {
     crate::tty::stdin_push(vm, bytes);
 }
 
+/// The signal the tty line discipline generated (^C → SIGINT, ^\ → SIGQUIT),
+/// for the host to send to the foreground process group; 0 if none. Taking it
+/// clears it.
+#[no_mangle]
+pub unsafe extern "C" fn vm_tty_take_isig() -> u32 {
+    crate::tty::take_isig()
+}
+
+/// Move up to `cap` readable stdin bytes out of this instance's tty ring into
+/// linear memory at `ptr` (the host hands them to a reader in another
+/// instance). Returns the count, or -1 for an end-of-file mark and no bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vm_stdin_take(ptr: u32, cap: u32) -> i32 {
+    crate::tty::take(ptr as *mut u8, cap as usize)
+}
+
+/// Put `len` already line-disciplined bytes (at `ptr`) into this instance's
+/// tty ring, for its next stdin read.
+#[no_mangle]
+pub unsafe extern "C" fn vm_stdin_deliver(ptr: u32, len: u32) {
+    crate::tty::deliver(core::slice::from_raw_parts(ptr as *const u8, len as usize));
+}
+
+/// Readable bytes in this instance's tty ring.
+#[no_mangle]
+pub unsafe extern "C" fn vm_stdin_avail() -> u32 {
+    crate::tty::avail()
+}
+
+/// Empty this instance's tty ring, edit line and end-of-file mark (a forked
+/// instance: pending input stays with the terminal, not duplicated).
+#[no_mangle]
+pub unsafe extern "C" fn vm_stdin_reset() {
+    crate::tty::reset();
+}
+
+/// Discard this instance's pending tty input (TCSETSF / TCFLSH).
+#[no_mangle]
+pub unsafe extern "C" fn vm_stdin_flush() {
+    crate::tty::flush_input();
+}
+
 /// Raise a signal on the VM from the host (e.g. SIGWINCH on resize, SIGTERM).
 #[no_mangle]
 pub unsafe extern "C" fn vm_signal(vm_ptr: u32, signum: u32) {

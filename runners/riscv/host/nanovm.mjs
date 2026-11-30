@@ -24,6 +24,7 @@ import { guestIoMethods } from "./guest-io.mjs";
 import { execBridgeMethods } from "./exec-bridge.mjs";
 import { netDeviceMethods } from "./net-device.mjs";
 import { parallelMethods } from "./parallel.mjs";
+import { ttyMethods } from "./tty-device.mjs";
 import { MountedFs } from "./mounted-fs.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
@@ -132,6 +133,7 @@ class NanoVM {
 
     // WASM imports
     const self = this;
+    const rootMemory = this._memory;
     const imports = {
       env: {
         memory: this._memory,
@@ -142,19 +144,9 @@ class NanoVM {
         host_pipe_state(id) { return self._pipeState(id); },
         host_now_ms() { return Date.now(); },
         emscripten_date_now() { return Date.now(); }, // pre-ABI-1 wasm builds only
-        console_write(fd, ptr, len) {
-          // Feed the in-wasm terminal grid first, zero-copy: ptr/len already
-          // point at the guest's write buffer in linear memory, so the vte
-          // parser reads exactly these bytes (escape sequences intact).
-          if (self._termEnabled && self._exports.term_feed) self._exports.term_feed(ptr, len);
-          const bytes = new Uint8Array(self._memory.buffer, ptr, len).slice();
-          // Raw-byte tap: lets a terminal/vte consumer receive undecoded bytes
-          // (escape sequences, partial UTF-8) before any lossy string decode.
-          if (self._onStdoutBytes) self._onStdoutBytes(fd, bytes);
-          const text = new TextDecoder().decode(bytes);
-          self._stdout += text;
-          if (self._onStdout) self._onStdout(text);
-        },
+        // This instance's memory: the terminal owner echoes while another
+        // process may be current (a forked instance gets its own closure).
+        console_write(fd, ptr, len) { self._consoleWrite(rootMemory, fd, ptr, len); },
       },
     };
 
@@ -812,13 +804,9 @@ class NanoVM {
     }
     const X = this._exports;
     if (X && X.vm_stdin_push) {
-      // Push into the in-VM tty ring (applies line discipline / echo).
-      if (!this._stdinScratch || this._stdinScratchCap < bytes.length) {
-        this._stdinScratchCap = Math.max(bytes.length, 1024);
-        this._stdinScratch = X.malloc(this._stdinScratchCap);
-      }
-      new Uint8Array(this._memory.buffer).set(bytes, this._stdinScratch);
-      X.vm_stdin_push(this._vmPtr, this._stdinScratch, bytes.length);
+      // Into the terminal (tty-device.mjs): the owner's line discipline, then
+      // a reader in another process; ^C becomes a signal for the foreground group.
+      this._ttyInput(bytes);
     } else {
       // Legacy fallback: JS queue (older wasm without the in-VM tty ring).
       this._stdinQueue.push(bytes.slice());
@@ -852,16 +840,14 @@ class NanoVM {
    */
   setInteractiveStdin(on = true) {
     this._stdinInteractive = !!on;
-    const X = this._exports;
-    if (X && X.vm_stdin_set_interactive) X.vm_stdin_set_interactive(this._vmPtr, on ? 1 : 0);
+    this._ttyEach((X) => X.vm_stdin_set_interactive?.(this._vmPtr, on ? 1 : 0));
   }
 
   /** Signal end-of-input on stdin (e.g. Ctrl-D). The next empty read returns EOF. */
   closeStdin() {
     if (this._bridgedStdin) { this._bridgedStdin.closeWrite(); this._bridgedStdin = null; return; }
     this._stdinEof = true;
-    const X = this._exports;
-    if (X && X.vm_stdin_eof) X.vm_stdin_eof(this._vmPtr);
+    if (this._exports) this._ttyEof();
     if (this._stdinWake) this._stdinWake(); // wake a run loop parked on idle stdin
   }
 
@@ -905,41 +891,40 @@ class NanoVM {
    * @param {number} rows
    */
   termInit(cols = 80, rows = 25) {
-    const X = this._exports;
+    const X = this._expOf(this._ttyOwner());
     if (!X || !X.term_reset) throw new Error("WASM build lacks terminal exports (rebuild nano.wasm)");
     this._termCols = cols;
     this._termRows = rows;
     X.term_reset(cols, rows);
     this._termEnabled = true;
     this.setInteractiveStdin(true);
-    // NOTE: tty mode (isatty=true) is intentionally NOT enabled here yet. It
-    // makes busybox ash switch to its line editor, which needs the raw-mode
-    // read semantics + line discipline implemented later in Phase 1. Until then
-    // the terminal uses front-end cooked mode. Call setTty(true) once those land.
+    // tty mode (isatty, termios, job control) is a separate switch: setTty(true).
   }
 
   /**
-   * Enable/disable guest tty mode (isatty + winsize + termios on the std fds).
-   * Persists across runs. Only turn on once raw-mode reads + line discipline are
-   * implemented, or interactive shells will switch to a line editor that hangs.
+   * Enable/disable guest tty mode: the std fds are a terminal (isatty, window
+   * size, termios with the line discipline, job control), one device shared by
+   * every guest process, as on Linux. ^C signals the foreground process group.
+   * Persists across runs; each run starts with cooked-mode defaults.
    * @param {boolean} on
    */
   setTty(on = true) {
     this._ttyEnabled = !!on;
-    const X = this._exports;
-    if (X.vm_tty_enable) {
-      X.vm_tty_enable(this._vmPtr, on ? 1 : 0, this._termCols || 80, this._termRows || 25);
-    }
+    const cols = this._termCols || 80, rows = this._termRows || 25;
+    this._ttyEach((X) => X.vm_tty_enable?.(this._vmPtr, on ? 1 : 0, cols, rows));
+    this._ttyWin = rows | (cols << 16);
   }
 
-  /** Resize the terminal (grid + guest winsize). SIGWINCH delivery is Phase 1's signal step. */
+  /** Resize the terminal (grid + guest window size); the foreground process group gets SIGWINCH. */
   termResize(cols, rows) {
-    const X = this._exports;
+    const X = this._expOf(this._ttyOwner());
     this._termCols = cols;
     this._termRows = rows;
     if (X.term_reset) X.term_reset(cols, rows);
-    if (X.vm_tty_set_size) X.vm_tty_set_size(this._vmPtr, cols, rows);
-    if (X.vm_signal) X.vm_signal(this._vmPtr, 28); // SIGWINCH
+    // The window size is the terminal's: every process sees it, the foreground group gets SIGWINCH.
+    this._ttyEach((PX) => PX.vm_tty_set_size?.(this._vmPtr, cols, rows));
+    this._ttyWin = rows | (cols << 16);
+    this._ttySignalFg(28); // SIGWINCH
   }
 
   /**
@@ -955,7 +940,8 @@ class NanoVM {
    *   cells:Uint8Array, scrollOffset:number, scrollMax:number}|null}
    */
   termSnapshot(scrollOffset = 0) {
-    const X = this._exports;
+    const owner = this._ttyOwner();
+    const X = this._expOf(owner);
     if (!this._termEnabled || !X.term_cells_ptr) return null;
     const cols = X.term_cols();
     const rows = X.term_rows();
@@ -968,7 +954,7 @@ class NanoVM {
     } else {
       ptr = X.term_cells_ptr(); // pre-scrollback build: live screen only
     }
-    const cells = new Uint8Array(this._memory.buffer, ptr, cols * rows * 8).slice();
+    const cells = new Uint8Array(this._memOf(owner).buffer, ptr, cols * rows * 8).slice();
     const live = off === 0;
     return {
       cols, rows,
@@ -979,22 +965,33 @@ class NanoVM {
   }
 
   /**
-   * Echo bytes straight into the terminal grid WITHOUT sending them to the
-   * guest. Phase-0 front-end cooked-mode stopgap for local echo of typed input
-   * (the VM has no tty line discipline / echo yet — that arrives in Phase 1).
+   * Write bytes straight into the terminal grid WITHOUT sending them to the
+   * guest (front-end local echo, banners). With setTty(true) the guest's line
+   * discipline echoes typed input itself.
    * @param {Uint8Array|string} data
    */
   termEcho(data) {
     if (!this._termEnabled) return;
-    const X = this._exports;
+    const owner = this._ttyOwner(), X = this._expOf(owner);
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     if (bytes.length === 0) return;
-    if (!this._termScratch || this._termScratchCap < bytes.length) {
-      this._termScratchCap = Math.max(bytes.length, 256);
-      this._termScratch = X.malloc(this._termScratchCap);
-    }
-    new Uint8Array(this._memory.buffer).set(bytes, this._termScratch);
-    X.term_feed(this._termScratch, bytes.length);
+    const at = this._ttyScratch(owner, bytes.length);
+    new Uint8Array(this._memOf(owner).buffer).set(bytes, at);
+    X.term_feed(at, bytes.length);
+  }
+
+  /** Guest output from the instance on `memory` (console_write): the terminal grid, then the taps. */
+  _consoleWrite(memory, fd, ptr, len) {
+    // The terminal owner's grid first, zero-copy when the owner wrote it: the
+    // vte parser reads exactly the guest's bytes (escape sequences intact).
+    if (this._termEnabled) this._termFeed(memory, ptr, len);
+    const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
+    // Raw-byte tap: lets a terminal/vte consumer receive undecoded bytes
+    // (escape sequences, partial UTF-8) before any lossy string decode.
+    if (this._onStdoutBytes) this._onStdoutBytes(fd, bytes);
+    const text = new TextDecoder().decode(bytes);
+    this._stdout += text;
+    if (this._onStdout) this._onStdout(text);
   }
 
   /** Release the VM: exits its kernel process and drops the wasm instance. */
@@ -1385,6 +1382,7 @@ class NanoVM {
       this._rootProc.forkStack = this._forkStack;
       this._rr = 0;
     }
+    this._ttyReset(); // the root leads its group and session, in the terminal's foreground
   }
 
   async _execute(elfBytes, argv, extraEnv, opts = {}) {
@@ -1408,6 +1406,7 @@ class NanoVM {
     // Re-apply tty mode — _resetVM() above cleared the Vm struct flag.
     if (this._ttyEnabled && X.vm_tty_enable) {
       X.vm_tty_enable(this._vmPtr, 1, this._termCols || 80, this._termRows || 25);
+      this._ttyWin = (this._termRows || 25) | ((this._termCols || 80) << 16);
     }
 
     return this._runLoop(maxSteps);
@@ -1438,6 +1437,11 @@ class NanoVM {
       // Several guest processes (fork: "instances"): one budget slice each, in turn.
       if (this._procs.length > 1) this._nextProc();
       this._checkBridgeFeeds();
+      // ^C / ^\ typed since the last turn: to the foreground process group.
+      if (this._ttySignals && this._ttySignals.length) {
+        if (this._parallelOn() && this._procs.length > 1) await this._quiesce();
+        this._ttyDeliverSignals();
+      }
       const bp = this._cur;
       if (bp.bridged) {
         if (bp.bridgedCode === undefined) {
@@ -1533,10 +1537,11 @@ class NanoVM {
         // Catalog lazy demand-fetch: materialize a registered lazy file before
         // servicing the request that first touches it. No-op when empty.
         if (this._lazyFiles.size !== 0) await this._maybeMaterializeLazy();
-        // kill / tkill / tgkill write into another process's memory: no slice may be running.
+        // kill / tkill / tgkill and the terminal ioctls (termios to every process)
+        // write into another process's memory: no slice may be running.
         if (this._parallelOn() && this._procs.length > 1) {
           const nr = new DataView(this._memory.buffer).getInt32(X.vm_fs_request_ptr(this._vmPtr) + FS_REQUEST.syscall_nr, true);
-          if (nr === 129 || nr === 130 || nr === 131) await this._quiesce();
+          if (nr === 129 || nr === 130 || nr === 131 || nr === 29) await this._quiesce();
         }
         this._processFsRequest();
         // fork: "instances" — the child instance is created here (async).
@@ -1977,7 +1982,7 @@ class NanoVM {
 
 // NanoVM's private machinery, by area, in its own modules (each method's `this`
 // is the VM). Descriptors, not Object.assign, so getters stay getters.
-for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods]) {
+for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods, ttyMethods]) {
   const d = Object.getOwnPropertyDescriptors(methods);
   delete d.constructor;
   Object.defineProperties(NanoVM.prototype, d);

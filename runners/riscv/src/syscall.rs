@@ -64,6 +64,10 @@ const SYS_SYSLOG: u64 = 116;
 const SYS_SCHED_GETAFFINITY: u64 = 123;
 const SYS_SCHED_YIELD: u64 = 124;
 const SYS_KILL: u64 = 129;
+const SYS_SETPGID: u64 = 154;
+const SYS_GETPGID: u64 = 155;
+const SYS_GETSID: u64 = 156;
+const SYS_SETSID: u64 = 157;
 const SYS_RT_SIGPENDING: u64 = 136;
 const SYS_RT_SIGSUSPEND: u64 = 133;
 const SYS_RT_SIGTIMEDWAIT: u64 = 137;
@@ -320,6 +324,12 @@ const TCSETS: u64 = 0x5402;
 const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
 const FIONREAD: u64 = 0x541B;
+const TCFLSH: u64 = 0x540B;
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCGSID: u64 = 0x5429;
+/// sys_ioctl's "forwarded to the host" result: the caller returns without a0.
+const IOCTL_FORWARDED: i64 = i64::MIN;
 
 // termios c_oflag bits (output post-processing).
 const OPOST: u32 = 0x0001;
@@ -1294,15 +1304,17 @@ pub unsafe fn handle(vm: &mut Vm) {
             }
         }
         SYS_KILL => {
-            // kill(pid, sig): this process (its pid, its group 0 / -pid, or -1
-            // "everyone we may signal") is handled here; any other pid goes to
-            // the host, which knows the suspended fork parents and the zombies
-            // (queue / accept / ESRCH).
+            // kill(pid, sig): this process is handled here; any other pid, and
+            // the group forms (0 = my group, -pgid, -1 = everyone), go to the
+            // host, which knows every process, the process groups, the suspended
+            // fork parents and the zombies.
             let pid = a0 as i32;
             let me = if vm.pid > 0 { vm.pid } else { 1 };
             if a1 > NSIG as u64 {
                 EINVAL
-            } else if pid == 0 || pid == -1 || pid == me || pid == -me {
+            } else if pid == i32::MIN {
+                ESRCH
+            } else if pid == me {
                 if a1 != 0 {
                     raise_signal_info(vm, a1 as u32, SigInfo { code: SI_USER, pid: me, status: 0, addr: 0 });
                 }
@@ -1338,7 +1350,7 @@ pub unsafe fn handle(vm: &mut Vm) {
             vm.thread_tids[slot] as i64
         }
         SYS_SET_ROBUST_LIST => 0, // stub
-        SYS_FUTEX => sys_futex(vm, a0, a1 as i32, a2 as u32, a3, a4),
+        SYS_FUTEX => sys_futex(vm, a0, a1 as i32, a2 as u32, a3, a4, a5 as u32),
         SYS_CLONE => sys_clone(vm, a0, a1, a2, a3, a4),
         SYS_EXECVE => {
             sys_execve(vm, a0, a1, a2);
@@ -1352,7 +1364,19 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_DUP => sys_dup(vm, a0 as i32),
         SYS_DUP3 => sys_dup3(vm, a0 as i32, a1 as i32, a2 as i32),
         SYS_FCNTL => sys_fcntl(vm, a0 as i32, a1 as i32, a2),
-        SYS_IOCTL => sys_ioctl(vm, a0 as i32, a1),
+        SYS_IOCTL => {
+            let r = sys_ioctl(vm, a0 as i32, a1);
+            if r == IOCTL_FORWARDED {
+                return;
+            }
+            r
+        }
+        // Process groups and sessions: the host keeps them, since it knows every
+        // process (instances, suspended fork parents) and the terminal.
+        SYS_SETPGID | SYS_GETPGID | SYS_GETSID | SYS_SETSID => {
+            sys_fs_request(vm, nr as i32, -1, 0, a0 as i64, a1 as i64);
+            return;
+        }
         SYS_PIPE2 => sys_pipe2(vm, a0, a1 as i32),
         SYS_PPOLL => sys_ppoll(vm, a0, a1 as u32, a2),
 
@@ -2952,19 +2976,81 @@ unsafe fn context_switch(vm: &mut Vm, from: usize, to: usize) {
     vm._tid_extra = to as i32;
 }
 
+/// Waiters on `uaddr` made runnable (up to `max`); with `to` set, the rest
+/// (up to `requeue`) move to wait on `to` instead.
+unsafe fn futex_wake(vm: &mut Vm, uaddr: u64, max: u32, to: Option<u64>, requeue: u32) -> u32 {
+    let current_slot = vm._tid_extra as usize;
+    let (mut woken, mut moved) = (0u32, 0u32);
+    let n = vm.thread_count as usize;
+    let mut i = 0;
+    while i < n && i < MAX_THREADS {
+        if i != current_slot && get_tstate(vm, i) == TSTATE_FUTEX_WAIT && get_futex_addr(vm, i) == uaddr {
+            if woken < max {
+                set_tstate(vm, i, TSTATE_RUNNABLE);
+                woken += 1;
+            } else if let (Some(t), true) = (to, moved < requeue) {
+                set_futex_addr(vm, i, t);
+                moved += 1;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    woken + moved
+}
+
+/// futex(2), with threads cooperative on one hart: a wait switches to another
+/// runnable thread (or times out at once when there is none), and the
+/// read-modify-write ops are atomic because nothing runs in between. The bitset
+/// ops share the plain ones' bookkeeping: a waker may wake more than its bitset
+/// selects, which futex callers allow (a spurious wakeup).
 unsafe fn sys_futex(
     vm: &mut Vm,
     uaddr: u64,
     futex_op: i32,
     val: u32,
-    _timeout: u64,
-    _uaddr2: u64,
+    timeout: u64,
+    uaddr2: u64,
+    val3: u32,
 ) -> i64 {
-    let op = futex_op & 0x7F; // mask out FUTEX_PRIVATE_FLAG
+    const WAIT: i32 = 0;
+    const WAKE: i32 = 1;
+    const REQUEUE: i32 = 3;
+    const CMP_REQUEUE: i32 = 4;
+    const WAKE_OP: i32 = 5;
+    const WAIT_BITSET: i32 = 9;
+    const WAKE_BITSET: i32 = 10;
+    let op = futex_op & 0x7F; // mask out FUTEX_PRIVATE_FLAG / FUTEX_CLOCK_REALTIME
+    if !matches!(op, WAIT | WAKE | REQUEUE | CMP_REQUEUE | WAKE_OP | WAIT_BITSET | WAKE_BITSET) {
+        return ENOSYS; // the PI ops among them
+    }
+    // FUTEX_CLOCK_REALTIME only goes with a bitset wait.
+    if futex_op & 0x100 != 0 && op != WAIT_BITSET {
+        return ENOSYS;
+    }
+    if (op == WAIT || op == WAIT_BITSET) && timeout != 0 {
+        if !mem::user_readable(timeout, 16) {
+            return EFAULT;
+        }
+        let nsec = mem::read_u64(vm.ram_base, timeout + 8) as i64;
+        if (mem::read_u64(vm.ram_base, timeout) as i64) < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return EINVAL;
+        }
+    }
+    if (op == WAIT_BITSET || op == WAKE_BITSET) && val3 == 0 {
+        return EINVAL;
+    }
+    if uaddr & 3 != 0 {
+        return EINVAL;
+    }
+    if !mem::range_ok(uaddr, 4) {
+        return EFAULT;
+    }
     let current_slot = vm._tid_extra as usize;
 
     match op {
-        0 => {
+        WAIT | WAIT_BITSET => {
             // FUTEX_WAIT
             let current = mem::read_u32(vm.ram_base, uaddr);
             if current != val {
@@ -3000,52 +3086,64 @@ unsafe fn sys_futex(
             // No other thread to run — all threads blocked. Return ETIMEDOUT.
             -110 // ETIMEDOUT
         }
-        1 => {
-            // FUTEX_WAKE - wake up to val threads waiting on uaddr
-            let mut woken = 0u32;
-            let n = vm.thread_count as usize;
-            let mut i = 0;
-            while i < n && i < MAX_THREADS && woken < val {
-                if i != current_slot
-                    && get_tstate(vm, i) == TSTATE_FUTEX_WAIT
-                    && get_futex_addr(vm, i) == uaddr
-                {
-                    set_tstate(vm, i, TSTATE_RUNNABLE);
-                    woken += 1;
-                }
-                i += 1;
+        // FUTEX_WAKE / WAKE_BITSET: up to val waiters on uaddr.
+        WAKE | WAKE_BITSET => futex_wake(vm, uaddr, val, None, 0) as i64,
+        // FUTEX_REQUEUE / CMP_REQUEUE: wake up to val, move up to val2 (passed
+        // in the timeout argument) to uaddr2. CMP_ first checks *uaddr == val3.
+        REQUEUE | CMP_REQUEUE => {
+            if !mem::range_ok(uaddr2, 4) || uaddr2 & 3 != 0 {
+                return if uaddr2 & 3 != 0 { EINVAL } else { EFAULT };
             }
-            woken as i64
-        }
-        3 => {
-            // FUTEX_REQUEUE - wake up to val waiters on uaddr,
-            // then move up to val2 remaining waiters to uaddr2
-            let val2 = _timeout as u32; // val2 is passed in the timeout arg
-            let uaddr2 = _uaddr2;
-            let mut woken = 0u32;
-            let mut requeued = 0u32;
-            let n = vm.thread_count as usize;
-            let mut i = 0;
-            while i < n && i < MAX_THREADS {
-                if i != current_slot
-                    && get_tstate(vm, i) == TSTATE_FUTEX_WAIT
-                    && get_futex_addr(vm, i) == uaddr
-                {
-                    if woken < val {
-                        set_tstate(vm, i, TSTATE_RUNNABLE);
-                        woken += 1;
-                    } else if requeued < val2 {
-                        set_futex_addr(vm, i, uaddr2);
-                        requeued += 1;
-                    } else {
-                        break;
-                    }
-                }
-                i += 1;
+            if op == CMP_REQUEUE && mem::read_u32(vm.ram_base, uaddr) != val3 {
+                return EAGAIN;
             }
-            (woken + requeued) as i64
+            futex_wake(vm, uaddr, val, Some(uaddr2), timeout as u32) as i64
         }
-        _ => 0,
+        // FUTEX_WAKE_OP: *uaddr2 = oldval OP oparg; wake up to val on uaddr,
+        // and up to val2 on uaddr2 if (oldval CMP cmparg).
+        WAKE_OP => {
+            if uaddr2 & 3 != 0 {
+                return EINVAL;
+            }
+            if !mem::range_ok(uaddr2, 4) {
+                return EFAULT;
+            }
+            let wop = (val3 >> 28) & 7;
+            let cmp = (val3 >> 24) & 15;
+            let sext12 = |v: u32| ((v << 20) as i32) >> 20;
+            let mut oparg = sext12((val3 >> 12) & 0xfff) as u32;
+            let cmparg = sext12(val3 & 0xfff);
+            if val3 & (8 << 28) != 0 {
+                oparg = 1u32.wrapping_shl(oparg); // FUTEX_OP_OPARG_SHIFT
+            }
+            if wop > 4 || cmp > 5 {
+                return ENOSYS;
+            }
+            let old = mem::read_u32(vm.ram_base, uaddr2);
+            let new = match wop {
+                0 => oparg,
+                1 => old.wrapping_add(oparg),
+                2 => old | oparg,
+                3 => old & !oparg,
+                _ => old ^ oparg,
+            };
+            mem::write_u32(vm.ram_base, uaddr2, new);
+            let mut n = futex_wake(vm, uaddr, val, None, 0);
+            let o = old as i32;
+            let hit = match cmp {
+                0 => o == cmparg,
+                1 => o != cmparg,
+                2 => o < cmparg,
+                3 => o <= cmparg,
+                4 => o > cmparg,
+                _ => o >= cmparg,
+            };
+            if hit {
+                n += futex_wake(vm, uaddr2, timeout as u32, None, 0);
+            }
+            n as i64
+        }
+        _ => ENOSYS,
     }
 }
 
@@ -3365,10 +3463,15 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 return -25;
             }
             let a2 = vm.x[12];
+            if !mem::range_ok(a2, 8) {
+                return EFAULT;
+            }
             vm.ws_row = mem::read_u16(vm.ram_base, a2);
             vm.ws_col = mem::read_u16(vm.ram_base, a2 + 2);
-            // SIGWINCH delivery is wired in the signal-delivery step.
-            0
+            // The size is the terminal's: the host gives it to every process and
+            // sends SIGWINCH to the foreground group if it changed.
+            sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, a2 as i64);
+            IOCTL_FORWARDED
         }
         TCGETS => {
             if !is_tty_fd {
@@ -3394,6 +3497,9 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 return -25;
             }
             let a2 = vm.x[12];
+            if !mem::range_ok(a2, 36) {
+                return EFAULT;
+            }
             vm.c_iflag = mem::read_u32(vm.ram_base, a2);
             vm.c_oflag = mem::read_u32(vm.ram_base, a2 + 4);
             vm.c_cflag = mem::read_u32(vm.ram_base, a2 + 8);
@@ -3404,12 +3510,58 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 vm.c_cc[i] = mem::read_u8(vm.ram_base, a2 + 17 + i as u64);
                 i += 1;
             }
-            0
+            if request == TCSETSF {
+                crate::tty::flush_input();
+            }
+            // termios belongs to the terminal, not the process: the host copies
+            // it to every other process (and flushes the terminal's input for
+            // TCSETSF), so `stty -echo` holds for the commands that follow.
+            sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, a2 as i64);
+            IOCTL_FORWARDED
+        }
+        TCFLSH => {
+            if !is_tty_fd {
+                return -25;
+            }
+            let how = vm.x[12];
+            if how > 2 {
+                return EINVAL;
+            }
+            if how != 1 {
+                crate::tty::flush_input();
+            }
+            sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, how as i64);
+            IOCTL_FORWARDED
+        }
+        // The foreground process group and the session: host state.
+        TIOCGPGRP | TIOCSPGRP | TIOCGSID => {
+            if !is_tty_fd {
+                return -25;
+            }
+            let a2 = vm.x[12];
+            if !mem::range_ok(a2, 4) {
+                return EFAULT;
+            }
+            sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, a2 as i64);
+            IOCTL_FORWARDED
         }
         FIONREAD => {
             let a2 = vm.x[12];
-            mem::write_u32(vm.ram_base, a2, 0);
-            0
+            if !mem::range_ok(a2, 4) {
+                return EFAULT;
+            }
+            match vm.fd_table[fd as usize].fd_type {
+                // The terminal's input, a pipe's or a file's bytes: the host knows.
+                FD_TYPE_STDIN | FD_TYPE_PIPE | FD_TYPE_FILE => {
+                    sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, a2 as i64);
+                    IOCTL_FORWARDED
+                }
+                FD_TYPE_NONE => EBADF,
+                _ => {
+                    mem::write_u32(vm.ram_base, a2, 0);
+                    0
+                }
+            }
         }
         _ => -25, // ENOTTY
     }

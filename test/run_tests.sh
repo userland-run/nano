@@ -386,6 +386,9 @@ else
     run_suite "concurrent processes (fork: instances)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_concurrency.mjs"
     # The same cases with forked processes in Workers, on several cores (Stage B).
     run_suite "parallel processes (Workers)" env NANOVM_WASM="$WASM" NANO_PARALLEL=1 node "$SCRIPT_DIR/test_concurrency.mjs"
+    # The terminal as one device for every process (runners/riscv/host/tty-device.mjs).
+    run_suite "terminal (tty)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_tty.mjs"
+    run_suite "terminal (tty, fork: serialized)" env NANOVM_WASM="$WASM" NANO_FORK=serialized node "$SCRIPT_DIR/test_tty.mjs"
     # The VM on a kernel with a second mount (runners/riscv/host/mounted-fs.mjs).
     run_suite "VM sees kernel mounts" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_vm_mounts.mjs"
     # Dynamically linked programs: Alpine's musl userland (test/alpine/fetch.sh).

@@ -76,5 +76,30 @@ int main(void) {
   T("epoll data", (i64)out[0].data);
   H("epoll events", out[0].events);
   T("epoll_ctl bad fd", sc4(NR_epoll_ctl, ep, EPOLL_CTL_ADD, 99, &ev));
+  // futex with one thread: the value check, wakes with no waiter, a timeout,
+  // and the argument errors.
+  {
+    static int fw = 7;
+    struct { i64 sec, nsec; } ts = { 0, 2000000 };
+    T("futex WAIT value changed", sc6(98, (i64)&fw, 128, 8, 0, 0, 0));
+    T("futex WAKE no waiters", sc6(98, (i64)&fw, 129, 1, 0, 0, 0));
+    T("futex WAIT times out", sc6(98, (i64)&fw, 128, 7, (i64)&ts, 0, 0));
+    T("futex WAIT unaligned", sc6(98, (i64)&fw + 1, 128, 7, 0, 0, 0));
+    T("futex WAIT_BITSET bitset 0", sc6(98, (i64)&fw, 9 | 128, 7, 0, 0, 0));
+    T("futex unknown op", sc6(98, (i64)&fw, 99 | 128, 0, 0, 0, 0));
+    T("futex WAIT bad timeout", sc6(98, (i64)&fw, 128, 7, 8, 0, 0));
+    static int fw2 = 10;
+    T("futex WAKE_BITSET no waiters", sc6(98, (i64)&fw, 10 | 128, 1, 0, 0, 0xffffffff));
+    T("futex CMP_REQUEUE value changed", sc6(98, (i64)&fw, 4 | 128, 1, 1, (i64)&fw2, 8));
+    T("futex CMP_REQUEUE no waiters", sc6(98, (i64)&fw, 4 | 128, 1, 1, (i64)&fw2, 7));
+    // WAKE_OP: *fw2 += 5 (op 1, oparg 5), compare oldval == 10 (cmp 0, cmparg 10).
+    T("futex WAKE_OP", sc6(98, (i64)&fw, 5 | 128, 1, 1, (i64)&fw2, (1 << 28) | (0 << 24) | (5 << 12) | 10));
+    T("futex WAKE_OP stored", fw2);
+    // FUTEX_OP_OPARG_SHIFT: *fw2 |= 1 << 4.
+    T("futex WAKE_OP shift", sc6(98, (i64)&fw, 5 | 128, 1, 1, (i64)&fw2, (8u << 28) | (2 << 28) | (4 << 12)));
+    T("futex WAKE_OP shift stored", fw2);
+    T("futex WAKE_OP bad op", sc6(98, (i64)&fw, 5 | 128, 1, 1, (i64)&fw2, (5 << 28)));
+    T("futex CLOCK_REALTIME on WAIT", sc6(98, (i64)&fw, 0 | 128 | 256, 8, 0, 0, 0));
+  }
   return 0;
 }

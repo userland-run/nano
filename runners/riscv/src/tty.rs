@@ -22,8 +22,11 @@ use crate::types::Vm;
 const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
 const ISIG: u32 = 0x0001;
+const NOFLSH: u32 = 0x0080;
+const ECHOCTL: u32 = 0x0200;
 
 const SIGINT: u32 = 2;
+const SIGQUIT: u32 = 3;
 
 /// "Would block" sentinel returned by try_read/try_poll when interactive stdin
 /// has no data yet — the caller parks (FS_PENDING) and retries via vm_io_retry.
@@ -42,6 +45,10 @@ static mut STDIN_EOF: bool = false;
 static mut INTERACTIVE: bool = false; // park-on-empty vs EOF-on-empty
 
 static mut ECHO_BUF: [u8; 8] = [0; 8];
+/// A signal the line discipline generated (^C → SIGINT, ^\ → SIGQUIT). The
+/// host takes it (vm_tty_take_isig) and sends it to the terminal's foreground
+/// process group, which spans processes in other instances.
+static mut ISIG_PENDING: u32 = 0;
 
 /// Reset all stdin state (called between program runs).
 pub unsafe fn reset() {
@@ -98,16 +105,27 @@ pub unsafe fn stdin_push(vm: &mut Vm, bytes: &[u8]) {
     let do_echo = tty && (vm.c_lflag & ECHO) != 0;
     let isig = tty && (vm.c_lflag & ISIG) != 0;
     let vintr = vm.c_cc[0];
+    let vquit = vm.c_cc[1];
     let verase = vm.c_cc[2];
     let veof = vm.c_cc[4];
 
     for &b in bytes {
-        if isig && b == vintr {
-            // ^C with ISIG: generate SIGINT; the byte is not passed to the program.
-            crate::syscall::raise_signal(vm, SIGINT);
-            LINE_LEN = 0;
+        if isig && (b == vintr || b == vquit) && b != 0 {
+            // ^C / ^\ with ISIG: a signal for the foreground process group (the
+            // host delivers it); the byte isn't passed on, and pending input is
+            // flushed unless NOFLSH.
+            ISIG_PENDING = if b == vintr { SIGINT } else { SIGQUIT };
+            if (vm.c_lflag & NOFLSH) == 0 {
+                flush_input();
+            }
+            // Echoed as Linux does: "^C" with ECHOCTL (the shell starts the new
+            // line), else the character itself.
             if do_echo {
-                echo(b"^C\r\n");
+                if (vm.c_lflag & ECHOCTL) != 0 {
+                    echo(&[b'^', b ^ 0x40]);
+                } else {
+                    echo(&[b]);
+                }
             }
             continue;
         }
@@ -195,6 +213,54 @@ pub unsafe fn try_read(vm: &Vm, buf: u64, count: u32) -> i64 {
     } else {
         0 // batch: empty stdin is EOF
     }
+}
+
+/// Take the signal the line discipline generated, if any (0 = none).
+pub unsafe fn take_isig() -> u32 {
+    let s = ISIG_PENDING;
+    ISIG_PENDING = 0;
+    s
+}
+
+/// Readable bytes in the ring (FIONREAD).
+pub unsafe fn avail() -> u32 {
+    ring_avail() as u32
+}
+
+/// Move up to `cap` readable bytes out of the ring to `dst` (the host hands
+/// them to a reader in another instance). Returns the count, or -1 when the
+/// ring is empty but holds an end-of-file mark (taken).
+pub unsafe fn take(dst: *mut u8, cap: usize) -> i32 {
+    let n = ring_avail().min(cap);
+    if n == 0 {
+        if STDIN_EOF {
+            STDIN_EOF = false;
+            return -1;
+        }
+        return 0;
+    }
+    core::ptr::copy_nonoverlapping((core::ptr::addr_of!(RING) as *const u8).add(RING_HEAD), dst, n);
+    RING_HEAD += n;
+    if RING_HEAD >= RING_TAIL {
+        RING_HEAD = 0;
+        RING_TAIL = 0;
+    }
+    n as i32
+}
+
+/// Bytes the terminal's line discipline already processed, straight into the
+/// ring (no echo, no editing).
+pub unsafe fn deliver(bytes: &[u8]) {
+    for &b in bytes {
+        ring_push(b);
+    }
+}
+
+/// Discard pending input: the ring and the line being edited (TCSETSF, TCFLSH, ISIG).
+pub unsafe fn flush_input() {
+    RING_HEAD = 0;
+    RING_TAIL = 0;
+    LINE_LEN = 0;
 }
 
 /// Is stdin readable now (for poll/select)?

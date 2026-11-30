@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -56,10 +56,14 @@ export const fsDispatch = {
       const isStdin = syscallNr === SYS_PPOLL ||
         (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
       if (isStdin) {
+        // A process in another instance than the terminal's owner gets the
+        // owner's ready input first (tty-device.mjs).
+        this._ttyPull(this._cur);
         X.vm_io_retry(this._vmPtr); // completes (sets a0 + status) or leaves pending
         // Still pending → the guest is parked on an idle interactive stdin read.
         // Let the run loop sleep until input arrives instead of busy-polling.
         this._blockedOnStdin = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
+        this._cur.ttyWait = this._blockedOnStdin;
         return;
       }
     }
@@ -106,6 +110,7 @@ export const fsDispatch = {
       const parentPid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
       const childPid = this._nextPid++;
       this._forkStack.push({ snap: this._forkSnapshot(), childPid, held });
+      this._pgFork(parentPid, childPid);
       // The child (running now) is its own process: getpid() = childPid,
       // getppid() = the parent. The parent's identity is in the snapshot.
       if (this._exports.vm_set_pid) this._exports.vm_set_pid(this._vmPtr, childPid, parentPid);
@@ -119,7 +124,9 @@ export const fsDispatch = {
       // kill(pid, sig) for a pid other than the caller's own: a zombie child
       // accepts (and ignores) it; a fork parent suspended on _forkStack gets it
       // queued, raised when it resumes; anything else doesn't exist.
-      const target = Math.abs(arg1 | 0), sig = arg2 | 0;
+      const target = arg1 | 0, sig = arg2 | 0;
+      // The group forms (0 = the caller's group, -pgid, -1 = everyone): tty-device.mjs.
+      if (target <= 0) return done(this._killGroup(target, sig, dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1));
       if (this._zombies.some((z) => z.pid === target)) return done(0);
       // Another running instance (fork: "instances"): raise it there; a parked
       // syscall of its is interrupted on its next turn.
@@ -139,6 +146,16 @@ export const fsDispatch = {
         }
       }
       return done(-ERRNO.ESRCH);
+    }
+
+    // Process groups and sessions (tty-device.mjs).
+    if (syscallNr === SYS_SETPGID || syscallNr === SYS_GETPGID || syscallNr === SYS_GETSID || syscallNr === SYS_SETSID) {
+      return done(this._pgSyscall(syscallNr, arg1 | 0, arg2 | 0, dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1));
+    }
+    // The terminal ioctls the guest forwards (termios / winsize to every
+    // process, the foreground group, FIONREAD), tty-device.mjs.
+    if (syscallNr === SYS_IOCTL) {
+      return done(gfd >= 0 && gfd < MAX_FDS ? this._ttyIoctl(dv, this._fdRead(dv, gfd), arg1 >>> 0, arg2) : -ERRNO.EBADF);
     }
 
     if (syscallNr === SYS_WAIT4) {

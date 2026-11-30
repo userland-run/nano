@@ -146,6 +146,12 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
   - `processes.mjs` — pipes, processes as wasm instances (`fork: "instances"`), shared fd objects, serialized fork
   - `exec-bridge.mjs` — execve, the cross-tier exec bridge, console output
   - `guest-io.mjs` — the guest fd table, path resolution, sentinel devices, guest strings
+- `runners/riscv/host/tty-device.mjs` — the terminal as one device for every process:
+  - the root process's instance owns it (line discipline, VTE grid)
+  - readers in other instances get its input handed over
+  - termios / window size are copied to every process
+  - ^C goes to the foreground process group
+  - process groups and sessions live here (setpgid etc., kill(-pgid), TIOCSPGRP)
 - `runners/riscv/host/mounted-fs.mjs` — the dispatcher's MemFS surface over a kernel with more mounts than `/` (each path to its mount, EXDEV across mounts, statfs figures); with only `/` the VM uses the root MemFS directly
   - `net-device.mjs` — the `/dev/__net__` network device
 - `runners/riscv/host/vm-constants.mjs` — Vm offsets (from `vm-layout.generated.mjs`), fd types, syscall numbers, status codes, the ABI handshake
