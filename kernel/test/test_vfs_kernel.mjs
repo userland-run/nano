@@ -10,6 +10,7 @@
  * Usage: node test/kernel/test_vfs_kernel.mjs
  */
 import { KernelVfs } from "../vfs/vfs.mjs";
+import { MemFS } from "../vfs/memfs.mjs";
 import { WatchRegistry } from "../vfs/watch.mjs";
 import { Kernel, KernelError, ERRNO } from "../index.mjs";
 
@@ -202,6 +203,32 @@ await test("mount-prefixed paths reach watchers with the full path", async () =>
   await tick();
   assert(events.length >= 1, "event delivered");
   assertEqual(events[0].path, "/scratch/f.txt", "full path, not mount-relative");
+});
+
+await test("mounts: mountpoint in the parent, own st_dev, \"..\" out of a mount", () => {
+  const vfs = new KernelVfs({ "/mnt": { backend: "mem" }, "/mnt/deep": { backend: "mem" } });
+  // Each mountpoint is a directory in the mount above it.
+  assert(vfs.rootMem.resolve("/mnt")?.isDir, "/mnt in the root MemFS");
+  assert(vfs.resolveMount("/mnt").backend.resolve("/deep")?.isDir, "/mnt/deep in the /mnt MemFS");
+  // Per-mount device numbers: inode numbers alone repeat across mounts.
+  const devs = ["/", "/mnt", "/mnt/deep"].map((p) => vfs.resolveMount(p).backend.dev);
+  assertEqual(new Set(devs).size, 3, `distinct devs ${devs}`);
+  assertEqual(devs[0], 1, "root is dev 1");
+  // A raw path that passes through a deeper mount and leaves it via ".." resolves
+  // from its normalized form (the other mount's part can't be walked here).
+  let m = vfs.resolveMount("/mnt/x/../../etc/passwd");
+  assertEqual(m.prefix, "/", "back in root"); assertEqual(m.rel, "/etc/passwd", "normalized rel");
+  m = vfs.resolveMount("/mnt/deep/a/../../y");
+  assertEqual(m.prefix, "/mnt", "back in /mnt"); assertEqual(m.rel, "/y", "normalized rel in /mnt");
+  // Within one mount the raw path is kept (the backend walks ".." and symlinks).
+  m = vfs.resolveMount("/mnt/a/../b");
+  assertEqual(m.prefix, "/mnt", "stays in /mnt"); assertEqual(m.rel, "/a/../b", "raw rel");
+  m = vfs.resolveMount("/tmp/../etc");
+  assertEqual(m.rel, "/tmp/../etc", "root keeps the raw path");
+  // A restored root keeps dev 1 and gets its mountpoints back.
+  vfs.replaceRootMem(new MemFS());
+  assertEqual(vfs.rootMem.dev, 1, "restored root dev");
+  assert(vfs.rootMem.resolve("/mnt")?.isDir, "mountpoint recreated");
 });
 
 // ============================================================

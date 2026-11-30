@@ -386,6 +386,8 @@ else
     run_suite "concurrent processes (fork: instances)" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_concurrency.mjs"
     # The same cases with forked processes in Workers, on several cores (Stage B).
     run_suite "parallel processes (Workers)" env NANOVM_WASM="$WASM" NANO_PARALLEL=1 node "$SCRIPT_DIR/test_concurrency.mjs"
+    # The VM on a kernel with a second mount (runners/riscv/host/mounted-fs.mjs).
+    run_suite "VM sees kernel mounts" env NANOVM_WASM="$WASM" node "$SCRIPT_DIR/test_vm_mounts.mjs"
     # Dynamically linked programs: Alpine's musl userland (test/alpine/fetch.sh).
     run_suite "Alpine (dynamic musl)" node "$SCRIPT_DIR/test_alpine.mjs"
     # Snapshot/restore: RAM + registers + VFS round-trip, warm restore resumes

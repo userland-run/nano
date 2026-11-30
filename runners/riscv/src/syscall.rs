@@ -21,8 +21,12 @@ const SYS_UNLINKAT: u64 = 35;
 const SYS_FACCESSAT: u64 = 48;
 const SYS_CHDIR: u64 = 49;
 const SYS_FCHMODAT: u64 = 53;
+const SYS_FCHOWNAT: u64 = 54;
+const SYS_FCHOWN: u64 = 55;
 const SYS_SYMLINKAT: u64 = 36;
 const SYS_LINKAT: u64 = 37;
+const SYS_STATFS: u64 = 43;
+const SYS_FSTATFS: u64 = 44;
 const SYS_TRUNCATE: u64 = 45;
 const SYS_FTRUNCATE: u64 = 46;
 const SYS_FCHMOD: u64 = 52;
@@ -1180,6 +1184,35 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_FCHMOD => {
             sys_fs_request(vm, SYS_FCHMOD as i32, a0 as i32, 0, (a1 & 0o7777) as i64, 0);
             return;
+        }
+        // statfs(path, buf) / fstatfs(fd, buf): the host knows the mounts.
+        SYS_STATFS => {
+            if a0 == 0 {
+                EFAULT
+            } else {
+                sys_fs_request(vm, SYS_STATFS as i32, -100, a0, a1 as i64, 0);
+                return;
+            }
+        }
+        SYS_FSTATFS => {
+            let fd = a0 as i64;
+            if fd < 0 || fd >= MAX_FDS as i64 || vm.fd_table[fd as usize].fd_type == FD_TYPE_NONE {
+                EBADF
+            } else {
+                sys_fs_request(vm, SYS_FSTATFS as i32, a0 as i32, 0, a1 as i64, 0);
+                return;
+            }
+        }
+        // chown: ownership isn't stored (the guest runs as root and every file is
+        // root's), so it succeeds as it would for root, for a file that exists.
+        // fchownat(dirfd, path, owner, group, flags): the host resolves the path.
+        SYS_FCHOWNAT => {
+            sys_fs_request(vm, SYS_FCHOWNAT as i32, a0 as i32, a1, a4 as i64, 0);
+            return;
+        }
+        SYS_FCHOWN => {
+            let fd = a0 as i64;
+            if fd < 0 || fd >= MAX_FDS as i64 || vm.fd_table[fd as usize].fd_type == FD_TYPE_NONE { EBADF } else { 0 }
         }
         // linkat(olddirfd, oldpath, newdirfd, newpath, flags): AT_SYMLINK_FOLLOW
         // (0x400) and AT_EMPTY_PATH (0x1000) are the only valid flags.

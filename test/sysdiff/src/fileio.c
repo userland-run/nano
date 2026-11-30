@@ -24,6 +24,32 @@ int main(void) {
   T("mkdirat", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
   T("mkdirat exists", sc3(NR_mkdirat, AT_FDCWD, D, 0755));
   i64 fd = T("openat creat", sc4(NR_openat, AT_FDCWD, D "/a", O_CREAT | O_RDWR | O_TRUNC, 0644));
+  // chown as root: to root:root succeeds for what exists (nano stores no owners).
+  T("fchownat root:root", sc5(54, AT_FDCWD, D "/a", 0, 0, 0));
+  T("fchownat missing", sc5(54, AT_FDCWD, D "/nope", 0, 0, 0));
+  T("fchown open fd", sc3(55, fd, 0, 0));
+  T("fchown bad fd", sc3(55, 999, 0, 0));
+  // statfs / fstatfs: the figures differ by filesystem; the block size and name
+  // length don't (4096 / 255 on tmpfs, ext4 and overlayfs alike).
+  {
+    i64 sf[15];
+    i64 r = sc2(43, D, sf);
+    T("statfs dir", r);
+    if (r == 0) { T("statfs bsize", sf[1]); T("statfs namelen", sf[8]); T("statfs frsize", sf[9]); }
+    T("statfs missing", sc2(43, D "/nope/x", sf));
+    T("statfs through a file", sc2(43, D "/a/x", sf));
+    r = sc2(44, fd, sf);
+    T("fstatfs file", r);
+    if (r == 0) T("fstatfs bsize", sf[1]);
+    T("fstatfs bad fd", sc2(44, 999, sf));
+    int pp[2];
+    if (sc2(NR_pipe2, pp, 0) == 0) {
+      r = sc2(44, pp[0], sf);
+      T("fstatfs pipe", r);
+      if (r == 0) T("fstatfs pipe is pipefs", sf[0] == 0x50495045);
+      sc1(NR_close, pp[0]); sc1(NR_close, pp[1]);
+    }
+  }
   T("openat excl exists", sc4(NR_openat, AT_FDCWD, D "/a", O_CREAT | O_EXCL | O_RDWR, 0644));
   T("openat missing", sc3(NR_openat, AT_FDCWD, D "/nope", O_RDONLY));
   T("openat dir as file for write", sc3(NR_openat, AT_FDCWD, D, O_WRONLY));

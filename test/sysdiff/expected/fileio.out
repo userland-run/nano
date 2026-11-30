@@ -1,6 +1,21 @@
 mkdirat: 0
 mkdirat exists: -EEXIST
 openat creat: 3
+fchownat root:root: 0
+fchownat missing: -ENOENT
+fchown open fd: 0
+fchown bad fd: -EBADF
+statfs dir: 0
+statfs bsize: 4096
+statfs namelen: 255
+statfs frsize: 4096
+statfs missing: -ENOENT
+statfs through a file: -ENOTDIR
+fstatfs file: 0
+fstatfs bsize: 4096
+fstatfs bad fd: -EBADF
+fstatfs pipe: 0
+fstatfs pipe is pipefs: 1
 openat excl exists: -EEXIST
 openat missing: -ENOENT
 openat dir as file for write: -EISDIR

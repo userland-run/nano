@@ -43,6 +43,7 @@ class KernelVfs {
     this._nextFd = 1000;
 
     // Default: one in-memory root. Named mounts (opfs/cas) are K8.
+    this._lastDev = 1;
     this._addMount("/", new MemFS(), "mem");
     if (mounts) {
       for (const [prefix, spec] of Object.entries(mounts)) {
@@ -54,9 +55,24 @@ class KernelVfs {
         this._addMount(prefix, new MemFS(), spec.backend);
       }
     }
+    this._makeMountpoints();
+  }
+
+  /**
+   * Each mount's directory in the mount above it, as on Linux, so it shows in
+   * a listing of its parent (and ".." at a mount's root has a path to walk).
+   */
+  _makeMountpoints() {
+    for (const m of [...this._mounts].reverse()) { // shortest prefix first
+      if (m.prefix === "/") continue;
+      const parent = this._mounts.find((o) => o !== m && (o.prefix === "/" || m.prefix.startsWith(o.prefix + "/")));
+      const rel = parent.prefix === "/" ? m.prefix : m.prefix.slice(parent.prefix.length);
+      if (!parent.backend.resolve(rel)) parent.backend.createDir(rel);
+    }
   }
 
   _addMount(prefix, backend, kind) {
+    backend.dev = prefix === "/" ? 1 : ++this._lastDev;
     backend.onMutate = (path, eventKind) => this._mutated(prefix === "/" ? path : prefix + path, eventKind);
     this._mounts.push({ prefix, backend, kind });
     // Longest prefix first so resolveMount finds the most specific mount.
@@ -109,7 +125,9 @@ class KernelVfs {
     const mount = this._mounts.find((m) => m.prefix === "/");
     const old = mount.backend;
     mount.backend = memfs;
+    memfs.dev = 1;
     memfs.onMutate = (path, kind) => this._mutated(path, kind);
+    this._makeMountpoints();
     if (old) old.onMutate = null;
     this._mutated("/", "rename"); // a new tree: everything may have changed
     for (const table of this._fdTables.values()) {
@@ -151,13 +169,16 @@ class KernelVfs {
     // scope check and the op it guards always agree. A path that reaches a
     // mount only lexically (through "..") is resolved from its normalized form.
     // Match on whole path segments only ("/mnt" owns "/mnt" and "/mnt/…", not "/mntx").
+    // Likewise a raw path that literally passes through a deeper mount and
+    // leaves it again through ".." ("/mnt/d/../../tmp/x" with /mnt mounted):
+    // this backend can't walk the other mount's part, so it gets the normalized form.
+    const lit = (p) => p === "/" || abs === p || abs.startsWith(p + "/");
     for (const m of this._mounts) {
-      if (m.prefix === "/") return { ...m, rel: abs };
-      if (norm === m.prefix || norm.startsWith(m.prefix + "/")) {
-        const literal = abs === m.prefix || abs.startsWith(m.prefix + "/");
-        const rel = (literal ? abs.slice(m.prefix.length) : norm.slice(m.prefix.length)) || "/";
-        return { ...m, rel };
-      }
+      if (m.prefix !== "/" && norm !== m.prefix && !norm.startsWith(m.prefix + "/")) continue;
+      const viaDeeper = this._mounts.some((o) => o.prefix.length > m.prefix.length && lit(o.prefix));
+      const from = lit(m.prefix) && !viaDeeper ? abs : norm;
+      const rel = (m.prefix === "/" ? from : from.slice(m.prefix.length)) || "/";
+      return { ...m, rel };
     }
     return { ...this._mounts[this._mounts.length - 1], rel: norm };
   }

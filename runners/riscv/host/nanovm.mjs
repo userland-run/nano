@@ -24,6 +24,7 @@ import { guestIoMethods } from "./guest-io.mjs";
 import { execBridgeMethods } from "./exec-bridge.mjs";
 import { netDeviceMethods } from "./net-device.mjs";
 import { parallelMethods } from "./parallel.mjs";
+import { MountedFs } from "./mounted-fs.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
 
@@ -192,7 +193,9 @@ class NanoVM {
     // first client. Absent opts.kernel, a private Kernel keeps the
     // historical single-VM embedding working unchanged.
     this._kernel = opts.kernel || new Kernel();
-    this._memfs = this._kernel.vfs.rootMem;
+    // The guest's file syscalls: the kernel's root MemFS, or, when the kernel
+    // has more mounts, a facade routing each path to its mount (mounted-fs.mjs).
+    this._memfs = this._kernel.vfs.mounts().length > 1 ? new MountedFs(this._kernel.vfs) : this._kernel.vfs.rootMem;
     this._process = this._kernel.registerProcess({
       kind: "vm-init",
       argv: ["nanovm"],
@@ -281,6 +284,11 @@ class NanoVM {
     m.createDir("/home");
     m.createDir("/proc/self");
     m.createSymlink("/proc/self/exe", "/bin/busybox");
+    // The mount table (df, findmnt): the kernel's mounts, each a tmpfs. (Not
+    // "rootfs" for /: tools skip that name as the initramfs placeholder.)
+    const mounts = this._kernel.vfs.mounts().map((x) => x.prefix).sort((a, b) => a.length - b.length);
+    m.createFile("/proc/mounts", mounts.map((p) => `nanofs ${p} tmpfs rw 0 0\n`).join(""));
+    m.createSymlink("/proc/self/mounts", "/proc/mounts");
     m.createFile("/proc/cpuinfo", [
       "processor\t: 0", "hart\t\t: 0", "isa\t\t: rv64imafdc_zicsr_zifencei_zba_zbb_zbs_zicond", "mmu\t\t: sv39", ""
     ].join("\n"));
@@ -1168,8 +1176,9 @@ class NanoVM {
     }
 
     // 6. Rebuild MemFS from snapshot (and repoint the Kernel root mount)
-    this._memfs = MemFS.deserialize(snap.memfs);
-    this._kernel.vfs.replaceRootMem(this._memfs);
+    const restoredRoot = MemFS.deserialize(snap.memfs);
+    this._kernel.vfs.replaceRootMem(restoredRoot);
+    if (!(this._memfs instanceof MountedFs)) this._memfs = restoredRoot; // a facade follows the new root itself
 
     // 6b. Inject extra user files (e.g. from OPFS)
     if (opts.extraFiles) {

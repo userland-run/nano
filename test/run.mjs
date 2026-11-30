@@ -17,6 +17,7 @@ import { MemFS } from "./memfs.mjs";
 import { vectoredIo, iovTotal } from "../runners/riscv/host/vectored.mjs";
 import { randomFill } from "../runners/riscv/host/random.mjs";
 import { applyUtimens } from "../runners/riscv/host/utimens.mjs";
+import { statfsOf, writeStatfs } from "../runners/riscv/host/mounted-fs.mjs";
 import { VM, FD_ENTRY, FS_REQUEST, CWD_SIZE } from "../runners/riscv/host/vm-layout.generated.mjs";
 const REG = (n) => VM.x + n * 8;
 
@@ -459,7 +460,8 @@ const SYS_GETCWD = 17, SYS_MKDIRAT = 34, SYS_UNLINKAT = 35,
       SYS_READLINKAT = 78, SYS_NEWFSTATAT = 79, SYS_FSTAT = 80,
       SYS_UTIMENSAT = 88, SYS_RENAMEAT2 = 276, SYS_STATX = 291,
       SYS_DUP3 = 24, SYS_FCNTL = 25, SYS_CHDIR = 49, SYS_MMAP = 222,
-      SYS_SYMLINKAT = 36, SYS_LINKAT = 37, SYS_TRUNCATE = 45, SYS_FTRUNCATE = 46, SYS_FCHMOD = 52;
+      SYS_SYMLINKAT = 36, SYS_LINKAT = 37, SYS_TRUNCATE = 45, SYS_FTRUNCATE = 46, SYS_FCHMOD = 52,
+      SYS_STATFS = 43, SYS_FSTATFS = 44, SYS_FCHOWNAT = 54;
 
 function processFsRequest() {
   const reqPtr  = X.vm_fs_request_ptr(vmPtr);
@@ -485,7 +487,7 @@ function processFsRequest() {
 
   // *at() syscalls resolve relative paths against their dirfd (the fd field).
   const atCall = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
-    SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE].includes(syscallNr);
+    SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE].includes(syscallNr);
   const path = resolvePath(rawPath, atCall ? gfd : -100);
   const path2 = (syscallNr === SYS_RENAMEAT2 || syscallNr === SYS_LINKAT) && rawPath2 ? resolvePath(rawPath2, arg1) : "";
 
@@ -762,6 +764,34 @@ function processFsRequest() {
 
     case SYS_RENAMEAT2: {
       result = memfs.rename(path, path2);
+      break;
+    }
+
+    // Mirrors runners/riscv/host/fs-dispatch.mjs (one MemFS here: no mounts).
+    case SYS_FCHOWNAT: {
+      if (!rawPath && (arg1 & 0x1000)) { result = 0; break; }
+      result = rawPath && memfs.resolve(path, !(arg1 & 0x100)) ? 0 : -2;
+      break;
+    }
+
+    case SYS_STATFS:
+    case SYS_FSTATFS: {
+      const bufG = arg1 >>> 0;
+      if (bufG + 120 > ramSize) { result = -14; break; }
+      let info;
+      if (syscallNr === SYS_STATFS) {
+        const a = rawPath ? memfs.access(path) : -2;
+        if (a < 0) { result = a; break; }
+        info = statfsOf(memfs);
+      } else {
+        const fe = fdRead(dv, gfd);
+        if (fe.fd_type === FD_TYPE_FILE || fe.fd_type === FD_TYPE_DIR) info = statfsOf(memfs);
+        else if (fe.fd_type === 6) info = { type: 0x50495045 };
+        else if (fe.fd_type >= FD_TYPE_STDIN && fe.fd_type <= FD_TYPE_STDERR) info = { type: 0x1cd1 };
+        else info = { type: 0x09041934 };
+      }
+      writeStatfs(memory, ramPtr + bufG, info);
+      result = 0;
       break;
     }
 

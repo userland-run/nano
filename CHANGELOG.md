@@ -10,6 +10,23 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Added
+- The VM sees the kernel's mounts. With `new Kernel({ mounts: { "/mnt": { backend: "mem" } } })`,
+  the guest's `/mnt` is the same filesystem the other tiers see; before, the VM saw only the
+  root mount. `/proc/mounts` lists the mounts, so `df` works. A rename or hard link across
+  mounts fails with EXDEV, as on Linux, so `mv` copies.
+- Syscalls `statfs` / `fstatfs` (tmpfs-like figures per mount; pipefs, sockfs and devpts for
+  those fds), and `fchown` / `fchownat`, which succeed as they would for root (ownership
+  isn't stored). Before, `mv` across a mount printed "can't preserve ownership". 114 syscalls.
+
+### Fixed
+- Kernel VFS: each mount has its own `st_dev`. Inode numbers are per mount, so two files
+  on different mounts could look identical (`[ a -ef b ]`, `cp`'s same-file check).
+- Kernel VFS: a mountpoint is a directory in the mount above it, so it shows in a listing
+  of its parent.
+- Kernel VFS: a path that leaves a mount through ".." (`/mnt/d/../../tmp/x`) resolves; it
+  failed with ENOENT.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

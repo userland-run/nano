@@ -153,6 +153,12 @@ function ensureCapacity(node, end) {
 class MemFS {
   constructor() {
     this._nextIno = 1;
+    /**
+     * The device number stat reports (st_dev). Inode numbers are per MemFS, so
+     * KernelVfs gives each mount its own device, as Linux does: (st_dev, st_ino)
+     * then names one file across mounts.
+     */
+    this.dev = 1;
     /** The root directory node. */
     this.root = new FSNode("", null, 0o040755, this);
     this.root.children = new Map();
@@ -430,7 +436,7 @@ class MemFS {
     const now = node.mtime != null ? node.mtime : Math.floor(Date.now() / 1000);
     const blocks = Math.ceil(node.size / 512);
 
-    dv.setBigUint64(0, 1n, true);                        // st_dev
+    dv.setBigUint64(0, BigInt(this.dev), true);          // st_dev
     dv.setBigUint64(8, BigInt(node.ino), true);           // st_ino
     dv.setUint32(16, node.mode, true);                    // st_mode
     dv.setUint32(20, node.nlink, true);                   // st_nlink
@@ -497,7 +503,7 @@ class MemFS {
     dv.setBigInt64(96, BigInt(now), true);                 // stx_ctime
     dv.setBigInt64(112, BigInt(now), true);                // stx_mtime
     dv.setUint32(136, 0, true);                           // stx_dev_major
-    dv.setUint32(140, 1, true);                           // stx_dev_minor
+    dv.setUint32(140, this.dev, true);                           // stx_dev_minor
     return 0;
   }
 

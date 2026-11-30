@@ -146,6 +146,7 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
   - `processes.mjs` — pipes, processes as wasm instances (`fork: "instances"`), shared fd objects, serialized fork
   - `exec-bridge.mjs` — execve, the cross-tier exec bridge, console output
   - `guest-io.mjs` — the guest fd table, path resolution, sentinel devices, guest strings
+- `runners/riscv/host/mounted-fs.mjs` — the dispatcher's MemFS surface over a kernel with more mounts than `/` (each path to its mount, EXDEV across mounts, statfs figures); with only `/` the VM uses the root MemFS directly
   - `net-device.mjs` — the `/dev/__net__` network device
 - `runners/riscv/host/vm-constants.mjs` — Vm offsets (from `vm-layout.generated.mjs`), fd types, syscall numbers, status codes, the ABI handshake
 - `runners/riscv/host/virtual-server.mjs` / `snapshot-format.mjs` — the HTTP injection bridge; snapshot (de)serialization

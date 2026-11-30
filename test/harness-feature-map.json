@@ -336,6 +336,12 @@
     "nodert SIGKILL across tiers": [
       "kernel.proc.signals"
     ],
+    "VM sees kernel mounts": [
+      "kernel.vfs.mounts",
+      "emulator.syscall.openat",
+      "emulator.syscall.newfstatat",
+      "busybox.shell.ash"
+    ],
     "concurrent processes (fork: instances)": [
       "emulator.process.fork",
       "emulator.process.execve",

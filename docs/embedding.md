@@ -101,6 +101,11 @@ await runNode(kernel, { argv: ["node", "-e", "console.log(1)"], source: "console
   `vm.script(source, { expose })` runs a script once, and `vm.scripting(opts)` gives a
   long-lived engine. The script reaches the VM only
   through `expose` (fs scopes, `run`, `node`), checked against kernel capabilities.
+- **Mounts**: `new Kernel({ mounts: { "/scratch": { backend: "mem" } } })` adds an in-memory
+  filesystem at `/scratch`, separate from the root. The guest sees it like every other tier
+  does: it is listed in `/proc/mounts` and by `df`, it has its own `st_dev`, and, as on Linux,
+  a rename or hard link across it fails with EXDEV (so `mv` copies). A snapshot holds the
+  root mount only.
 - **The catalog**: `vm.useCatalog(catalog)` and then `vm.installApp(ref)` install packaged
   apps (Node.js, TypeScript, …) into the VFS.
 

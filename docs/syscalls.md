@@ -39,12 +39,16 @@ Syscalls are handled in two ways:
 | 276 | renameat2 | Move/rename |
 | 48 | faccessat | Access check |
 | 53 | fchmodat | Change file permissions |
+| 54 | fchownat | Succeeds for an existing path (ownership isn't stored: the guest runs as root and every file is root's); AT_SYMLINK_NOFOLLOW / AT_EMPTY_PATH honored |
 | 88 | utimensat | Update timestamps (mtime, UTIME_NOW/UTIME_OMIT; futimens via a NULL path) |
 | 36 | symlinkat | Create a symbolic link (EEXIST on an existing name) |
 | 37 | linkat | Create a hard link (AT_SYMLINK_FOLLOW) |
+| 43 | statfs | The path's mount: tmpfs-like figures (4 KiB blocks, a nominal 2 GiB or what the mount holds, used = its files' blocks) |
+| 44 | fstatfs | As statfs for a file or directory; pipefs / sockfs / devpts / anon_inodefs magic for other fds |
 | 45 | truncate | Set a file's size by path |
 | 46 | ftruncate | Set an open file's size (EINVAL unless open for writing) |
 | 52 | fchmod | Change an open file's permissions |
+| 55 | fchown | Succeeds for an open fd (ownership isn't stored); EBADF otherwise |
 | 81 | sync | Returns 0 (MemFS is always consistent) |
 | 82 | fsync | Returns 0 |
 | 83 | fdatasync | Returns 0 |

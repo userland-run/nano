@@ -10,7 +10,8 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
   _processFsRequestInner() {
@@ -75,7 +76,7 @@ export const fsDispatch = {
     // Path-taking *at() syscalls resolve relative paths against their dirfd
     // (the request's fd field); execve/chdir and the rest use the cwd.
     const AT_CALLS = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
-      SYS_FACCESSAT, SYS_FCHMODAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE];
+      SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE];
     const path = this._resolvePath(rawPath, AT_CALLS.includes(syscallNr) ? gfd : AT_FDCWD);
 
     if (syscallNr === SYS_EXECVE) {
@@ -608,6 +609,44 @@ export const fsDispatch = {
 
       case SYS_FCHMODAT: {
         result = rawPath ? memfs.chmod(path, arg1) : -ERRNO.ENOENT;
+        break;
+      }
+
+      case SYS_STATFS:
+      case SYS_FSTATFS: {
+        // statfs / fstatfs: the mount a path or file is on (each reports
+        // tmpfs-like figures), pipefs / sockfs / devpts / anon_inodefs for other fds.
+        const bufG = arg1 >>> 0;
+        if (!this._guestOk(bufG, 120)) { result = -ERRNO.EFAULT; break; }
+        let info;
+        if (syscallNr === SYS_STATFS) {
+          if (typeof path === "number") { result = path; break; }
+          const a = rawPath ? memfs.access(path) : -ERRNO.ENOENT;
+          if (a < 0) { result = a; break; }
+          info = statfsOf(memfs.mountOf ? memfs.mountOf(path) : memfs);
+        } else {
+          const fe = this._fdRead(dv, gfd);
+          if (fe.fd_type === FD_TYPE_FILE || fe.fd_type === FD_TYPE_DIR) {
+            const desc = memfs.openFiles.get(fe.host_fd);
+            info = statfsOf(desc && memfs.ownerOf ? memfs.ownerOf(desc.node) : memfs);
+          } else if (fe.fd_type === FD_TYPE_PIPE) info = { type: 0x50495045 };
+          else if (fe.fd_type === FD_TYPE_SOCKET) info = { type: 0x534f434b };
+          else if (fe.fd_type >= FD_TYPE_STDIN && fe.fd_type <= FD_TYPE_STDERR) info = { type: 0x1cd1 };
+          else info = { type: 0x09041934 };
+        }
+        writeStatfs(this._memory, ramPtr + bufG, info);
+        this._noteWrite(bufG, 120);
+        result = 0;
+        break;
+      }
+
+      case SYS_FCHOWNAT: {
+        // Ownership isn't stored (everything is root's): succeed for a path that
+        // exists. arg1 = flags: AT_EMPTY_PATH (0x1000) acts on the dirfd itself,
+        // AT_SYMLINK_NOFOLLOW (0x100) on a final symlink.
+        if (!rawPath && (arg1 & 0x1000)) { result = 0; break; }
+        if (typeof path === "number") { result = path; break; }
+        result = rawPath && memfs.resolve(path, !(arg1 & 0x100)) ? 0 : -ERRNO.ENOENT;
         break;
       }
 
