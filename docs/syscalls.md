@@ -66,9 +66,10 @@ Syscalls are handled in two ways:
 | Nr | Name | Notes |
 |----|------|-------|
 | 214 | brk | Page-aligned bump within guest RAM (zeroes growth); shrinking unmaps the pages it gives back |
-| 222 | mmap | Anonymous, file-backed and fixed mappings in guest VA space, with their PROT_* permissions (PROT_NONE reservations included) |
+| 222 | mmap | Anonymous, file-backed and fixed mappings in guest VA space, with their PROT_* permissions (PROT_NONE reservations included). A MAP_SHARED file mapping's stores are written back to the file at msync, munmap, exec and exit (changed pages only, within the file's size); it isn't updated by later writes to the file. EACCES for an fd that can't be read, or written for a shared writable mapping |
+| 227 | msync | Writes a MAP_SHARED file mapping's stores back (MS_SYNC / MS_ASYNC alike); EINVAL unaligned or ASYNC\|SYNC, ENOMEM unmapped |
 | 216 | mremap | Grows in place at the bump frontier, or moves with MREMAP_MAYMOVE (used by V8 heap growth) |
-| 215 | munmap | Frees the range for reuse by later mappings; its pages fault until mapped again |
+| 215 | munmap | Frees the range for reuse by later mappings; its pages fault until mapped again. A MAP_SHARED file mapping is written back first |
 | 226 | mprotect | Validates (alignment, prot bits, range) and sets the pages' permissions: a guest load, store or instruction fetch the page denies raises SIGSEGV, as do page 0 (when the image leaves it unmapped), pages below the image, unmapped pages and addresses past RAM. The SIGSEGV is precise: a handler gets si_addr and SEGV_MAPERR / SEGV_ACCERR, and can fix the page and resume |
 | 233 | madvise | MADV_DONTNEED zeroes anonymous pages (file-backed pages are kept); other known advice accepted, unknown EINVAL |
 

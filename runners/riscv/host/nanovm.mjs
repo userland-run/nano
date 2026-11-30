@@ -25,6 +25,7 @@ import { execBridgeMethods } from "./exec-bridge.mjs";
 import { netDeviceMethods } from "./net-device.mjs";
 import { parallelMethods } from "./parallel.mjs";
 import { ttyMethods } from "./tty-device.mjs";
+import { sharedMapMethods } from "./shared-maps.mjs";
 import { MountedFs } from "./mounted-fs.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
@@ -1486,6 +1487,7 @@ class NanoVM {
         // Its SIGCHLD goes into the parent's memory: no slice may be running.
         if (this._parallelOn()) await this._quiesce();
         this._releaseWorker(this._cur);
+        this._shmExit(); // its MAP_SHARED stores reach the files
         this._procExit();
         continue;
       }
@@ -1493,6 +1495,7 @@ class NanoVM {
         // A forked child exiting: record its status, restore the parent, and make
         // the parent's clone() return the child pid. Otherwise it's the real exit.
         if (this._forkStack && this._forkStack.length > 0) {
+          this._shmExit(); // the child's MAP_SHARED stores, before the parent's memory returns
           const frame = this._forkStack.pop();
           this._zombies.push({ pid: frame.childPid, exitCode: X.vm_exit_code(this._vmPtr), signal: this._termSig() });
           // The exiting child's fds die with it: capture them, restore the
@@ -1524,6 +1527,7 @@ class NanoVM {
         // descriptions + pipe buffers instead of leaking them across runs).
         // Forked instances still running are dropped with it.
         if (this._parallelOn()) { await this._quiesce(); for (const q of this._procs) if (q !== this._rootProc) this._releaseWorker(q); }
+        for (const q of this._procs) this._shmExit(q); // MAP_SHARED stores reach the files
         this._procs = [this._rootProc];
         this._closeFds(new DataView(this._memory.buffer), false);
         // A fatal signal (SIGILL, SIGTRAP, a default-action kill) reports as a
@@ -1983,7 +1987,7 @@ class NanoVM {
 
 // NanoVM's private machinery, by area, in its own modules (each method's `this`
 // is the VM). Descriptors, not Object.assign, so getters stay getters.
-for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods, ttyMethods]) {
+for (const methods of [fsDispatch, processMethods, guestIoMethods, execBridgeMethods, netDeviceMethods, parallelMethods, ttyMethods, sharedMapMethods]) {
   const d = Object.getOwnPropertyDescriptors(methods);
   delete d.constructor;
   Object.defineProperties(NanoVM.prototype, d);

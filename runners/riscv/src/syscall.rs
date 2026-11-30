@@ -97,6 +97,7 @@ const SYS_GETTID: u64 = 178;
 const SYS_SYSINFO: u64 = 179;
 const SYS_BRK: u64 = 214;
 const SYS_MUNMAP: u64 = 215;
+const SYS_MSYNC: u64 = 227;
 const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
@@ -154,6 +155,9 @@ const EAFNOSUPPORT: i64 = -97;
 const EFAULT: i64 = -14;
 const ENODEV: i64 = -19;
 const ENOTDIR: i64 = -20;
+const EACCES: i64 = -13;
+/// A syscall handed to the host (FS_PENDING): its arm returns without a0.
+const FORWARDED: i64 = i64::MIN + 1;
 const EEXIST: i64 = -17;
 const ENOSPC: i64 = -28;
 const EMFILE: i64 = -24;
@@ -1103,7 +1107,27 @@ pub unsafe fn handle(vm: &mut Vm) {
 
         SYS_BRK => sys_brk(vm, a0),
         SYS_MMAP => sys_mmap(vm, a0, a1, a2, a3, a4 as i32, a5),
-        SYS_MUNMAP => sys_munmap(vm, a0, a1),
+        SYS_MUNMAP => {
+            let r = sys_munmap(vm, a0, a1);
+            if r == FORWARDED {
+                return;
+            }
+            r
+        }
+        // msync(addr, len, flags): write a MAP_SHARED file mapping's stores back.
+        SYS_MSYNC => {
+            let end = a0.saturating_add(a1.saturating_add(PAGE_SIZE - 1) & PAGE_MASK);
+            if a0 & (PAGE_SIZE - 1) != 0 || a2 & !7 != 0 || (a2 & 1 != 0 && a2 & 4 != 0) {
+                EINVAL // MS_ASYNC 1, MS_INVALIDATE 2, MS_SYNC 4; not ASYNC and SYNC
+            } else if !mem::range_ok(a0, end - a0) || (a0..end).step_by(PAGE_SIZE as usize).any(|p| mem::page_deny(p) & 8 != 0) {
+                ENOMEM // part of it isn't mapped
+            } else if shared_mapped(a0, end) {
+                sys_fs_request(vm, SYS_MSYNC as i32, -1, 0, a0 as i64, (end - a0) as i64);
+                return;
+            } else {
+                0
+            }
+        }
         SYS_MREMAP => sys_mremap(vm, a0, a1, a2, a3),
         // mprotect validates like Linux (page-aligned start, known prot bits,
         // inside the address space) and sets the pages' permissions, which
@@ -1686,7 +1710,17 @@ unsafe fn sys_mmap(
         if fe.fd_type != FD_TYPE_FILE || fe.host_fd < 0 {
             return if fe.fd_type == FD_TYPE_NONE { EBADF } else { ENODEV };
         }
+        // A mapping reads the file; a shared writable one writes it too.
+        let acc = fe.flags & 3;
+        if acc == 1 || (flags & 1 != 0 && prot & 2 != 0 && acc != 2) {
+            return EACCES;
+        }
     }
+    // Exactly one of MAP_SHARED (1) / MAP_PRIVATE (2) / MAP_SHARED_VALIDATE (3).
+    if flags & 3 == 0 {
+        return EINVAL;
+    }
+    let shared = !is_anon && flags & 1 != 0;
 
     let ram_limit = vm.ram_size as u64;
     // Non-fixed mappings stay below the stack reserve.
@@ -1783,6 +1817,12 @@ unsafe fn sys_mmap(
     } else {
         file_map_add(guest_addr, guest_addr + len);
     }
+    // A new mapping replaces any shared file mapping in its range. (Its stores
+    // not yet written back are dropped: Linux's page cache would keep them.)
+    shared_map_remove(guest_addr, guest_addr + len);
+    if shared {
+        shared_map_add(guest_addr, guest_addr + len);
+    }
     // The new mapping's permissions (PROT_NONE reservations included).
     mem::prot_set(guest_addr, len, mem::deny_of_prot(prot));
     if !is_anon {
@@ -1796,53 +1836,75 @@ unsafe fn sys_mmap(
         vm.fs_request.buf_len = length.min(len) as u32;
         vm.fs_request.arg1 = guest_addr as i64;
         vm.fs_request.arg2 = offset as i64;
-        vm.fs_request.arg3 = length as i64;
+        // Bit 62: a MAP_SHARED mapping, which the host records for write-back.
+        vm.fs_request.arg3 = length as i64 | if shared { 1 << 62 } else { 0 };
         vm.status = STATUS_FS_PENDING;
     }
 
     guest_addr as i64
 }
 
-// File-backed mappings, so MADV_DONTNEED can tell them from anonymous memory:
-// Linux re-reads a private file page from the file, anonymous pages read zero.
-const FILE_MAP_CAP: usize = 256;
-static mut FILE_MAPS: [(u64, u64); FILE_MAP_CAP] = [(0, 0); FILE_MAP_CAP];
-static mut FILE_MAP_COUNT: usize = 0;
+/// A table of disjoint guest ranges [start, end) with add / remove (trimming
+/// or splitting overlapping entries) / overlap queries. A full table drops the
+/// new range, which only costs what that table is for, never memory safety.
+macro_rules! range_table {
+    ($tab:ident, $count:ident, $cap:expr, $add:ident, $remove:ident, $overlaps:ident) => {
+        static mut $tab: [(u64, u64); $cap] = [(0, 0); $cap];
+        static mut $count: usize = 0;
 
-unsafe fn file_map_add(start: u64, end: u64) {
-    file_map_remove(start, end);
-    if FILE_MAP_COUNT < FILE_MAP_CAP {
-        FILE_MAPS[FILE_MAP_COUNT] = (start, end);
-        FILE_MAP_COUNT += 1;
-    }
-    // A full table only means DONTNEED may zero a file page (never corrupts state).
-}
-
-/// Forget [start, end) — trimming, or splitting, overlapping entries.
-unsafe fn file_map_remove(start: u64, end: u64) {
-    let mut i = 0;
-    while i < FILE_MAP_COUNT {
-        let (s, e) = FILE_MAPS[i];
-        if e <= start || s >= end {
-            i += 1;
-            continue;
-        }
-        // Overlap: keep the parts outside [start, end).
-        let left = (s, start.max(s));
-        let right = (end.min(e), e);
-        FILE_MAPS[i] = FILE_MAPS[FILE_MAP_COUNT - 1];
-        FILE_MAP_COUNT -= 1;
-        for (ls, le) in [left, right] {
-            if le > ls && FILE_MAP_COUNT < FILE_MAP_CAP {
-                FILE_MAPS[FILE_MAP_COUNT] = (ls, le);
-                FILE_MAP_COUNT += 1;
+        #[allow(dead_code)]
+        unsafe fn $add(start: u64, end: u64) {
+            $remove(start, end);
+            if $count < $cap {
+                $tab[$count] = (start, end);
+                $count += 1;
             }
         }
-    }
+
+        unsafe fn $remove(start: u64, end: u64) {
+            let mut i = 0;
+            while i < $count {
+                let (s, e) = $tab[i];
+                if e <= start || s >= end {
+                    i += 1;
+                    continue;
+                }
+                // Overlap: keep the parts outside [start, end).
+                let left = (s, start.max(s));
+                let right = (end.min(e), e);
+                $tab[i] = $tab[$count - 1];
+                $count -= 1;
+                for (ls, le) in [left, right] {
+                    if le > ls && $count < $cap {
+                        $tab[$count] = (ls, le);
+                        $count += 1;
+                    }
+                }
+            }
+        }
+
+        unsafe fn $overlaps(start: u64, end: u64) -> bool {
+            (0..$count).any(|i| $tab[i].0 < end && start < $tab[i].1)
+        }
+    };
 }
 
-unsafe fn file_mapped(start: u64, end: u64) -> bool {
-    (0..FILE_MAP_COUNT).any(|i| FILE_MAPS[i].0 < end && start < FILE_MAPS[i].1)
+// File-backed mappings, so MADV_DONTNEED can tell them from anonymous memory:
+// Linux re-reads a private file page from the file, anonymous pages read zero.
+range_table!(FILE_MAPS, FILE_MAP_COUNT, 256, file_map_add, file_map_remove, file_mapped);
+// MAP_SHARED file mappings, whose stores the host writes back to the file
+// (msync, munmap, exec, exit). Which ranges still are such a mapping is
+// decided here (mmap / MAP_FIXED / munmap); the host reads this table.
+range_table!(SHARED_MAPS, SHARED_MAP_COUNT, 64, shared_map_add, shared_map_remove, shared_mapped);
+
+/// The shared-mapping table for the host: its address and entry count.
+pub unsafe fn shared_maps() -> (u32, u32) {
+    (core::ptr::addr_of!(SHARED_MAPS) as u32, SHARED_MAP_COUNT as u32)
+}
+
+/// The host wrote [start, end) back after a munmap: it's no longer shared.
+pub unsafe fn shared_unmap(start: u64, end: u64) {
+    shared_map_remove(start, end);
 }
 
 /// madvise: MADV_DONTNEED (and DONTNEED_LOCKED) zero anonymous pages, as on
@@ -1878,6 +1940,19 @@ unsafe fn sys_madvise(vm: &mut Vm, addr: u64, length: u64, advice: i32) -> i64 {
 }
 
 unsafe fn sys_munmap(vm: &mut Vm, addr: u64, length: u64) -> i64 {
+    let r = munmap_ranges(vm, addr, length);
+    let end = addr.saturating_add(length.saturating_add(PAGE_SIZE - 1) & PAGE_MASK);
+    if r == 0 && shared_mapped(addr, end) {
+        // A MAP_SHARED file mapping: the host writes its stores back (the bytes
+        // are still there: unmapping doesn't clear them), then calls
+        // vm_shared_unmap, and munmap returns 0.
+        sys_fs_request(vm, SYS_MUNMAP as i32, -1, 0, addr as i64, (end - addr) as i64);
+        return FORWARDED;
+    }
+    r
+}
+
+unsafe fn munmap_ranges(vm: &mut Vm, addr: u64, length: u64) -> i64 {
     if addr & (PAGE_SIZE - 1) != 0 || length == 0 {
         return EINVAL;
     }

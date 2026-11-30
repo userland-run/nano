@@ -164,6 +164,7 @@ class ProcessMethods {
     // Pending terminal input stays with the terminal (tty-device.mjs), not copied.
     cX.vm_stdin_reset?.();
     this._pgFork(parentPid, childPid);
+    this._shmFork(parentPid, childPid);
     if (stack) cdv.setBigUint64(v + REG(2), BigInt(stack), true);
     this._setA0(cdv, 0);
     cdv.setInt32(v + VM.status, STATUS_OK, true);
@@ -303,6 +304,8 @@ class ProcessMethods {
     };
     let n = count(this._memory.buffer, this._vmPtr + FD_TABLE_OFF);
     for (const [buf, off] of this._otherFdTables()) n += count(buf, off);
+    // A MAP_SHARED mapping holds its description open too (shared-maps.mjs).
+    if (!isPipe && this._shmRefs) n += this._shmRefs(hostFd);
     return n;
   }
 

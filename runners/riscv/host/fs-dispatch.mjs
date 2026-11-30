@@ -10,7 +10,7 @@ import { vectoredIo, iovTotal } from "./vectored.mjs";
 import { applyUtimens } from "./utimens.mjs";
 import { VM, FS_REQUEST } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./mounted-fs.mjs";
 
 export const fsDispatch = {
@@ -119,6 +119,7 @@ export const fsDispatch = {
       const childPid = this._nextPid++;
       this._forkStack.push({ snap: this._forkSnapshot(), childPid, held });
       this._pgFork(parentPid, childPid);
+      this._shmFork(parentPid, childPid);
       // The child (running now) is its own process: getpid() = childPid,
       // getppid() = the parent. The parent's identity is in the snapshot.
       if (this._exports.vm_set_pid) this._exports.vm_set_pid(this._vmPtr, childPid, parentPid);
@@ -858,7 +859,27 @@ export const fsDispatch = {
         const n = memfs.pread(fe.host_fd, this._memory, ramPtr + gaddr, bufLen, arg2);
         if (n < 0) { result = n; break; }
         this._noteWrite(gaddr, n);
+        // Bit 62 of arg3: MAP_SHARED, whose stores go back to the file (shared-maps.mjs).
+        const len3 = dv.getBigUint64(reqPtr + FS_REQUEST.arg3, true);
+        if (len3 >> 62n) {
+          const len = Number(BigInt.asUintN(62, len3));
+          this._shmAdd(dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1, gaddr, gaddr + Math.ceil(len / 4096) * 4096, fe.host_fd, arg2);
+        }
         result = gaddr;
+        break;
+      }
+
+      case SYS_MSYNC:
+      case SYS_MUNMAP: {
+        // arg1 = start, arg2 = length (page-rounded): write the stores back;
+        // munmap then forgets the range here and in Rust's table.
+        const pid = dv.getInt32(this._vmPtr + VM_PID_OFF, true) || 1;
+        this._shmWriteBack(pid, arg1, arg1 + arg2);
+        if (syscallNr === SYS_MUNMAP) {
+          this._shmDrop(pid, arg1, arg1 + arg2);
+          this._exports.vm_shared_unmap?.(arg1, arg1 + arg2);
+        }
+        result = 0;
         break;
       }
 

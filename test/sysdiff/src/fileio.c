@@ -107,6 +107,53 @@ int main(void) {
     longname[299] = 0;
     T("memfd_create name too long", sc2(279, longname, 0));
   }
+  // MAP_SHARED: stores reach the file (read back only after msync / munmap /
+  // the storing process's exit, where nano writes them back), within its size.
+  {
+    i64 f = sc4(NR_openat, AT_FDCWD, D "/shared", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    sc3(NR_write, f, "hello world", 11);
+    volatile char *p = (volatile char *)sc6(NR_mmap, 0, 4096, 3, 1 /* MAP_SHARED */, f, 0);
+    B("mmap MAP_SHARED", (i64)p > 0);
+    p[0] = 'J';
+    p[100] = 'x'; // past EOF: the file doesn't grow
+    T("msync MS_SYNC", sc3(227, (i64)p, 4096, 4));
+    char rb[12] = {0};
+    sc4(NR_pread64, f, rb, 11, 0);
+    S("  file after msync", rb);
+    p[6] = 'W';
+    T("munmap a shared mapping", sc2(NR_munmap, (i64)p, 4096));
+    sc4(NR_pread64, f, rb, 11, 0);
+    S("  file after munmap", rb);
+    struct { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; u8 rest[72]; } st;
+    sc2(NR_fstat, f, &st);
+    T("  size unchanged", st.size);
+    T("msync unmapped", sc3(227, (i64)p, 4096, 4));
+    // A forked child's stores reach the file when it exits.
+    p = (volatile char *)sc6(NR_mmap, 0, 4096, 3, 1, f, 0);
+    i64 c = sc5(NR_clone, 17, 0, 0, 0, 0);
+    if (c == 0) { p[1] = 'E'; sc1(NR_exit_group, 0); }
+    i32 cst;
+    sc4(NR_wait4, c, &cst, 0, 0);
+    sc4(NR_pread64, f, rb, 11, 0);
+    S("  file after a child's store", rb);
+    T("msync unaligned", sc3(227, (i64)p + 1, 4096, 4));
+    T("msync ASYNC|SYNC", sc3(227, (i64)p, 4096, 5));
+    sc2(NR_munmap, (i64)p, 4096);
+    // MAP_PRIVATE stores stay private.
+    p = (volatile char *)sc6(NR_mmap, 0, 4096, 3, 2 /* MAP_PRIVATE */, f, 0);
+    p[0] = 'Z';
+    sc2(NR_munmap, (i64)p, 4096);
+    sc4(NR_pread64, f, rb, 11, 0);
+    S("  file after a private store", rb);
+    i64 ro = sc4(NR_openat, AT_FDCWD, D "/shared", O_RDONLY, 0);
+    T("mmap SHARED|PROT_WRITE on a read-only fd", sc6(NR_mmap, 0, 4096, 3, 1, ro, 0));
+    T("mmap PRIVATE|PROT_WRITE on a read-only fd ok", sc6(NR_mmap, 0, 4096, 3, 2, ro, 0) > 0 ? 0 : -1);
+    i64 wo = sc4(NR_openat, AT_FDCWD, D "/shared", 1 /* O_WRONLY */, 0);
+    T("mmap a write-only fd", sc6(NR_mmap, 0, 4096, 1, 2, wo, 0));
+    T("mmap neither SHARED nor PRIVATE", sc6(NR_mmap, 0, 4096, 1, 0, f, 0));
+    sc1(NR_close, ro); sc1(NR_close, wo); sc1(NR_close, f);
+    sc3(NR_unlinkat, AT_FDCWD, D "/shared", 0);
+  }
   // FIONREAD on a regular file: the bytes from the offset to the end.
   {
     i64 f = sc4(NR_openat, AT_FDCWD, D "/fionread", O_CREAT | O_RDWR | O_TRUNC, 0644);

@@ -146,6 +146,7 @@ Path syscalls pass their dirfd in `fd` (AT_FDCWD = -100); the host resolves rela
   - `processes.mjs` — pipes, processes as wasm instances (`fork: "instances"`), shared fd objects, serialized fork
   - `exec-bridge.mjs` — execve, the cross-tier exec bridge, console output
   - `guest-io.mjs` — the guest fd table, path resolution, sentinel devices, guest strings
+- `runners/riscv/host/shared-maps.mjs` — MAP_SHARED file mappings written back (changed pages, within the file's size) at msync / munmap / exec / exit; Rust's SHARED_MAPS table (vm_shared_maps_*) says which ranges still are such mappings
 - `runners/riscv/host/tty-device.mjs` — the terminal as one device for every process:
   - the root process's instance owns it (line discipline, VTE grid)
   - readers in other instances get its input handed over

@@ -43,6 +43,21 @@ memfd_create: yes
   F_GETFD: 1
 memfd_create bad flags: -EINVAL
 memfd_create name too long: -EINVAL
+mmap MAP_SHARED: yes
+msync MS_SYNC: 0
+  file after msync: Jello world
+munmap a shared mapping: 0
+  file after munmap: Jello World
+  size unchanged: 11
+msync unmapped: -ENOMEM
+  file after a child's store: JEllo World
+msync unaligned: -EINVAL
+msync ASYNC|SYNC: -EINVAL
+  file after a private store: JEllo World
+mmap SHARED|PROT_WRITE on a read-only fd: -EACCES
+mmap PRIVATE|PROT_WRITE on a read-only fd ok: 0
+mmap a write-only fd: -EACCES
+mmap neither SHARED nor PRIVATE: -EINVAL
 FIONREAD file: 0
 FIONREAD file bytes past the offset: 7
 statfs dir: 0

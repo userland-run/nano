@@ -301,6 +301,24 @@ pub unsafe extern "C" fn vm_stdin_flush() {
     crate::tty::flush_input();
 }
 
+/// The MAP_SHARED file mappings: address of a table of (start, end) u64 pairs.
+#[no_mangle]
+pub unsafe extern "C" fn vm_shared_maps_ptr() -> u32 {
+    crate::syscall::shared_maps().0
+}
+
+/// How many entries the MAP_SHARED mapping table holds.
+#[no_mangle]
+pub unsafe extern "C" fn vm_shared_maps_count() -> u32 {
+    crate::syscall::shared_maps().1
+}
+
+/// The host wrote [start, end) back after a munmap: it's no longer a shared mapping.
+#[no_mangle]
+pub unsafe extern "C" fn vm_shared_unmap(start: u32, end: u32) {
+    crate::syscall::shared_unmap(start as u64, end as u64);
+}
+
 /// Raise a signal on the VM from the host (e.g. SIGWINCH on resize, SIGTERM).
 #[no_mangle]
 pub unsafe extern "C" fn vm_signal(vm_ptr: u32, signum: u32) {

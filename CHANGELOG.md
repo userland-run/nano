@@ -35,6 +35,10 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   argument checks. Before, they returned 0 without doing anything.
 - `waitid` (P_ALL / P_PID / P_PGID, WEXITED / WNOHANG / WNOWAIT, siginfo) and
   `getrusage` (usage isn't tracked: it reads zero).
+- MAP_SHARED file mappings write back to their files: the changed pages, within the
+  file's size, at `msync` (new), `munmap`, exec and exit (a forked child's too). Before,
+  their stores never reached the file. `mmap` checks the fd's access mode (EACCES) and
+  that exactly one of MAP_SHARED / MAP_PRIVATE is given (EINVAL).
 - `fchdir`, `close_range`, `fallocate` (grow, KEEP_SIZE, punch hole), `flock` and
   `memfd_create`. `flock` locks are shared and exclusive, owned by the open file
   description, with LOCK_NB and blocking waits across processes. 125 syscalls.

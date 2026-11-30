@@ -331,6 +331,7 @@ class ExecBridgeMethods {
 
     // The terminal's pending input survives exec (it isn't the process's).
     const ttyKeep = this._ttyStash();
+    this._shmExit(); // the old image's MAP_SHARED stores reach the files
     this._resetVM();
     this._ttyUnstash(ttyKeep);
     // The process (pid, parent) survives its image being replaced.

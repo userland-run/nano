@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-93 exports, from `runners/riscv/src/*.rs`.
+96 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -87,6 +87,9 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_ram_size` | `(vm_ptr: u32) -> u32` | — |
 | `vm_reset_blocks` | `()` | Clear the block cache (call on ELF load or self-modifying code) |
 | `vm_set_pid` | `(vm_ptr: u32, pid: i32, ppid: i32)` | Set the process identity after a fork (or across execve): pid, ppid, and the running thread's tid (a process's main thread has tid == pid). |
+| `vm_shared_maps_count` | `() -> u32` | How many entries the MAP_SHARED mapping table holds. |
+| `vm_shared_maps_ptr` | `() -> u32` | The MAP_SHARED file mappings: address of a table of (start, end) u64 pairs. |
+| `vm_shared_unmap` | `(start: u32, end: u32)` | The host wrote [start, end) back after a munmap: it's no longer a shared mapping. |
 | `vm_signal` | `(vm_ptr: u32, signum: u32)` | Raise a signal on the VM from the host (e.g. SIGWINCH on resize, SIGTERM). |
 | `vm_signals_dump` | `() -> u32` | Copy the process-global signal handler/flag tables into a scratch buffer and return its address; the host reads it into the parent's fork snapshot so a child's execve() reset can't wipe the parent shell's SIGINT handler. |
 | `vm_signals_dump_len` | `() -> u32` | Byte length of the vm_signals_dump() buffer. |
