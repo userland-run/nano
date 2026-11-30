@@ -10,6 +10,23 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Breaking
+What to change when upgrading from 0.4 (details below):
+- **Fork mode.** Concurrent processes are the default. For the old one-at-a-time
+  behavior, pass `NanoVM.create({ fork: "serialized" })`.
+- **Boa scripting.** `vm.scripting()` / `vm.script()` need Boa from the kernel: call
+  `registerBoaScripting(kernel)` (from `@userland-run/nano/boa`) and pass that kernel to
+  `NanoVM.create`, or pass `{ runtime: BoaRuntime }`.
+- **The vm delegate moved.** `registerVmDelegate` / `createVmDelegate` are exported from
+  `@userland-run/nano`, not from `@userland-run/nano/runners/node`.
+- **Frozen constants.** `ERRNO`, `NS`, `ST` and `NATIVE_APPLETS` are frozen.
+  `KernelOptions.mounts` types only `"mem"` mounts (`"opfs"` / `"cas"` always threw).
+- **Guest behavior, now as on Linux:**
+  - page permissions are enforced: writing read-only memory, executing non-executable
+    memory or touching unmapped memory raises SIGSEGV
+  - nodert's `dns` no longer resolves a host name to itself
+  - tar archives keep their file modes
+
 ### Added
 - Page permissions (WS-3c): guest loads, stores and instruction fetches obey
   `mmap`/`mprotect` `PROT_*` and the ELF segment flags. Unmapped pages (after `munmap`, a
