@@ -52,7 +52,7 @@ The in-memory POSIX filesystem behind the VFS root: inodes with hardlinks, symli
 - `serializeSubtree(path: any): any[]` — `serialize()` of the directory at `path` and everything under it (that directory as the root entry), or null when `path` isn't a directory. `graftSubtree` reads it back.
 - `graftSubtree(path: any, entries: any): number` — Replace the directory at `path` (created if missing, with its parents) by a subtree from `serializeSubtree()`: its entries, modes and times.
 - `loadTarGz(compressedBuffer: any): Promise<void>` — Extract a gzip-compressed (or plain) tar archive into the tree.
-- `loadTar(tarBuffer: any): void` — Extract a tar archive into the tree: regular files (keeping only the executable bit of their mode), directories and symlinks, with GNU long names.
+- `loadTar(tarBuffer: any): void` — Extract a tar archive (ustar, GNU, pax) into the tree: regular files, directories, symlinks and hardlinks, with their permission bits and mtimes; pax and GNU long names.
 - `createFile(path: any, content: any, mode: any)` — Create (or replace) a regular file at `path` with `content` (a string or bytes) and `mode`, creating missing parent directories.
 - `createExecutable(path: any, content: any)` — Create a file with mode 0o755.
 - `createDir(path: any)` — Create the directory `path` and any missing parents (like `mkdir -p`).
