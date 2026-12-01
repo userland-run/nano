@@ -10,6 +10,13 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-01
+
+The first release candidate for 1.0. Its versioned surface (the JS host API, the wasm ABI,
+the bus IDL and the `nano-syscalls.json` schema; [docs/stability.md](docs/stability.md)) is
+what 1.0 freezes. 1.0.0 follows once the release candidate has soaked: dependents green on
+it, and a week of nightly fuzzing with no new crash.
+
 ### Added
 - riscv-arch-test 3.10.0 (RV64 I, M, A, F, D, C, Zba/Zbb/Zbs, Zicond, Zifencei: 204 tests)
   runs as Linux user programs; every signature equals Linux's (`test/archtest/`, goldens from
@@ -449,7 +456,8 @@ What to change when upgrading from 0.4 (details below):
 - First release: an RV64GC Linux userland emulator compiled to WebAssembly. It runs BusyBox
   and Node.js in the browser, with an in-memory filesystem and snapshots.
 
-[Unreleased]: https://github.com/userland-run/nano/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/userland-run/nano/compare/v1.0.0-rc.1...HEAD
+[1.0.0-rc.1]: https://github.com/userland-run/nano/compare/v0.8.0...v1.0.0-rc.1
 [0.8.0]: https://github.com/userland-run/nano/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/userland-run/nano/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/userland-run/nano/compare/v0.5.0...v0.6.0
