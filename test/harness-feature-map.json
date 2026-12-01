@@ -248,6 +248,11 @@
       "emulator.cpu.decode-rvc",
       "emulator.cpu.fpu"
     ],
+    "ISA conformance (riscv-arch-test)": [
+      "emulator.cpu.decode-rv64",
+      "emulator.cpu.decode-rvc",
+      "emulator.cpu.fpu"
+    ],
     "shipped host": [
       "emulator.process.fork",
       "emulator.process.execve",

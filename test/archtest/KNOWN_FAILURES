@@ -1,0 +1,4 @@
+# riscv-arch-test signatures nano doesn't match today, one per line:
+# <suite>-<test> <workstream>: <reason>. test/archtest/run.mjs fails on any
+# mismatch NOT listed here, and on a listed test that matches (delete its line
+# in the commit that fixes it).

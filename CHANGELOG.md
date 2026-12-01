@@ -10,6 +10,15 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Added
+- riscv-arch-test 3.10.0 (RV64 I, M, A, F, D, C, Zba/Zbb/Zbs, Zicond, Zifencei: 204 tests)
+  runs as Linux user programs; every signature equals Linux's (`test/archtest/`, goldens from
+  qemu-riscv64, regenerated and compared in CI).
+
+### Fixed
+- `fence.i` ends the decoded block, so code stored just before it runs after it. A store
+  to the instruction right after `fence.i` used to run the stale instruction.
+
 ## [0.8.0] - 2026-12-01
 
 ### Changed

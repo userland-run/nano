@@ -114,6 +114,7 @@ integration/        Cross-runner tests (differential-vs-oracle, cross-tier chain
 bench/              Cross-runner workload benchmarks
 test/               The test orchestrator (run_tests.sh), ELF harness and suites
 ├── isa/            The official riscv-tests suites, built for a Linux user hart
+├── archtest/       riscv-arch-test signatures, against Linux's
 └── sysdiff/        Syscall differential: freestanding programs vs real Linux (qemu-user)
 tools/              Manifest generator, coverage report + ratchet, status-hub converters
 build/              Devenv Docker build scripts
@@ -165,6 +166,9 @@ One run covers, among others:
 - **ISA conformance** — the official [riscv-tests](https://github.com/riscv-software-src/riscv-tests)
   user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/Zbs/Zicond): all 152 pass. A new known failure
   would be listed in [`test/isa/KNOWN_FAILURES`](test/isa/KNOWN_FAILURES).
+- **ISA signatures** — [riscv-arch-test](https://github.com/riscv-non-isa/riscv-arch-test) 3.10.0
+  (RV64 I, M, A, F, D, C, Zba/Zbb/Zbs, Zicond, Zifencei), run as Linux user programs: all 204
+  signatures equal Linux's (qemu-riscv64; CI regenerates the goldens and fails on any change).
 - **Syscall differential** — eight freestanding programs (files, fds, events, processes, signals,
   sockets, memory protection, self-modifying code) run on nano and on real Linux (qemu-user); every
   remaining difference is a triaged entry in [`runners/riscv/DIVERGENCES.md`](runners/riscv/DIVERGENCES.md),

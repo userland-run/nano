@@ -28,6 +28,7 @@ coverage/
 
 # Pinned upstream sources fetched on demand (test/isa/fetch.sh)
 test/isa/.cache/
+test/archtest/.cache/
 runners/wasm/test/.cache/
 test/alpine/.cache/
 

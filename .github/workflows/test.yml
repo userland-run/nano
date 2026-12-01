@@ -332,6 +332,10 @@ jobs:
         run: |
           bash test/sysdiff/oracle.sh
           git diff --exit-code -- test/sysdiff/expected
+      - name: riscv-arch-test signatures on Linux match the goldens
+        run: |
+          bash test/archtest/oracle.sh
+          git diff --exit-code -- test/archtest/expected
       - name: Every riscv-tests ELF passes on Linux
         run: |
           fail=0

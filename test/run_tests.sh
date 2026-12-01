@@ -305,6 +305,9 @@ run_elf_test test_bitmanip   "All 27 bitmanip tests passed"
 # The official riscv-tests user-level suites (rv64ui/um/ua/uf/ud/uc + Zba/Zbb/
 # Zbs/Zicond), built for a Linux user hart; known failures in test/isa/KNOWN_FAILURES.
 run_suite "ISA conformance (riscv-tests)" node "$SCRIPT_DIR/isa/run.mjs"
+# riscv-arch-test (RV64 IMAFDC, Zba/Zbb/Zbs, Zicond, Zifencei): every signature
+# must equal Linux's (test/archtest/expected, from qemu-riscv64).
+run_suite "ISA conformance (riscv-arch-test)" node "$SCRIPT_DIR/archtest/run.mjs"
 
 echo ""
 

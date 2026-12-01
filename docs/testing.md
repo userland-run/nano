@@ -10,6 +10,7 @@ exit 0 (PASS), 77 (SKIP) or anything else (FAIL, with its stderr tail).
 |---|---|---|---|
 | Unit | kernel, nodert, wasm tier, Boa, the pure Rust modules (`alu`, `fpu`, `decode`, `types`: `cargo test --lib`) | `kernel/test/`, `runners/*/test/`, `runners/riscv/src/*.rs` | — |
 | ISA conformance | every RV64GC + Zba/Zbb/Zbs/Zicond instruction against the official riscv-tests | `test/isa/` | `test/isa/KNOWN_FAILURES` |
+| ISA signatures | riscv-arch-test (RV64 IMAFDC, Zba/Zbb/Zbs, Zicond, Zifencei): each test's signature equals Linux's (qemu-riscv64 goldens, re-checked in CI) | `test/archtest/` | `test/archtest/KNOWN_FAILURES` |
 | Syscall differential | the emulator's Linux ABI against real Linux (qemu-user oracle, goldens re-checked in CI) | `test/sysdiff/` | `runners/riscv/DIVERGENCES.md` |
 | MemFS differential | the kernel VFS against the host filesystem — random POSIX op sequences, every outcome and the final tree compared (strict on Linux) | `kernel/test/test_memfs_diff.mjs` | `kernel/test/memfs-diff.known` |
 | nodert differential | nodert against real Node on the builtins programs use | `runners/node/test/` | `runners/node/DIVERGENCES.md` |

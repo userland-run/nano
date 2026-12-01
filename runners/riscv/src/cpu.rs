@@ -53,6 +53,7 @@ const OP_BNE: u8 = 33; // terminator
 const OP_BRANCH_OTHER: u8 = 34; // BLT/BGE/BLTU/BGEU — terminator
 const OP_ECALL: u8 = 35; // terminator
 const OP_FENCE: u8 = 36;
+const OP_FENCE_I: u8 = 43; // terminator: code written before it runs after it
 const OP_CSR: u8 = 37;
 const OP_FP_LOAD: u8 = 38; // FLD/FLW
 const OP_FP_STORE: u8 = 39; // FSD/FSW
@@ -243,8 +244,9 @@ fn classify_insn(insn: u32) -> (u8, i32) {
         }
         // LOAD-FP — store raw insn so exec_block can re-decode (A0)
         0x01 => (OP_FP_LOAD, insn as i32),
-        // FENCE
-        0x03 => (OP_FENCE, 0),
+        // FENCE; FENCE.I (funct3 1) ends the block, so stores to code made
+        // before it are seen by the instructions after it (Zifencei).
+        0x03 => (if funct3 == 1 { OP_FENCE_I } else { OP_FENCE }, 0),
         // OP-IMM
         0x04 => {
             let imm = imm_i(insn);
@@ -415,7 +417,7 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
         // branches (loop back-edges) end the block, so loop_back detection and the
         // per-block budget stay correct. Unconditional control flow still terminates.
         match op_id {
-            OP_JAL | OP_JALR | OP_ECALL => break,
+            OP_JAL | OP_JALR | OP_ECALL | OP_FENCE_I => break,
             OP_BEQ | OP_BNE | OP_BRANCH_OTHER => {
                 if imm <= 0 { break; } // backward / self → loop back-edge, end block
             }
@@ -702,6 +704,11 @@ unsafe fn exec_block(
                 }
                 OP_FENCE => {
                     pc = pc.wrapping_add(step);
+                }
+                // Back to dispatch, which drops blocks over code stores first.
+                OP_FENCE_I => {
+                    x[0] = 0;
+                    return pc.wrapping_add(step);
                 }
                 // === Terminators ===
                 OP_JAL => {
