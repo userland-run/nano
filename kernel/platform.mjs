@@ -17,14 +17,14 @@ const isNode = typeof process !== "undefined" && process.versions?.node;
 
 let nodeWorker = null;
 let _node = null;
-// Node built-ins are imported through a computed specifier so bundlers
-// (Vite, webpack, esbuild) don't try to resolve them for a browser build; the
-// import only ever runs under Node.
-const nodeBuiltin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
+// Node built-ins, synchronously (process.getBuiltinModule, Node ≥ 20.16):
+// there is no import for a bundler (Vite, webpack, esbuild) to resolve in a
+// browser build, and no top-level await, which a worker bundled as a classic
+// script (Vite's default IIFE) or an es2020 build target can't express.
+const nodeBuiltin = (name) => process.getBuiltinModule(`node:${name}`);
 if (isNode) {
-  nodeWorker = await nodeBuiltin("worker_threads");
-  const [fs, os, url] = await Promise.all([nodeBuiltin("fs"), nodeBuiltin("os"), nodeBuiltin("url")]);
-  _node = { fs, url, tmpdir: os.tmpdir() };
+  nodeWorker = nodeBuiltin("worker_threads");
+  _node = { fs: nodeBuiltin("fs"), url: nodeBuiltin("url"), tmpdir: nodeBuiltin("os").tmpdir() };
 }
 let _tmpSeq = 0;
 

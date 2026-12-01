@@ -58,24 +58,39 @@ for (const top of ["kernel", ...runners.map((r) => join("runners", r))]) {
     }
   }
 }
-// Worker entries (the `new Worker(new URL("…", import.meta.url))` bundlers see)
-// must not use top-level await: a bundler may build them as classic scripts
-// (Vite's default worker format is IIFE), which can't express it.
+// No top-level await in a shipped module. A bundler may build a worker (and so
+// everything it imports) as a classic script, Vite's default IIFE, and Vite's
+// default es2020 target rejects it in the main bundle too.
+function topLevelAwaits(src) {
+  // Blank out comments, strings and templates, then track which braces open a
+  // function body: an await outside every function body is top-level.
+  const code = src
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/`(?:\\.|[^`\\])*`/g, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/"(?:\\.|[^"\\\n])*"/g, '""')
+    .replace(/'(?:\\.|[^'\\\n])*'/g, "''");
+  const hits = [], stack = [];
+  let inFn = 0;
+  code.split("\n").forEach((line, i) => {
+    for (let j = 0; j < line.length; j++) {
+      if (line[j] === "{") {
+        const before = line.slice(0, j);
+        const fn = /(=>\s*$|\)\s*$|\bfunction\b[^{]*$)/.test(before) && !/\b(if|for|while|switch|catch)\s*\([^)]*\)\s*$/.test(before);
+        stack.push(fn);
+        if (fn) inFn++;
+      } else if (line[j] === "}" && stack.pop()) inFn--;
+    }
+    if (inFn === 0 && /\bawait\b/.test(line)) hits.push(i + 1);
+  });
+  return hits;
+}
 const workerBad = [];
 for (const top of ["kernel", ...runners.map((r) => join("runners", r))]) {
   for (const file of files(join(root, top))) {
-    const src = readFileSync(file, "utf8");
-    for (const m of src.matchAll(/new Worker\(new URL\("([^"]+)", import\.meta\.url\)/g)) {
-      const lineStart = src.lastIndexOf("\n", m.index) + 1;
-      if (/^\s*(\*|\/\/)/.test(src.slice(lineStart, m.index))) continue; // a comment's example
-      const entry = resolve(dirname(file), m[1]);
-      const lines = readFileSync(entry, "utf8").split("\n");
-      lines.forEach((line, i) => {
-        if (/^(?:(?:const|let|var)\s[^=]+=\s*)?await\b/.test(line) || /^(?:for|if|while)\b.*\bawait\b/.test(line)) {
-          workerBad.push(`${relative(root, entry)}:${i + 1}: top-level await in a worker entry`);
-        }
-      });
-    }
+    const rel = relative(root, file);
+    if (/\/(test|tests|spike|tools|fixtures|vendor)\//.test(rel)) continue;
+    for (const line of topLevelAwaits(readFileSync(file, "utf8"))) workerBad.push(`${rel}:${line}: top-level await`);
   }
 }
 if (bad.length || workerBad.length) {
@@ -86,4 +101,4 @@ if (bad.length || workerBad.length) {
   for (const b of new Set(workerBad)) console.error("  " + b);
   process.exit(1);
 }
-console.log("dependency rule: ok (kernel imports no runner; runners import only the kernel; worker entries bundle as classic scripts)");
+console.log("dependency rule: ok (kernel imports no runner; runners import only the kernel; no top-level await)");

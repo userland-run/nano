@@ -13,7 +13,7 @@
     "url": "https://github.com/userland-run/nano/issues"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.16"
   },
   "exports": {
     ".": {

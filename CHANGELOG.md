@@ -13,8 +13,11 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 ### Fixed
 - A Vite build of an app that includes NanoVM failed since 0.7.0: "Module format iife does not
   support top-level await" in `vm-worker.mjs`. Vite builds `new Worker(new URL(…))` entries in
-  its default IIFE format, and every worker entry (the VM's, the wasm tier's two, nodert's)
-  awaited at the top level. They no longer do, and `tools/check-deps.mjs` keeps it that way.
+  its default IIFE format, and every worker entry (the VM's, the wasm tier's two, nodert's),
+  as well as `kernel/platform.mjs` which they all import, awaited at the top level. None does
+  now: `platform.mjs` loads Node's built-ins with `process.getBuiltinModule`, so Node 20.16 or
+  later is required (`engines`), and `tools/check-deps.mjs` fails on a top-level await in any
+  shipped module.
 
 ## [1.0.0-rc.1] - 2026-12-01
 
