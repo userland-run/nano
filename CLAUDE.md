@@ -68,7 +68,7 @@ node test/test_nanovm_host.mjs
 
 **Test phases**: MemFS unit tests (the shipped kernel MemFS, via the `test/memfs.mjs` re-export) → net bridge + kernel + nodert tiers → ELF execution (hello, test_suite, test_rvc, test_memory, test_syscalls, test_float) → BusyBox smoke tests (17 applets, `test/run.mjs` harness) → shipped-host tests (`test/test_nanovm_host.mjs`: fork/exec, pipes, shared fd offsets, path resolution, mmap) → Devenv tool tests (node, tsc, npm, eslint, prettier).
 
-`test/run.mjs` is a single-process CLI harness with its own FS-request handler (no fork/pipes); the shipped host's handler is `runners/riscv/host/fs-dispatch.mjs` (installed on `NanoVM`). Keep both in sync when the FS protocol changes.
+`test/run.mjs` is a single-process CLI harness (no fork/pipes) whose FS-request handler is `test/lib/harness-fs.mjs`; the shipped host's handler is `runners/riscv/host/fs-dispatch.mjs` (installed on `NanoVM`). Keep both in sync when the FS protocol changes. The catalog's conformance runner vendors `harness-fs.mjs` and the files it imports verbatim, so it imports only dependency-free modules (`vectored.mjs`, `utimens.mjs`, `statfs.mjs`).
 
 ## Build Configuration
 
