@@ -10,6 +10,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-01
+
 ### Changed
 - Parallel processes are the default: forked processes run in Workers, on several cores
   (`NanoVM.create({ parallel: false })` or `NANO_PARALLEL=0` turns it off). Four
@@ -25,12 +27,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   mounts fails with EXDEV, as on Linux, so `mv` copies.
 - Syscalls `statfs` / `fstatfs` (tmpfs-like figures per mount; pipefs, sockfs and devpts for
   those fds), and `fchown` / `fchownat`, which succeed as they would for root (ownership
-  isn't stored). Before, `mv` across a mount printed "can't preserve ownership". 114 syscalls.
+  isn't stored). Before, `mv` across a mount printed "can't preserve ownership".
 
 - Process groups and sessions: `setpgid`, `getpgid`, `getsid`, `setsid`, `kill(0)` /
   `kill(-pgid)` / `kill(-1)` across processes, and job control on the terminal
   (`TIOCGPGRP` / `TIOCSPGRP` / `TIOCGSID`). An interactive ash now runs with job
-  control. 118 syscalls.
+  control.
 - futex `WAIT_BITSET` / `WAKE_BITSET`, `CMP_REQUEUE` and `WAKE_OP`, with Linux's
   argument checks. Before, they returned 0 without doing anything.
 - `waitid` (P_ALL / P_PID / P_PGID, WEXITED / WNOHANG / WNOWAIT, siginfo) and
@@ -50,14 +52,14 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   precision. `rdtime` reads the monotonic clock at 10 MHz (it read 0).
 - `sendfile` (from a file into a file, pipe or the console; into a socket it's EINVAL,
   so callers fall back to read / write), `copy_file_range`, and `sendmsg` / `recvmsg`
-  on sockets (iovecs; no ancillary data). 139 syscalls.
+  on sockets (iovecs; no ancillary data). 139 syscalls in all (110 in 0.7.0).
 - MAP_SHARED file mappings write back to their files: the changed pages, within the
   file's size, at `msync` (new), `munmap`, exec and exit (a forked child's too). Before,
   their stores never reached the file. `mmap` checks the fd's access mode (EACCES) and
   that exactly one of MAP_SHARED / MAP_PRIVATE is given (EINVAL).
 - `fchdir`, `close_range`, `fallocate` (grow, KEEP_SIZE, punch hole), `flock` and
   `memfd_create`. `flock` locks are shared and exclusive, owned by the open file
-  description, with LOCK_NB and blocking waits across processes. 125 syscalls.
+  description, with LOCK_NB and blocking waits across processes.
 - `FIONREAD` reports a terminal's, a pipe's or a file's readable bytes. It always
   reported 0.
 
@@ -438,7 +440,8 @@ What to change when upgrading from 0.4 (details below):
 - First release: an RV64GC Linux userland emulator compiled to WebAssembly. It runs BusyBox
   and Node.js in the browser, with an in-memory filesystem and snapshots.
 
-[Unreleased]: https://github.com/userland-run/nano/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/userland-run/nano/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/userland-run/nano/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/userland-run/nano/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/userland-run/nano/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/userland-run/nano/compare/v0.4.0...v0.5.0
