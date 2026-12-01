@@ -10,6 +10,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-12-01
+
+### Changed
+- Node 20.16 or later (was 20): the kernel loads Node's built-ins with
+  `process.getBuiltinModule`. Node 20 itself is past its end of life.
+
 ### Fixed
 - A Vite build of an app that includes NanoVM failed since 0.7.0: "Module format iife does not
   support top-level await" in `vm-worker.mjs`. Vite builds `new Worker(new URL(…))` entries in
