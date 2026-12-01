@@ -16,6 +16,12 @@
 // (A single busybox PIPELINE `echo … | tr …` runs as one unit in the VM — pipes
 // are the emulator's job; cross-tier splitting is per top-level statement.)
 
+// A static import, though nanovm.mjs imports this module too: neither uses the
+// other's bindings while it evaluates, so the cycle is safe. A dynamic
+// import() back into nanovm.mjs made esbuild (tsup, Vite's dev pre-bundling)
+// wrap the whole graph in lazy initializers that a static re-export never ran:
+// NanoVM came out undefined.
+import { NanoVM as HostNanoVM } from "./nanovm.mjs";
 import { splitStatements, tokenize, expand, basename as shBasename, BUILTINS, runBuiltin } from "../../../kernel/proc/sh-lite.mjs";
 
 /**
@@ -117,7 +123,7 @@ function shQuote(s) { return /[\s"'$`\\]/.test(s) ? `'${String(s).replace(/'/g, 
  *   (NanoVM defaults to this host's class)
  */
 async function createVmDelegate(kernel, cfg) {
-  const NanoVM = cfg.NanoVM ?? (await import("./nanovm.mjs")).NanoVM;
+  const NanoVM = cfg.NanoVM ?? HostNanoVM;
   const vm = await NanoVM.create({ wasm: cfg.wasm, ramMB: cfg.ramMB ?? 512, kernel });
   if (cfg.busybox && !vm._busyboxElf) {
     kernel.vfs.rootMem.createExecutable("/bin/busybox", cfg.busybox);

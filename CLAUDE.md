@@ -38,7 +38,7 @@ make test-devenv    # Build + run all tests including devenv tools (needs a bund
 cargo check --target wasm32-unknown-unknown
 
 # The npm package @userland-run/nano (root package.json; types/ is generated, not in git):
-npm ci --ignore-scripts      # pinned tooling: typescript, publint, attw
+npm ci --ignore-scripts      # pinned tooling: typescript, publint, attw, esbuild
 npm run types                # tools/gen-types.sh → types/*.d.mts from JSDoc
 npm run check:package        # pack + publint + attw + strict TS consumer + install smoke
 ```

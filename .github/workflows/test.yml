@@ -158,11 +158,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - name: Install the pinned esbuild
-        run: npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/esb" esbuild@0.25.0
+      - name: Install the pinned tooling (esbuild)
+        run: npm ci --ignore-scripts
       - name: Browser bundle check
-        env:
-          ESBUILD: ${{ runner.temp }}/esb/node_modules/.bin/esbuild
         run: bash tools/check-browser-bundle.sh
 
   # The npm package @userland-run/nano as a consumer sees it: pack, publint,
@@ -185,7 +183,7 @@ jobs:
       # The package ships the slim release runtime (no trace feature).
       - name: Use the release runtime as wasm/nano.wasm
         run: cp wasm/nano.min.wasm wasm/nano.wasm
-      - name: Install the pinned tooling (typescript, publint, attw)
+      - name: Install the pinned tooling (typescript, publint, attw, esbuild)
         run: npm ci --ignore-scripts
       - name: Package check
         run: node tools/check-package.mjs

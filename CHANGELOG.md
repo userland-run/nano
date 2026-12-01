@@ -10,6 +10,14 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Fixed
+- Bundled by esbuild (tsup, esbuild, Vite's dev pre-bundling), a consumer that re-exports
+  nano from a package marked `"sideEffects": false`, as the SDK does, got `NanoVM`,
+  `Kernel` and the layout constants as `undefined` (1.0.0-rc.2). `vm-delegate.mjs`'s
+  `import("./nanovm.mjs")` made esbuild wrap the package's modules in lazy initializers, and
+  that re-export never ran them. The import is static now, and `npm run check:package`
+  bundles the installed package with esbuild, directly and through such a re-export.
+
 ## [1.0.0-rc.2] - 2026-12-01
 
 ### Changed

@@ -12,7 +12,9 @@
 //   4. the tarball installed into a scratch project: test/package/consumer.mts
 //      compiles with `tsc --strict`, and every entry point imports under Node
 //      with the expected exports; NanoVM boots the packaged nano.wasm.
-// Needs `npm ci` (typescript, publint, attw) and wasm/nano.wasm + wasm/boa.wasm.
+//   5. the same entry points bundled by esbuild (as tsup and Vite's dev
+//      pre-bundling do): every export is defined, NanoVM boots.
+// Needs `npm ci` (typescript, publint, attw, esbuild) and wasm/nano.wasm + wasm/boa.wasm.
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, statSync, writeFileSync, copyFileSync, readFileSync } from "node:fs";
@@ -66,18 +68,20 @@ run("npm", ["install", "--no-save", "--no-package-lock", "--ignore-scripts", "--
 copyFileSync(join(root, "test/package/consumer.mts"), join(app, "consumer.mts"));
 step("consumer.mts type-checks (tsc --strict, nodenext)", () =>
   run(bin("tsc"), ["--noEmit", "--strict", "--module", "nodenext", "--moduleResolution", "nodenext", "--target", "es2022", "consumer.mts"], { cwd: app }));
+// The exports every entry point must have.
+const WANT = {
+  "@userland-run/nano": ["NanoVM", "MemFS", "serializeSnapshot", "deserializeSnapshot", "nanoWasmVersion", "registerVmDelegate", "createVmDelegate"],
+  "@userland-run/nano/kernel": ["Kernel", "KernelVfs", "MemFS", "ERRNO", "PROTOCOL_MAJOR", "SabChannel", "ST", "capProfiles", "spawnWorker"],
+  "@userland-run/nano/runners/node": ["runNode", "registerNodertDelegate"],
+  "@userland-run/nano/runners/wasm": ["runWasm", "registerWasmDelegate", "createWasiShim"],
+  "@userland-run/nano/boa": ["BoaRuntime", "ScriptError", "registerBoaScripting", "default"],
+  "@userland-run/nano/layout": ["VM", "VM_ABI_VERSION", "VM_STRUCT_SIZE", "MAX_FDS", "CWD_SIZE", "FD_ENTRY", "FS_REQUEST"],
+};
 step("every entry point imports under Node; NanoVM boots the packaged wasm", () => {
   writeFileSync(join(app, "smoke.mjs"), `
     import { readFileSync } from "node:fs";
     import { fileURLToPath } from "node:url";
-    const want = {
-      "@userland-run/nano": ["NanoVM", "MemFS", "serializeSnapshot", "deserializeSnapshot", "nanoWasmVersion", "registerVmDelegate", "createVmDelegate"],
-      "@userland-run/nano/kernel": ["Kernel", "KernelVfs", "MemFS", "ERRNO", "PROTOCOL_MAJOR", "SabChannel", "ST", "capProfiles", "spawnWorker"],
-      "@userland-run/nano/runners/node": ["runNode", "registerNodertDelegate"],
-      "@userland-run/nano/runners/wasm": ["runWasm", "registerWasmDelegate", "createWasiShim"],
-      "@userland-run/nano/boa": ["BoaRuntime", "ScriptError", "registerBoaScripting", "default"],
-      "@userland-run/nano/layout": ["VM", "VM_ABI_VERSION", "VM_STRUCT_SIZE", "MAX_FDS", "CWD_SIZE", "FD_ENTRY", "FS_REQUEST"],
-    };
+    const want = ${JSON.stringify(WANT)};
     for (const [spec, names] of Object.entries(want)) {
       const m = await import(spec);
       const missing = names.filter((n) => !(n in m));
@@ -120,6 +124,42 @@ step("every entry point imports under Node; NanoVM boots the packaged wasm", () 
     process.exit(0);
   `);
   run(process.execPath, ["smoke.mjs"], { cwd: app });
+});
+
+// 5. a bundled consumer: esbuild hoists the package's modules into one file.
+// A dynamic import inside the package's graph makes it wrap them in lazy
+// initializers; a consumer whose package says "sideEffects": false and only
+// re-exports nano (`export * from`, as the SDK does) then never ran them, and
+// NanoVM came out undefined (1.0.0-rc.2's vm-delegate.mjs). Each import shape
+// is its own bundle, in such a package: one shape's init would cover the other's.
+// Named imports, as an app writes them (a namespace import builds the module's
+// namespace object, which runs its init).
+step("bundled by esbuild: every export defined, NanoVM boots", () => {
+  const dir = join(app, "bundle");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "bundled", private: true, type: "module", sideEffects: false }));
+  const specs = Object.keys(WANT);
+  specs.forEach((spec, i) => writeFileSync(join(dir, `re${i}.mjs`), `export * from ${JSON.stringify(spec)};\n`));
+  const wasm = join(app, "node_modules/@userland-run/nano/wasm/nano.wasm");
+  for (const shape of ["direct", "reexported"]) {
+    // export * leaves out the default export
+    const names = (spec) => WANT[spec].filter((n) => shape === "direct" || n !== "default");
+    const local = (i, n) => `m${i}_${n}`;
+    writeFileSync(join(dir, `${shape}.mjs`), `
+      import { readFileSync } from "node:fs";
+      ${specs.map((spec, i) => `import { ${names(spec).map((n) => `${n} as ${local(i, n)}`).join(", ")} } from ${shape === "direct" ? JSON.stringify(spec) : `"./re${i}.mjs"`};`).join("\n      ")}
+      const got = { ${specs.flatMap((spec, i) => names(spec).map((n) => `${JSON.stringify(`${spec} ${n}`)}: ${local(i, n)}`)).join(", ")} };
+      const undef = Object.keys(got).filter((k) => got[k] === undefined);
+      if (undef.length) throw new Error("${shape}, bundled: undefined " + undef.join(", "));
+      const vm = await m0_NanoVM.create({ ramMB: 256, wasm: readFileSync(process.argv[2]) });
+      vm.addFile("/tmp/x", "ok");
+      if (vm.readFileString("/tmp/x") !== "ok") throw new Error("${shape}, bundled: VFS round trip");
+      vm.destroy();
+      process.exit(0);
+    `);
+    run(bin("esbuild"), [`${shape}.mjs`, "--bundle", "--format=esm", "--platform=node", "--log-level=error", `--outfile=out/${shape}.mjs`], { cwd: dir });
+    run(process.execPath, [`out/${shape}.mjs`, wasm], { cwd: dir });
+  }
 });
 
 console.log(`\n=== package check: ${failed ? `${failed} FAILED` : "all passed"} ===`);

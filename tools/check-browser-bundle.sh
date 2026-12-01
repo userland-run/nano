@@ -3,10 +3,10 @@
 # Every shipped entry point must bundle for the browser: no static import a
 # browser build can't resolve (node:* built-ins go through computed
 # specifiers), workers created as `new Worker(new URL(…, import.meta.url))`.
-#   ESBUILD=<path to esbuild> bash tools/check-browser-bundle.sh
+#   bash tools/check-browser-bundle.sh   (esbuild from `npm ci`; ESBUILD=<path> overrides)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ESBUILD="${ESBUILD:-esbuild}"
+ESBUILD="${ESBUILD:-node_modules/.bin/esbuild}"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 rc=0

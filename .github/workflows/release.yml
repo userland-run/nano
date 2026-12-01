@@ -86,7 +86,7 @@ jobs:
       - name: Build runtime wasms
         run: make build-min build-trace build-busybox build-boa
 
-      - name: Install the pinned tooling (typescript, publint, attw)
+      - name: Install the pinned tooling (typescript, publint, attw, esbuild)
         run: npm ci --ignore-scripts
 
       - name: Assemble dist/ (assets, npm tarball, SBOMs, SHA256SUMS)
