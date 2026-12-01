@@ -58,9 +58,32 @@ for (const top of ["kernel", ...runners.map((r) => join("runners", r))]) {
     }
   }
 }
-if (bad.length) {
-  console.error(`dependency rule: ${bad.length} violation(s) (runners import only kernel/; cross-tier code goes in integration/):`);
-  for (const b of bad) console.error("  " + b);
+// Worker entries (the `new Worker(new URL("…", import.meta.url))` bundlers see)
+// must not use top-level await: a bundler may build them as classic scripts
+// (Vite's default worker format is IIFE), which can't express it.
+const workerBad = [];
+for (const top of ["kernel", ...runners.map((r) => join("runners", r))]) {
+  for (const file of files(join(root, top))) {
+    const src = readFileSync(file, "utf8");
+    for (const m of src.matchAll(/new Worker\(new URL\("([^"]+)", import\.meta\.url\)/g)) {
+      const lineStart = src.lastIndexOf("\n", m.index) + 1;
+      if (/^\s*(\*|\/\/)/.test(src.slice(lineStart, m.index))) continue; // a comment's example
+      const entry = resolve(dirname(file), m[1]);
+      const lines = readFileSync(entry, "utf8").split("\n");
+      lines.forEach((line, i) => {
+        if (/^(?:(?:const|let|var)\s[^=]+=\s*)?await\b/.test(line) || /^(?:for|if|while)\b.*\bawait\b/.test(line)) {
+          workerBad.push(`${relative(root, entry)}:${i + 1}: top-level await in a worker entry`);
+        }
+      });
+    }
+  }
+}
+if (bad.length || workerBad.length) {
+  if (bad.length) {
+    console.error(`dependency rule: ${bad.length} violation(s) (runners import only kernel/; cross-tier code goes in integration/):`);
+    for (const b of bad) console.error("  " + b);
+  }
+  for (const b of new Set(workerBad)) console.error("  " + b);
   process.exit(1);
 }
-console.log("dependency rule: ok (kernel imports no runner; runners import only the kernel)");
+console.log("dependency rule: ok (kernel imports no runner; runners import only the kernel; worker entries bundle as classic scripts)");
