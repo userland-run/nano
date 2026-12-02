@@ -24,14 +24,14 @@ export const FD_TYPE_NONE = 0, FD_TYPE_STDIN = 1, FD_TYPE_STDOUT = 2, FD_TYPE_ST
 export const SYS_GETCWD = 17, SYS_MKDIRAT = 34, SYS_UNLINKAT = 35,
   SYS_FACCESSAT = 48, SYS_FCHMODAT = 53, SYS_OPENAT = 56, SYS_CLOSE = 57,
   SYS_GETDENTS64 = 61, SYS_LSEEK = 62, SYS_READ = 63,
-  SYS_WRITE = 64, SYS_READV = 65, SYS_WRITEV = 66, SYS_PREAD64 = 67, SYS_PREADV = 69, SYS_PWRITEV = 70,
+  SYS_WRITE = 64, SYS_READV = 65, SYS_WRITEV = 66, SYS_PREAD64 = 67, SYS_PWRITE64 = 68, SYS_PREADV = 69, SYS_PWRITEV = 70,
   SYS_READLINKAT = 78, SYS_NEWFSTATAT = 79, SYS_FSTAT = 80,
   SYS_UTIMENSAT = 88, SYS_RENAMEAT2 = 276, SYS_STATX = 291,
   SYS_DUP3 = 24, SYS_FCNTL = 25, SYS_CHDIR = 49, SYS_MMAP = 222,
   SYS_SYMLINKAT = 36, SYS_LINKAT = 37, SYS_TRUNCATE = 45, SYS_FTRUNCATE = 46, SYS_FCHMOD = 52,
   SYS_STATFS = 43, SYS_FSTATFS = 44, SYS_FCHOWNAT = 54;
 
-const FS_NAMES = { 17: "getcwd", 34: "mkdirat", 35: "unlinkat", 48: "faccessat", 56: "openat", 57: "close", 61: "getdents64", 62: "lseek", 63: "read", 64: "write", 67: "pread64", 69: "preadv", 78: "readlinkat", 79: "newfstatat", 80: "fstat", 88: "utimensat", 276: "renameat2", 291: "statx" };
+const FS_NAMES = { 17: "getcwd", 34: "mkdirat", 35: "unlinkat", 48: "faccessat", 56: "openat", 57: "close", 61: "getdents64", 62: "lseek", 63: "read", 64: "write", 67: "pread64", 68: "pwrite64", 69: "preadv", 78: "readlinkat", 79: "newfstatat", 80: "fstat", 88: "utimensat", 276: "renameat2", 291: "statx" };
 
 /**
  * @param {object} ctx
@@ -298,6 +298,15 @@ export function createHarnessFs({ X, memory, vmPtr, memfs, layout, readStdin = (
         const fe = fdRead(dv, gfd);
         if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
         result = memfs.pread(fe.host_fd, memory, ramPtr + bufPtr, bufLen || arg1, arg2);
+        break;
+      }
+
+      case SYS_PWRITE64: {
+        // write at an explicit offset (arg2), the fd's offset untouched
+        if (gfd < 0 || gfd >= MAX_FDS) { result = -9; break; }
+        const fe = fdRead(dv, gfd);
+        if (fe.fd_type !== FD_TYPE_FILE) { result = -9; break; }
+        result = memfs.pwrite(fe.host_fd, memory, ramPtr + bufPtr, bufLen || arg1, arg2);
         break;
       }
 
