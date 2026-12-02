@@ -666,7 +666,7 @@ unsafe fn setup_frame(vm: &mut Vm, sig: u32) {
     let switching = flags & SA_ONSTACK != 0 && alt_ok && !on_alt;
     let top = if switching { ss_sp + ss_size } else { sp };
     let frame = top.wrapping_sub(FRAME_SIZE) & !15;
-    if !mem::range_ok(frame, FRAME_SIZE) {
+    if !mem::user_writable(frame, FRAME_SIZE) {
         terminate_by_signal(vm, 11); // no room for a frame: SIGSEGV
         return;
     }
@@ -815,7 +815,7 @@ unsafe fn sys_timer_create(vm: &mut Vm, clk: i32, sevp: u64, idp: u64) -> i64 {
     }
     let (mut value, mut signo, mut notify) = (0u64, 14u32, 0i32);
     if sevp != 0 {
-        if !mem::range_ok(sevp, 20) {
+        if !mem::user_readable(sevp, 20) {
             return EFAULT;
         }
         value = mem::read_u64(vm.ram_base, sevp);
@@ -834,7 +834,7 @@ unsafe fn sys_timer_create(vm: &mut Vm, clk: i32, sevp: u64, idp: u64) -> i64 {
             _ => return EINVAL, // a bad signal, an unknown kind
         }
     }
-    if !mem::range_ok(idp, 4) {
+    if !mem::user_writable(idp, 4) {
         return EFAULT;
     }
     let slot = match (0..MAX_PTIMERS).find(|&i| !PTIMERS[i].used) {
@@ -870,7 +870,7 @@ unsafe fn sys_timer_settime(vm: &mut Vm, id: u64, flags: u64, new: u64, old: u64
         Some(i) => i,
         None => return EINVAL,
     };
-    if !mem::range_ok(new, 32) || (old != 0 && !mem::range_ok(old, 32)) {
+    if !mem::user_readable(new, 32) || (old != 0 && !mem::user_writable(old, 32)) {
         return EFAULT;
     }
     let rd = |o: u64| mem::read_u64(vm.ram_base, new + o) as i64;
@@ -907,7 +907,7 @@ unsafe fn sys_rt_sigaction(vm: &mut Vm, signum: u32, act: u64, oldact: u64, sigs
     if act != 0 && (signum == 9 || signum == 19) {
         return EINVAL;
     }
-    if (act != 0 && !mem::range_ok(act, 24)) || (oldact != 0 && !mem::range_ok(oldact, 24)) {
+    if (act != 0 && !mem::user_readable(act, 24)) || (oldact != 0 && !mem::user_writable(oldact, 24)) {
         return EFAULT;
     }
     let idx = signum as usize;
@@ -938,7 +938,7 @@ unsafe fn sys_rt_sigprocmask(vm: &mut Vm, how: i32, set: u64, oldset: u64, sigse
     if sigsetsize != 8 {
         return EINVAL;
     }
-    if (set != 0 && !mem::range_ok(set, 8)) || (oldset != 0 && !mem::range_ok(oldset, 8)) {
+    if (set != 0 && !mem::user_readable(set, 8)) || (oldset != 0 && !mem::user_writable(oldset, 8)) {
         return EFAULT;
     }
     let s = if set != 0 { mem::read_u64(vm.ram_base, set) } else { 0 };
@@ -965,7 +965,7 @@ unsafe fn sys_rt_sigsuspend(vm: &mut Vm, mask: u64, sigsetsize: u64) -> i64 {
     if sigsetsize != 8 {
         return EINVAL;
     }
-    if !mem::range_ok(mask, 8) {
+    if !mem::user_readable(mask, 8) {
         return EFAULT;
     }
     SUSPEND_MASK = vm.sig_mask;
@@ -1011,7 +1011,7 @@ unsafe fn sys_rt_sigtimedwait(vm: &mut Vm, set: u64, info: u64, timeout: u64, si
     if sigsetsize != 8 {
         return EINVAL;
     }
-    if !mem::range_ok(set, 8) || (info != 0 && !mem::range_ok(info, 128)) || (timeout != 0 && !mem::range_ok(timeout, 16)) {
+    if !mem::user_readable(set, 8) || (info != 0 && !mem::user_writable(info, 128)) || (timeout != 0 && !mem::user_readable(timeout, 16)) {
         return EFAULT;
     }
     SIGWAIT_SET = mem::read_u64(vm.ram_base, set) & !UNBLOCKABLE;
@@ -1056,7 +1056,7 @@ unsafe fn sys_setitimer(vm: &mut Vm, which: i32, new: u64, old: u64) -> i64 {
     if !(0..=2).contains(&which) {
         return EINVAL;
     }
-    if (new != 0 && !mem::range_ok(new, 32)) || (old != 0 && !mem::range_ok(old, 32)) {
+    if (new != 0 && !mem::user_readable(new, 32)) || (old != 0 && !mem::user_writable(old, 32)) {
         return EFAULT;
     }
     if which != 0 {
@@ -1085,7 +1085,7 @@ unsafe fn sys_getitimer(vm: &mut Vm, which: i32, cur: u64) -> i64 {
     if !(0..=2).contains(&which) {
         return EINVAL;
     }
-    if !mem::range_ok(cur, 32) {
+    if !mem::user_writable(cur, 32) {
         return EFAULT;
     }
     if which != 0 {
@@ -1099,7 +1099,7 @@ unsafe fn sys_getitimer(vm: &mut Vm, which: i32, cur: u64) -> i64 {
 /// rt_sigreturn: restore the context saved in the frame at sp.
 unsafe fn sys_rt_sigreturn(vm: &mut Vm) -> i64 {
     let frame = vm.x[2];
-    if !mem::range_ok(frame, FRAME_SIZE) {
+    if !mem::user_readable(frame, FRAME_SIZE) {
         terminate_by_signal(vm, 11);
         return 0;
     }
@@ -1599,7 +1599,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_TIMER_SETTIME => sys_timer_settime(vm, a0, a1, a2, a3),
         SYS_TIMER_GETTIME => match ptimer_of(a0) {
             None => EINVAL,
-            Some(_) if !mem::range_ok(a1, 32) => EFAULT,
+            Some(_) if !mem::user_writable(a1, 32) => EFAULT,
             Some(i) => {
                 write_ptimer(vm, i, a1);
                 0
@@ -1651,7 +1651,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_RT_SIGPENDING => {
             if a1 != 8 {
                 EINVAL
-            } else if !mem::range_ok(a0, 8) {
+            } else if !mem::user_writable(a0, 8) {
                 EFAULT
             } else {
                 mem::write_u64(vm.ram_base, a0, vm.sig_pending);
@@ -1738,7 +1738,7 @@ pub unsafe fn handle(vm: &mut Vm) {
             let who = a0 as i64;
             if who != 0 && who != -1 && who != 1 {
                 EINVAL
-            } else if !mem::range_ok(a1, 144) {
+            } else if !mem::user_writable(a1, 144) {
                 EFAULT
             } else {
                 mem::zero_mem(vm.ram_base, a1, 144);
@@ -1783,7 +1783,7 @@ pub unsafe fn handle(vm: &mut Vm) {
         SYS_CAPGET => sys_capget(vm, a0, a1),
         // times(buf): this process's CPU time and the time since boot, in USER_HZ (100) ticks.
         SYS_TIMES => {
-            if a0 != 0 && !mem::range_ok(a0, 32) {
+            if a0 != 0 && !mem::user_writable(a0, 32) {
                 EFAULT
             } else {
                 if a0 != 0 {
@@ -1822,12 +1822,13 @@ pub unsafe fn handle(vm: &mut Vm) {
         // (busybox, libuv) answer by falling back to read / write.
         SYS_SENDFILE => {
             let (to, ti) = (fd_type_of(vm, a0 as i32), fd_type_of(vm, a1 as i32));
-            if to == FD_TYPE_NONE || ti == FD_TYPE_NONE {
+            // Linux reads the offset before it looks at the fds.
+            if a2 != 0 && !mem::user_rw(a2, 8) {
+                EFAULT
+            } else if to == FD_TYPE_NONE || ti == FD_TYPE_NONE {
                 EBADF
             } else if ti != FD_TYPE_FILE || !matches!(to, FD_TYPE_FILE | FD_TYPE_PIPE | FD_TYPE_STDOUT | FD_TYPE_STDERR) {
                 EINVAL
-            } else if a2 != 0 && !mem::range_ok(a2, 8) {
-                EFAULT
             } else {
                 sys_fs_request(vm, SYS_SENDFILE as i32, a0 as i32, 0, a1 as i64, a2 as i64);
                 vm.fs_request.arg3 = a3.min(0x7fff_f000) as i64;
@@ -1845,7 +1846,7 @@ pub unsafe fn handle(vm: &mut Vm) {
                 -21 // EISDIR
             } else if ti != FD_TYPE_FILE || to != FD_TYPE_FILE {
                 EINVAL
-            } else if (a1 != 0 && !mem::range_ok(a1, 8)) || (a3 != 0 && !mem::range_ok(a3, 8)) {
+            } else if (a1 != 0 && !mem::user_rw(a1, 8)) || (a3 != 0 && !mem::user_rw(a3, 8)) {
                 EFAULT
             } else {
                 sys_fs_request(vm, SYS_COPY_FILE_RANGE as i32, a0 as i32, 0, a1 as i64, a2 as i64);
@@ -2484,26 +2485,37 @@ unsafe fn fd_type_of(vm: &Vm, fd: i32) -> i32 {
 /// arg1 = iovcnt, arg2 = offset, -1 = the description's cursor), so a vectored
 /// transfer moves every buffer — not just the first, as it used to.
 unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offset: i64) -> i64 {
-    if !mem::range_ok(iov, iovcnt as u64 * 16) {
+    if !mem::user_readable(iov, iovcnt as u64 * 16) {
         return EFAULT;
     }
     let mut i = 0u32;
     while i < iovcnt {
-        let base = mem::read_u64(vm.ram_base, iov + (i as u64) * 16);
-        let len = mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8);
-        if len > i64::MAX as u64 {
+        if mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8) > i64::MAX as u64 {
             return EINVAL;
         }
-        if len > 0 && !mem::range_ok(base, len) {
-            return EFAULT;
-        }
         i += 1;
+    }
+    // Linux moves the buffers in order and stops at the first it can't access:
+    // the result is the bytes moved before it, or EFAULT when that's none.
+    let deny = if matches!(nr, SYS_READV | SYS_PREADV) { mem::DENY_W } else { mem::DENY_R };
+    let (mut n, mut before) = (0u32, 0u64);
+    while n < iovcnt {
+        let base = mem::read_u64(vm.ram_base, iov + (n as u64) * 16);
+        let len = mem::read_u64(vm.ram_base, iov + (n as u64) * 16 + 8);
+        if !mem::user_access(base, len, deny) {
+            if before == 0 {
+                return EFAULT;
+            }
+            break;
+        }
+        before = before.saturating_add(len);
+        n += 1;
     }
     vm.fs_request.syscall_nr = nr as i32;
     vm.fs_request.fd = fd;
     vm.fs_request.buf_ptr = iov as u32;
-    vm.fs_request.buf_len = iovcnt * 16;
-    vm.fs_request.arg1 = iovcnt as i64;
+    vm.fs_request.buf_len = n * 16;
+    vm.fs_request.arg1 = n as i64;
     vm.fs_request.arg2 = offset;
     vm.status = STATUS_FS_PENDING;
     0 // the host fills the result
@@ -2512,6 +2524,9 @@ unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offs
 unsafe fn sys_writev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
     if iovcnt > IOV_MAX {
         return EINVAL;
+    }
+    if !mem::user_readable(iov, iovcnt as u64 * 16) {
+        return EFAULT;
     }
     let t = fd_type_of(vm, fd);
     if t == FD_TYPE_FILE || t == FD_TYPE_PIPE {
@@ -2543,6 +2558,9 @@ unsafe fn sys_writev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
 unsafe fn sys_readv(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32) -> i64 {
     if iovcnt > IOV_MAX {
         return EINVAL;
+    }
+    if !mem::user_readable(iov, iovcnt as u64 * 16) {
+        return EFAULT;
     }
     if fd_type_of(vm, fd) == FD_TYPE_FILE {
         return fs_vectored(vm, SYS_READV, fd, iov, iovcnt, -1);
@@ -2581,7 +2599,7 @@ unsafe fn sys_pread64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) -
 
     match fd_type {
         FD_TYPE_FILE => {
-            if !mem::range_ok(buf, count as u64) {
+            if !mem::user_writable(buf, count as u64) {
                 return EFAULT;
             }
             // Delegate to host via FS protocol with SYS_PREAD64 marker
@@ -2613,7 +2631,7 @@ unsafe fn sys_pwrite64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) 
 
     match fd_type {
         FD_TYPE_FILE => {
-            if !mem::range_ok(buf, count as u64) {
+            if !mem::user_readable(buf, count as u64) {
                 return EFAULT;
             }
             // Delegate to host via FS protocol with SYS_PWRITE64 marker.
@@ -2726,7 +2744,7 @@ unsafe fn sys_write(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
         FD_TYPE_STDOUT | FD_TYPE_STDERR => {
             // The host reads [buf, buf+count) straight out of linear memory, so
             // it must lie inside guest RAM.
-            if !mem::range_ok(buf, count as u64) {
+            if !mem::user_readable(buf, count as u64) {
                 return EFAULT;
             }
             // Console output, with tty OPOST/ONLCR post-processing.
@@ -2735,7 +2753,7 @@ unsafe fn sys_write(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
         }
         FD_TYPE_DEVNULL => count as i64,
         FD_TYPE_FILE | FD_TYPE_PIPE => {
-            if !mem::range_ok(buf, count as u64) {
+            if !mem::user_readable(buf, count as u64) {
                 return EFAULT;
             }
             // Delegate to host via FS protocol
@@ -2791,7 +2809,7 @@ unsafe fn sys_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
             }
         }
         FD_TYPE_FILE | FD_TYPE_PIPE => {
-            if !mem::range_ok(buf, count as u64) {
+            if !mem::user_writable(buf, count as u64) {
                 return EFAULT;
             }
             // Delegate to host via FS protocol
@@ -3102,7 +3120,7 @@ unsafe fn sys_getcwd(vm: &mut Vm, buf: u64, size: u32) -> i64 {
     if len + 1 > size as usize {
         return -34; // ERANGE
     }
-    if !mem::range_ok(buf, (len + 1) as u64) {
+    if !mem::user_writable(buf, (len + 1) as u64) {
         return EFAULT;
     }
     mem::write_bytes(vm.ram_base, buf, &vm.cwd[..len + 1]);
@@ -3114,7 +3132,7 @@ unsafe fn sys_clock_gettime(vm: &mut Vm, clk: i32, tp: u64) -> i64 {
         Some(m) => m,
         None => return EINVAL,
     };
-    if !mem::range_ok(tp, 16) {
+    if !mem::user_writable(tp, 16) {
         return EFAULT;
     }
     let ns = (ms.max(0.0) * 1e6) as u64;
@@ -3128,7 +3146,7 @@ unsafe fn sys_clock_getres(vm: &mut Vm, clk: i32, res: u64) -> i64 {
         return EINVAL;
     }
     if res != 0 {
-        if !mem::range_ok(res, 16) {
+        if !mem::user_writable(res, 16) {
             return EFAULT;
         }
         // The host clock's microsecond, or a coarse clock's 4 ms tick.
@@ -3145,7 +3163,7 @@ static mut PPOLL_UNTIL_MS: f64 = 0.0;
 static mut SLEEP_REM: u64 = 0;
 
 unsafe fn sys_nanosleep(vm: &mut Vm, req: u64, rem: u64) -> i64 {
-    if !mem::range_ok(req, 16) {
+    if !mem::user_readable(req, 16) {
         return EFAULT;
     }
     let secs = mem::read_u64(vm.ram_base, req) as i64;
@@ -3168,7 +3186,7 @@ unsafe fn sys_clock_nanosleep(vm: &mut Vm, clk: i32, flags: u64, req: u64, rem: 
     if !matches!(clk, 0 | 1 | 7 | 11) {
         return EINVAL;
     }
-    if !mem::range_ok(req, 16) {
+    if !mem::user_readable(req, 16) {
         return EFAULT;
     }
     let secs = mem::read_u64(vm.ram_base, req) as i64;
@@ -3195,7 +3213,7 @@ unsafe fn sleep_park(vm: &mut Vm, deadline: f64, rem: u64, nr: u64) -> i64 {
     if find_runnable(vm, vm._tid_extra as usize, false) >= 0 {
         return 0;
     }
-    if rem != 0 && !mem::range_ok(rem, 16) {
+    if rem != 0 && !mem::user_writable(rem, 16) {
         return EFAULT;
     }
     SLEEP_UNTIL_MS = deadline;
@@ -3230,7 +3248,7 @@ unsafe fn sys_getrandom(vm: &mut Vm, buf: u64, count: u32) -> i64 {
     if count == 0 {
         return 0;
     }
-    if !mem::range_ok(buf, count as u64) {
+    if !mem::user_writable(buf, count as u64) {
         return EFAULT;
     }
     host::host_random_fill(mem::ea(vm.ram_base, buf), count);
@@ -3555,7 +3573,7 @@ unsafe fn sys_futex(
     if uaddr & 3 != 0 {
         return EINVAL;
     }
-    if !mem::range_ok(uaddr, 4) {
+    if !mem::user_readable(uaddr, 4) {
         return EFAULT;
     }
     let current_slot = vm._tid_extra as usize;
@@ -3602,7 +3620,7 @@ unsafe fn sys_futex(
         // FUTEX_REQUEUE / CMP_REQUEUE: wake up to val, move up to val2 (passed
         // in the timeout argument) to uaddr2. CMP_ first checks *uaddr == val3.
         REQUEUE | CMP_REQUEUE => {
-            if !mem::range_ok(uaddr2, 4) || uaddr2 & 3 != 0 {
+            if !mem::user_readable(uaddr2, 4) || uaddr2 & 3 != 0 {
                 return if uaddr2 & 3 != 0 { EINVAL } else { EFAULT };
             }
             if op == CMP_REQUEUE && mem::read_u32(vm.ram_base, uaddr) != val3 {
@@ -3616,7 +3634,7 @@ unsafe fn sys_futex(
             if uaddr2 & 3 != 0 {
                 return EINVAL;
             }
-            if !mem::range_ok(uaddr2, 4) {
+            if !mem::user_rw(uaddr2, 4) {
                 return EFAULT;
             }
             let wop = (val3 >> 28) & 7;
@@ -3965,6 +3983,9 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
             }
             // struct winsize { u16 ws_row, ws_col, ws_xpixel, ws_ypixel }
             let a2 = vm.x[12];
+            if !mem::user_writable(a2, 8) {
+                return EFAULT;
+            }
             mem::write_u16(vm.ram_base, a2, vm.ws_row);
             mem::write_u16(vm.ram_base, a2 + 2, vm.ws_col);
             mem::write_u16(vm.ram_base, a2 + 4, 0);
@@ -3976,7 +3997,7 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 return -25;
             }
             let a2 = vm.x[12];
-            if !mem::range_ok(a2, 8) {
+            if !mem::user_readable(a2, 8) {
                 return EFAULT;
             }
             vm.ws_row = mem::read_u16(vm.ram_base, a2);
@@ -3993,6 +4014,9 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
             // struct termios { tcflag_t c_iflag,c_oflag,c_cflag,c_lflag;
             //                  cc_t c_line; cc_t c_cc[19]; }
             let a2 = vm.x[12];
+            if !mem::user_writable(a2, 36) {
+                return EFAULT;
+            }
             mem::write_u32(vm.ram_base, a2, vm.c_iflag);
             mem::write_u32(vm.ram_base, a2 + 4, vm.c_oflag);
             mem::write_u32(vm.ram_base, a2 + 8, vm.c_cflag);
@@ -4010,7 +4034,7 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 return -25;
             }
             let a2 = vm.x[12];
-            if !mem::range_ok(a2, 36) {
+            if !mem::user_readable(a2, 36) {
                 return EFAULT;
             }
             vm.c_iflag = mem::read_u32(vm.ram_base, a2);
@@ -4052,7 +4076,7 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
                 return -25;
             }
             let a2 = vm.x[12];
-            if !mem::range_ok(a2, 4) {
+            if !mem::user_access(a2, 4, if request == TIOCSPGRP { mem::DENY_R } else { mem::DENY_W }) {
                 return EFAULT;
             }
             sys_fs_request(vm, SYS_IOCTL as i32, fd, 0, request as i64, a2 as i64);
@@ -4060,7 +4084,7 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
         }
         FIONREAD => {
             let a2 = vm.x[12];
-            if !mem::range_ok(a2, 4) {
+            if !mem::user_writable(a2, 4) {
                 return EFAULT;
             }
             match vm.fd_table[fd as usize].fd_type {
@@ -4081,7 +4105,7 @@ unsafe fn sys_ioctl(vm: &mut Vm, fd: i32, request: u64) -> i64 {
 }
 
 unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
-    if !mem::range_ok(pipefd, 8) {
+    if !mem::user_writable(pipefd, 8) {
         return EFAULT;
     }
     // Find two free FDs
@@ -4263,7 +4287,7 @@ unsafe fn sys_ppoll(vm: &mut Vm, fds: u64, nfds: u32, timeout: u64) -> i64 {
     if nfds > 1024 {
         return EINVAL;
     }
-    if nfds > 0 && !mem::range_ok(fds, nfds as u64 * 8) {
+    if nfds > 0 && !mem::user_rw(fds, nfds as u64 * 8) {
         return EFAULT;
     }
     let mut until = f64::INFINITY;
@@ -4363,7 +4387,7 @@ unsafe fn sys_pselect6(vm: &mut Vm, nfds: i64, rd: u64, wr: u64, ex: u64, timeou
     let n = nfds as usize;
     let bytes = (((n + 63) / 64) * 8) as u64;
     let sets = [rd, wr, ex];
-    if sets.iter().any(|&p| p != 0 && !mem::range_ok(p, bytes)) {
+    if sets.iter().any(|&p| p != 0 && !mem::user_rw(p, bytes)) {
         return EFAULT;
     }
     let mut until = f64::INFINITY;
@@ -5019,7 +5043,7 @@ unsafe fn sys_socketpair(vm: &mut Vm, domain: i32, sock_type: i32, proto: i32, s
     if proto != 0 {
         return -93; // EPROTONOSUPPORT
     }
-    if !mem::range_ok(sv, 8) {
+    if !mem::user_writable(sv, 8) {
         return EFAULT;
     }
     let nonblock = sock_type & 0x800 != 0;
@@ -5283,7 +5307,7 @@ unsafe fn sys_getsockopt(vm: &mut Vm, fd: i32, level: i32, optname: i32, optval:
         0
     };
     if optval != 0 {
-        if !mem::range_ok(optval, 4) {
+        if !mem::user_writable(optval, 4) {
             return EFAULT;
         }
         mem::write_u32(vm.ram_base, optval, v);
@@ -5322,7 +5346,7 @@ unsafe fn sys_msg(vm: &mut Vm, fd: i32, msg: u64, send: bool) -> i64 {
     if iovlen > IOV_MAX as u64 {
         return -90; // EMSGSIZE
     }
-    if !mem::range_ok(iov, iovlen * 16) {
+    if !mem::user_readable(iov, iovlen * 16) {
         return EFAULT;
     }
     if send && mem::read_u64(vm.ram_base, msg + 40) != 0 {

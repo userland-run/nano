@@ -10,6 +10,18 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Fixed
+- Syscalls fail with EFAULT on guest memory the guest itself couldn't access, as Linux does:
+  page 0, below the image, PROT_NONE pages, and read-only pages for what the kernel writes.
+  They used to check only that a pointer lay in RAM, so `pselect6` with an fd set in page 0
+  waited forever instead of failing; the nightly fuzz found it. About 45 pointer arguments
+  now say which way they're copied (`mem::user_readable` / `user_writable` / `user_rw`),
+  TIOCGWINSZ and TCGETS check theirs at all, readv/writev move the buffers before the first
+  bad one (Linux's partial transfer), and sendfile checks its offset before its fds. New
+  sysdiff program `efault.c` (139 checks vs Linux).
+- `test/lib/harness-fs.mjs` answers `pwrite64` (it returned ENOSYS); the catalog's
+  conformance runner, which vendors it, needs it for node.
+
 ## [1.0.0-rc.3] - 2026-12-02
 
 ### Added

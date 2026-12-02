@@ -1,0 +1,139 @@
+getcwd Z: -EFAULT
+getcwd B: -EFAULT
+getcwd N: -EFAULT
+getcwd R: -EFAULT
+pipe2 Z: -EFAULT
+pipe2 B: -EFAULT
+pipe2 N: -EFAULT
+pipe2 R: -EFAULT
+read Z: -EFAULT
+read B: -EFAULT
+read N: -EFAULT
+read R: -EFAULT
+pread64 Z: -EFAULT
+pread64 B: -EFAULT
+pread64 N: -EFAULT
+pread64 R: -EFAULT
+readv Z: 2
+readv B: 2
+readv N: 2
+readv R: 2
+clock_gettime Z: -EFAULT
+clock_gettime B: -EFAULT
+clock_gettime N: -EFAULT
+clock_gettime R: -EFAULT
+getrandom Z: -EFAULT
+getrandom B: -EFAULT
+getrandom N: -EFAULT
+getrandom R: -EFAULT
+getitimer Z: -EFAULT
+getitimer B: -EFAULT
+getitimer N: -EFAULT
+getitimer R: -EFAULT
+timer_gettime Z: -EFAULT
+timer_gettime B: -EFAULT
+timer_gettime N: -EFAULT
+timer_gettime R: -EFAULT
+rt_sigpending Z: -EFAULT
+rt_sigpending B: -EFAULT
+rt_sigpending N: -EFAULT
+rt_sigpending R: -EFAULT
+rt_sigprocmask old Z: -EFAULT
+rt_sigprocmask old B: -EFAULT
+rt_sigprocmask old N: -EFAULT
+rt_sigprocmask old R: -EFAULT
+rt_sigaction old Z: -EFAULT
+rt_sigaction old B: -EFAULT
+rt_sigaction old N: -EFAULT
+rt_sigaction old R: -EFAULT
+getrusage Z: -EFAULT
+getrusage B: -EFAULT
+getrusage N: -EFAULT
+getrusage R: -EFAULT
+times Z: -EFAULT
+times B: -EFAULT
+times N: -EFAULT
+times R: -EFAULT
+socketpair Z: -EFAULT
+socketpair B: -EFAULT
+socketpair N: -EFAULT
+socketpair R: -EFAULT
+getsockopt Z: -EFAULT
+getsockopt B: -EFAULT
+getsockopt N: -EFAULT
+getsockopt R: -EFAULT
+write Z: -EFAULT
+write B: -EFAULT
+write N: -EFAULT
+write R: 4
+pwrite64 Z: -EFAULT
+pwrite64 B: -EFAULT
+pwrite64 N: -EFAULT
+pwrite64 R: 4
+writev Z: 2
+writev B: 2
+writev N: 2
+writev R: 4
+writev iov Z: -EFAULT
+writev iov B: -EFAULT
+writev iov N: -EFAULT
+writev iov R: 0
+nanosleep Z: -EFAULT
+nanosleep B: -EFAULT
+nanosleep N: -EFAULT
+nanosleep R: 0
+clock_nanosleep Z: -EFAULT
+clock_nanosleep B: -EFAULT
+clock_nanosleep N: -EFAULT
+clock_nanosleep R: 0
+rt_sigaction act Z: -EFAULT
+rt_sigaction act B: -EFAULT
+rt_sigaction act N: -EFAULT
+rt_sigaction act R: 0
+rt_sigprocmask set Z: -EFAULT
+rt_sigprocmask set B: -EFAULT
+rt_sigprocmask set N: -EFAULT
+rt_sigprocmask set R: 0
+rt_sigsuspend Z: -EFAULT
+rt_sigsuspend B: -EFAULT
+rt_sigsuspend N: -EFAULT
+rt_sigtimedwait Z: -EFAULT
+rt_sigtimedwait B: -EFAULT
+rt_sigtimedwait N: -EFAULT
+rt_sigtimedwait R: -EAGAIN
+setitimer Z: -EFAULT
+setitimer B: -EFAULT
+setitimer N: -EFAULT
+setitimer R: 0
+timer_settime Z: -EFAULT
+timer_settime B: -EFAULT
+timer_settime N: -EFAULT
+timer_settime R: 0
+timer_create Z: -EFAULT
+timer_create B: -EFAULT
+timer_create N: -EFAULT
+timer_create R: -EINVAL
+futex wake Z: -EINVAL
+futex wake B: -EFAULT
+futex wake N: -EFAULT
+ppoll Z: -EFAULT
+ppoll B: -EFAULT
+ppoll N: -EFAULT
+ppoll R: -EFAULT
+pselect6 read Z: -EFAULT
+pselect6 read B: -EFAULT
+pselect6 read N: -EFAULT
+pselect6 read R: -EFAULT
+pselect6 write Z: -EFAULT
+pselect6 write B: -EFAULT
+pselect6 write N: -EFAULT
+pselect6 write R: -EFAULT
+sendfile off Z: -EFAULT
+sendfile off B: -EFAULT
+sendfile off N: -EFAULT
+sendfile off R: -EFAULT
+copy_file_range off Z: -EFAULT
+copy_file_range off B: -EFAULT
+copy_file_range off N: -EFAULT
+copy_file_range off R: -EFAULT
+done: efault

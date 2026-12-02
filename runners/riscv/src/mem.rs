@@ -391,21 +391,40 @@ pub unsafe fn exec_ok(addr: u64) -> bool {
 }
 
 
-/// True when the guest can read all of [addr, addr+len): in RAM, above an
-/// unmapped page 0, and on no page that denies reads. For syscall arguments
-/// Linux reports EFAULT for (most syscall copies use the silent sink instead).
-pub unsafe fn user_readable(addr: u64, len: u64) -> bool {
+/// True when the guest may access all of [addr, addr+len) in the ways `deny`
+/// names (DENY_R, DENY_W): in RAM, above an unmapped page 0, on no page that
+/// denies them. Linux's copy_{from,to}_user fault (EFAULT) where this is
+/// false. An empty range is always fine (`read(fd, NULL, 0)` returns 0).
+pub unsafe fn user_access(addr: u64, len: u64, deny: u8) -> bool {
+    if len == 0 {
+        return true;
+    }
     if !range_ok(addr, len) || addr < GUEST_FLOOR {
         return false;
     }
     let mut p = addr & !0xfff;
     while p < addr + len {
-        if PAGE_DENY[page_of(p)] & DENY_R != 0 {
+        if PAGE_DENY[page_of(p)] & deny != 0 {
             return false;
         }
         p += 4096;
     }
     true
+}
+
+/// A syscall may read [addr, addr+len) from the guest (an input argument).
+pub unsafe fn user_readable(addr: u64, len: u64) -> bool {
+    user_access(addr, len, DENY_R)
+}
+
+/// A syscall may write [addr, addr+len) to the guest (an output argument).
+pub unsafe fn user_writable(addr: u64, len: u64) -> bool {
+    user_access(addr, len, DENY_W)
+}
+
+/// Both: an in/out argument (ppoll's pollfds, select's fd sets).
+pub unsafe fn user_rw(addr: u64, len: u64) -> bool {
+    user_access(addr, len, DENY_R | DENY_W)
 }
 
 /// True when [addr, addr+len) lies entirely inside guest RAM.
