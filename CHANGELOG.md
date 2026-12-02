@@ -10,6 +10,13 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-02
+
+### Added
+- `test/lib/harness-fs.mjs`: `test/run.mjs`'s single-process FS dispatcher as a module that
+  imports only dependency-free files, so the catalog's conformance runner can vendor it
+  verbatim. Its helpers read the fd table through the layout, up to 1024 fds (was 64).
+
 ### Fixed
 - Bundled by esbuild (tsup, esbuild, Vite's dev pre-bundling), a consumer that re-exports
   nano from a package marked `"sideEffects": false`, as the SDK does, got `NanoVM`,

@@ -3,7 +3,7 @@
 # Part of NanoVM; dual-licensed - see LICENSE.md.
 [package]
 name = "nanovm"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 edition = "2021"
 license = "AGPL-3.0-only OR LicenseRef-UEL"
 publish = false
