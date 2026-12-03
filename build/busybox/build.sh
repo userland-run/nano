@@ -60,7 +60,19 @@ if [ "${1:-}" = "--source" ]; then
   stage="$(mktemp -d)"
   mkdir -p "$stage/busybox-$VERSION-source"
   cp "$tarball" "$here/busybox.config" "$here/build.sh" "$here/README.md" "$here/toolchain.txt" "$stage/busybox-$VERSION-source/"
-  tar -czf "$dest/busybox-$VERSION-source.tar.gz" -C "$stage" "busybox-$VERSION-source"
+  # Reproducible bytes: fixed entry order, modes, mtimes (SOURCE_DATE_EPOCH)
+  # and owners, and gzip without a name or timestamp.
+  d="busybox-$VERSION-source"
+  entries=("$d" "$d/README.md" "$d/build.sh" "$d/busybox-$VERSION.tar.bz2" "$d/busybox.config" "$d/toolchain.txt")
+  chmod 644 "$stage/$d"/*
+  chmod 755 "$stage/$d" "$stage/$d/build.sh"
+  for e in "${entries[@]}"; do TZ=UTC touch -t "$(TZ=UTC date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || TZ=UTC date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)" "$stage/$e"; done
+  if tar --version 2>/dev/null | grep -q GNU; then
+    own=(--owner=0 --group=0 --numeric-owner)
+  else
+    own=(--uid 0 --gid 0 --uname root --gname root)
+  fi
+  (cd "$stage" && tar -cf - --format ustar --no-recursion "${own[@]}" "${entries[@]}") | gzip -n -9 > "$dest/busybox-$VERSION-source.tar.gz"
   rm -rf "$stage"
   echo "busybox: $dest/busybox-$VERSION-source.tar.gz"
   exit 0
