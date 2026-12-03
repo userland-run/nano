@@ -10,6 +10,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-03
+
 ### Fixed
 - Syscalls fail with EFAULT on guest memory the guest itself couldn't access, as Linux does:
   page 0, below the image, PROT_NONE pages, and read-only pages for what the kernel writes.
