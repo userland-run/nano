@@ -10,6 +10,14 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Changed
+- The release asset `busybox-<v>-source.tar.gz` (BusyBox's GPL corresponding source) is
+  reproducible: fixed entry order, modes, owners and mtimes (`SOURCE_DATE_EPOCH`), and gzip
+  without a name or timestamp. Building it twice gives the same bytes.
+- `build/busybox/build.sh` falls back to two mirrors (Alpine distfiles, buildroot sources)
+  when busybox.net is unreachable; the pinned sha256 decides which copy is used. The
+  1.0.0-rc.4 release build had failed on a busybox.net timeout.
+
 ## [1.0.0-rc.4] - 2026-12-03
 
 ### Fixed
