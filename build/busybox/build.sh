@@ -25,7 +25,13 @@ root="$(cd "$here/../.." && pwd)"
 
 VERSION=1.36.1
 SHA256=b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
-URL="https://busybox.net/downloads/busybox-$VERSION.tar.bz2"
+# Upstream first, then mirrors of the same file (the sha256 decides, not the host):
+# a release must not fail because busybox.net is unreachable.
+URLS=(
+  "https://busybox.net/downloads/busybox-$VERSION.tar.bz2"
+  "https://distfiles.alpinelinux.org/distfiles/v3.21/busybox-$VERSION.tar.bz2"
+  "https://sources.buildroot.net/busybox/busybox-$VERSION.tar.bz2"
+)
 IMAGE="alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab" # alpine:3.21
 SOURCE_DATE_EPOCH=1684454400 # 2023-05-19, the BusyBox 1.36.1 release
 export SOURCE_DATE_EPOCH
@@ -36,10 +42,16 @@ sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum 
 
 mkdir -p "$cache"
 if [ ! -f "$tarball" ] || [ "$(sha256 "$tarball")" != "$SHA256" ]; then
-  curl -fsSL -o "$tarball.part" "$URL"
-  got="$(sha256 "$tarball.part")"
-  [ "$got" = "$SHA256" ] || { echo "busybox: $URL has sha256 $got, expected $SHA256" >&2; exit 1; }
-  mv "$tarball.part" "$tarball"
+  for url in "${URLS[@]}"; do
+    rm -f "$tarball.part"
+    if ! curl -fsSL --retry 3 --connect-timeout 30 -o "$tarball.part" "$url"; then
+      echo "busybox: couldn't fetch $url" >&2; continue
+    fi
+    got="$(sha256 "$tarball.part")"
+    if [ "$got" = "$SHA256" ]; then mv "$tarball.part" "$tarball"; break; fi
+    echo "busybox: $url has sha256 $got, expected $SHA256" >&2
+  done
+  [ -f "$tarball" ] && [ "$(sha256 "$tarball")" = "$SHA256" ] || { echo "busybox: no source had busybox-$VERSION.tar.bz2 with sha256 $SHA256" >&2; exit 1; }
 fi
 
 if [ "${1:-}" = "--source" ]; then
