@@ -44,7 +44,10 @@ terminates, and background jobs run beside the shell ([concurrency.md](concurren
 Forked processes run in Workers, on several cores (`parallel: false` keeps them on the main
 thread). A bundler must emit `runners/riscv/host/vm-worker.mjs`, which the package loads with
 `new Worker(new URL("./vm-worker.mjs", import.meta.url), { type: "module" })`; if it can't be
-loaded, processes run on the main thread and NanoVM warns once.
+loaded, processes run on the main thread and NanoVM warns once. A library that inlines nano into
+its own bundles (esbuild/tsup) must build `vm-worker.mjs` as a separate entry and place it at
+`./vm-worker.mjs` relative to every bundle that contains nano: the URL stays verbatim, and Vite
+fails a consumer's build when it doesn't resolve (the SDK's `scripts/place-vm-worker.mjs` does this).
 
 `run(command)` splits `command` on whitespace, with no shell quoting. For anything with
 quotes, pipes or redirections, write a script and run it:
