@@ -6,20 +6,23 @@
 // Snapshot ↔ bytes — serialize a snapshot() to one portable Uint8Array (and
 // back) so it can be gzipped, shipped in a recipe, and restored on a fresh VM.
 // "NSN1" | u32 metaLen | meta(JSON) | vmStruct|lowRAM|stackRAM|sockets|evloop|
-// blocks | memfs-node-data-blobs (in node order). The big regions are already
-// Uint8Arrays; the 1.3GB RAM is mostly zero pages → ~170MB gzipped.
-// meta.v 2 (current) adds `abi` + `build` (restore refuses another ABI and
-// drops another build's block cache) and the MemFS timestamps; v1 is still
-// read. deserializeSnapshot checks every length against the input.
+// blocks|prot | memfs-node-data-blobs (in node order). The big regions are
+// already Uint8Arrays; the 1.3GB RAM is mostly zero pages → ~170MB gzipped.
+// meta.v 2 adds `abi` + `build` (restore refuses another ABI and drops another
+// build's block cache) and the MemFS timestamps. v3 adds `prot`, the page-
+// permission table (restore starts from it); it's written only for a snapshot
+// that has one, so the others stay v2. v1 and v2 are still read.
+// deserializeSnapshot checks every length against the input.
 // ============================================================
 const _SNAP_MAGIC = [0x4e, 0x53, 0x4e, 0x31]; // "NSN1"
 
-/** Encode a `vm.snapshot()` as bytes (format v2, with the ABI and build that wrote it). */
+/** Encode a `vm.snapshot()` as bytes (format v3 with a page-permission table, else v2). */
 function serializeSnapshot(snap) {
   const emptyU8 = new Uint8Array(0);
-  const regions = [snap.vmStruct, snap.lowRAM, snap.stackRAM, snap.sockets || emptyU8, snap.evloop || emptyU8, snap.blocks || emptyU8];
+  const prot = snap.prot?.length ? snap.prot : null;
+  const regions = [snap.vmStruct, snap.lowRAM, snap.stackRAM, snap.sockets || emptyU8, snap.evloop || emptyU8, snap.blocks || emptyU8, prot || emptyU8];
   const meta = {
-    v: 2,
+    v: prot ? 3 : 2,
     abi: snap.abi ?? null,
     build: snap.build ?? null,
     lowEnd: snap.lowEnd,
@@ -31,6 +34,7 @@ function serializeSnapshot(snap) {
       sockets: snap.sockets ? snap.sockets.length : 0,
       evloop: snap.evloop ? snap.evloop.length : 0,
       blocks: snap.blocks ? snap.blocks.length : 0,
+      ...(prot ? { prot: prot.length } : {}),
     },
     memfs: snap.memfs.map((n) => {
       const e = {
@@ -71,7 +75,7 @@ function deserializeSnapshot(bytes) {
   if (metaLen > bytes.length - 8) fail("truncated metadata");
   let meta;
   try { meta = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(8, 8 + metaLen))); } catch { fail("corrupt metadata"); }
-  if (!meta || (meta.v !== 1 && meta.v !== 2)) fail(`unsupported format version ${meta?.v}`);
+  if (!meta || ![1, 2, 3].includes(meta.v)) fail(`unsupported format version ${meta?.v}`);
   const r = meta.regions;
   if (!r || typeof r !== "object" || !Array.isArray(meta.memfs)) fail("corrupt metadata");
   let o = 8 + metaLen;
@@ -88,6 +92,7 @@ function deserializeSnapshot(bytes) {
   const sockets = r.sockets ? take(r.sockets, "sockets") : null;
   const evloop = r.evloop ? take(r.evloop, "evloop") : null;
   const blocks = r.blocks ? take(r.blocks, "blocks") : null;
+  const prot = meta.v >= 3 && r.prot ? take(r.prot, "prot") : null;
   const memfs = meta.memfs.map((n) => {
     if (!n || typeof n !== "object") fail("corrupt MemFS entry");
     const node = { id: n.id, parentId: n.parentId, name: n.name, mode: n.mode, nlink: n.nlink, size: n.size };
@@ -99,7 +104,7 @@ function deserializeSnapshot(bytes) {
   if (o !== bytes.length) fail(`${bytes.length - o} trailing bytes`);
   return {
     abi: meta.abi ?? null, build: meta.build ?? null,
-    vmStruct, lowRAM, lowEnd: meta.lowEnd, stackRAM, stackStart: meta.stackStart, memfs, sockets, evloop, blocks,
+    vmStruct, lowRAM, lowEnd: meta.lowEnd, stackRAM, stackStart: meta.stackStart, memfs, sockets, evloop, blocks, prot,
   };
 }
 

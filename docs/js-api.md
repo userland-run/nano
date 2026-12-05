@@ -111,7 +111,7 @@ An RV64 Linux userland in WebAssembly: one emulated machine, its processes, and 
 - `deserializeSnapshot(bytes)` — Parse serializeSnapshot() bytes. Every length is checked against the input: a truncated, padded or corrupt snapshot throws instead of restoring garbage.
 - `nanoWasmVersion(X: any, memory: any): string` — The version string a `nano.wasm` reports (`vm_version_ptr/len`), or null for a wasm without one.
 - `registerVmDelegate(kernel, vm: any, opts?: { maxSteps?: number; }): () => void` — Register a live NanoVM as the kernel's "vm" spawn delegate: a cross-tier shell that runs BusyBox commands in the VM and routes `node …` statements to the node tier, over the shared VFS.
-- `serializeSnapshot(snap: any): Uint8Array<ArrayBuffer>` — Encode a `vm.snapshot()` as bytes (format v2, with the ABI and build that wrote it).
+- `serializeSnapshot(snap: any): Uint8Array<ArrayBuffer>` — Encode a `vm.snapshot()` as bytes (format v3 with a page-permission table, else v2).
 
 ## `@userland-run/nano/kernel`
 

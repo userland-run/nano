@@ -301,6 +301,35 @@ if (runVM) {
       assertEqual(r.stdout.trim(), "still_ok", "VM intact after refused restores");
       vm.destroy();
     });
+
+    // Every restore starts from the snapshot's page permissions. A restore used
+    // to keep the previous run's: once a run unmapped pages the snapshot has
+    // mapped (a warm node's GC does), the next restore died with SIGSEGV (139).
+    await testAsync("restore starts from the snapshot's page permissions", async () => {
+      const vm = await NanoVM.create({ ramMB: 256, wasm: wasmBytes });
+      const elf = new Uint8Array(readFileSync(resolve(root, "test/snapshot/prot.elf")));
+      const snap = await vm.snapshotApp({ elf, argv: ["prot"] });
+      assert(snap.prot && snap.prot.length === 256 * 256, `snapshot carries the page-permission table (${snap.prot?.length})`);
+      const run = (s, cmd) => vm.restoreAndRun(s, cmd);
+      assertEqual((await run(snap, "touch")).stdout, "touch: ok\n", "pages mapped at the snapshot");
+      assertEqual((await run(snap, "unmap")).stdout, "munmap: 0\nmprotect: 0\nmprotect guard: 0\n", "a run unmaps them");
+      assertEqual((await run(snap, "touch")).stdout, "touch: ok\n", "the next restore has them again");
+      assertEqual((await run(snap, "guard")).exitCode, 139, "a PROT_NONE page at the snapshot stays PROT_NONE");
+      // Serialized (format v3) and back: the table travels with the snapshot.
+      const bytes = serializeSnapshot(snap);
+      assertEqual(JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + new DataView(bytes.buffer).getUint32(4, true)))).v, 3, "format v3");
+      const back = deserializeSnapshot(bytes);
+      assert(back.prot && back.prot.every((b, i) => b === snap.prot[i]), "prot round-trips");
+      await run(back, "unmap");
+      assertEqual((await run(back, "touch")).stdout, "touch: ok\n", "deserialized snapshot restores its permissions");
+      assertEqual((await run(back, "guard")).exitCode, 139, "deserialized guard page faults");
+      // Without a table (format v2) every page is accessible after a restore.
+      assert(!deserializeSnapshot(serializeSnapshot({ ...snap, prot: null })).prot, "no table: v2");
+      await run(snap, "unmap");
+      assertEqual((await run({ ...snap, prot: null }, "touch")).stdout, "touch: ok\n", "v2 restore: pages accessible");
+      await rejectsMsg(run({ ...snap, prot: new Uint8Array(snap.prot.length + 1) }, "touch"), /page-permission table/, "oversized table");
+      vm.destroy();
+    });
   }
 }
 

@@ -1076,12 +1076,17 @@ class NanoVM {
     const blocks = X.vm_blocks_ptr
       ? new Uint8Array(this._memory.buffer, X.vm_blocks_ptr(), X.vm_blocks_size()).slice()
       : null;
+    // Page permissions (one byte per page: the access it denies) live in a Rust
+    // static too. Every restore must start from these, not from whatever the
+    // previous run unmapped or mprotected (pages mapped here would fault).
+    const protLen = X.vm_prot_len?.() ?? 0;
+    const prot = protLen ? new Uint8Array(this._memory.buffer, X.vm_prot_ptr(), protLen).slice() : null;
 
     // The ABI + build that wrote it: the Vm struct follows VM_ABI_VERSION, and
     // the socket/event-loop/block-cache dumps are raw Rust statics of this build.
     const abi = VM_ABI_VERSION;
     const build = nanoWasmVersion(X, this._memory);
-    return { abi, build, vmStruct, lowRAM, lowEnd, stackRAM, stackStart, memfs, sockets, evloop, blocks };
+    return { abi, build, vmStruct, lowRAM, lowEnd, stackRAM, stackStart, memfs, sockets, evloop, blocks, prot };
   }
 
   /**
@@ -1113,7 +1118,14 @@ class NanoVM {
     const evloop = dump(snap.evloop, "vm_evloop_dump", "vm_evloop_size", "event-loop state");
     const sameBuild = snap.build != null && snap.build === nanoWasmVersion(X, this._memory);
     const blocks = sameBuild && snap.blocks?.length && X.vm_blocks_ptr && snap.blocks.length === X.vm_blocks_size() ? snap.blocks : null;
-    return { sockets, evloop, blocks };
+    // One byte per page of the writer's RAM, which fits in this VM's (checked above).
+    let prot = null;
+    if (snap.prot?.length) {
+      if (!X.vm_prot_restored) fail("this nano.wasm can't restore page permissions");
+      if (!(snap.prot instanceof Uint8Array) || snap.prot.length > Math.ceil(snapRam / 4096)) fail(`its page-permission table (${snap.prot.length} bytes) doesn't match its RAM`);
+      prot = snap.prot;
+    }
+    return { sockets, evloop, blocks, prot };
   }
 
   /**
@@ -1157,6 +1169,16 @@ class NanoVM {
     if (fit.blocks) {
       mem.set(fit.blocks, X.vm_blocks_ptr());
       X.vm_blocks_remark?.(); // the reset cleared their code-page marks
+    }
+    // 1c. Page permissions: the snapshot's, never the previous run's (a run that
+    // unmapped pages the snapshot has mapped made the next restore fault). A
+    // snapshot without a table (format v2) restores with every page accessible.
+    if (X.vm_prot_restored) {
+      X.vm_prot_restored(0);
+      if (fit.prot) {
+        mem.set(fit.prot, X.vm_prot_ptr());
+        X.vm_prot_restored(fit.prot.length);
+      }
     }
 
     // 2. Restore VM struct; its RAM base is this instance's, not the writer's.

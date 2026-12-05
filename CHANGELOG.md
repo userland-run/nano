@@ -10,6 +10,15 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Fixed
+- `restoreAndRun()` starts every run from the snapshot's page permissions. A restore used to
+  keep the previous run's, so once a run unmapped or `mprotect`ed pages the snapshot has
+  mapped (a warm Node's GC does), the next restore died with SIGSEGV (exit 139). Found
+  through the website: the SDK's `provision()` and `NodeRuntime` ran once, then every
+  further run exited 139 with no output. `snapshot()` now carries the table (`prot`), and
+  `serializeSnapshot` writes it as format v3. A snapshot without a table (v2) restores with
+  every page accessible.
+
 ### Changed
 - The release asset `busybox-<v>-source.tar.gz` (BusyBox's GPL corresponding source) is
   reproducible: fixed entry order, modes, owners and mtimes (`SOURCE_DATE_EPOCH`), and gzip
