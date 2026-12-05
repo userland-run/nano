@@ -63,6 +63,7 @@ class NanoVM {
     this._scratchPtr = 0; // WASM linear memory scratch buffer for virtual server
     this._snapshotRequested = false; // set by sentinel detection in _processFsRequest
     this._runId = 0; // incremented on each run; checked in _runLoop for cancellation
+    this._liveRunId = 0; // the run id of the live _runLoop, 0 between runs
     this._boaWasm = null;             // boa.wasm source (URL/bytes) for the scripting layer
     this._boa = null;                 // lazily-loaded BoaRuntime (see scripting())
   }
@@ -778,9 +779,19 @@ class NanoVM {
     return this._execute(nodeElf, args, envVars, opts);
   }
 
-  /** Cancel the currently running execution loop. */
+  /**
+   * Cancel the currently running execution loop. Its servers stop with it: an
+   * injected connection in flight settles with what the server sent so far, and
+   * virtualServer.injectConnection() refuses new ones until the next run.
+   */
   cancelRun() {
     this._runId++;
+    this._liveRunId = 0;
+    // The cancelled run's servers are gone: a connection in flight ends with
+    // what the server sent so far (as a reset one would) instead of waiting
+    // forever, and virtual-server refuses new ones.
+    const pending = this._pendingConnections;
+    if (this._exports && pending) for (let i = pending.length; i-- > 0;) this._resolveConnection(this._exports, pending[i], pending, i);
     // A run parked on a bridged foreign-tier child (see _runBridgedExec): kill it
     // so the run loop wakes up and observes the cancellation.
     this._killBridged();
@@ -1440,10 +1451,23 @@ class NanoVM {
 
   /**
    * Core execution loop. Runs the VM until exit, fault, snapshot sentinel, or budget exhaustion.
+   * While it runs, `_liveRunId` names it: a guest server can only take
+   * injected connections then (virtual-server.mjs refuses them otherwise).
    * @param {number} maxSteps - Max instructions to execute
    * @returns {Promise<{exitCode: number, stdout: string, snapshotReady?: boolean}>}
    */
   async _runLoop(maxSteps) {
+    const run = this._runLoopBody(maxSteps); // claims its run id before its first await
+    const id = this._runId;
+    this._liveRunId = id;
+    try {
+      return await run;
+    } finally {
+      if (this._liveRunId === id) this._liveRunId = 0;
+    }
+  }
+
+  async _runLoopBody(maxSteps) {
     const BUDGET = 100_000;
     const maxIter = Math.ceil(maxSteps / BUDGET);
     let yieldCounter = 0;

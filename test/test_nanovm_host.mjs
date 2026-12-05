@@ -537,6 +537,28 @@ await test("busybox httpd (fork per connection) answers every connection, not ju
   }
 });
 
+await test("a stopped server: the connection in flight is settled, new ones are refused", async () => {
+  // cancelRun() ends the run, and with it the server; its listening socket used
+  // to stay in the socket table, so a later injection queued on it and its
+  // promise never settled (SDK startServer().stop(), then a request: a hang).
+  const run = vm.run("httpd -f -p 8081 -h /www", { maxSteps: 2_000_000_000 });
+  const req = "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  const within = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not settled in ${ms}ms`)), ms))]);
+  let up = false;
+  for (let i = 0; i < 100 && !up; i++) {
+    try { await within(vm.virtualServer.injectConnection(8081, req), 10_000); up = true; } catch (e) { if (!/no server on port/.test(e.message)) throw e; await new Promise((r) => setTimeout(r, 50)); }
+  }
+  assert(up, "server answered");
+  const inflight = vm.virtualServer.injectConnection(8081, req);
+  vm.cancelRun();
+  const r = await within(inflight, 5_000);
+  assert(r instanceof Uint8Array, "the connection in flight settles");
+  await run;
+  let err = null;
+  try { await within(vm.virtualServer.injectConnection(8081, req), 5_000); } catch (e) { err = e.message; }
+  assert(/no server on port 8081/.test(err ?? ""), `a new connection is refused (${err})`);
+});
+
 await test("virtual server: 40 sequential requests, a 64 KiB request, a full backlog", async () => {
   // test/vserver_echo.c answers each request with the number of bytes it read.
   const echoPath = join(here, "vserver_echo.elf");

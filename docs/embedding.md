@@ -80,7 +80,9 @@ The VFS is in memory. These methods are synchronous and safe while a program run
 - Terminal: `termInit(cols, rows)`, `setTty(true)` and `termSnapshot()` drive the built-in
   terminal grid. The [`<nano-terminal>`](https://github.com/userland-run/terminal) web
   component is built on these.
-- Steps: `maxSteps` bounds a run in guest instructions; `cancelRun()` stops one.
+- Steps: `maxSteps` bounds a run in guest instructions; `cancelRun()` stops one. A stopped
+  run's servers stop with it: an injected connection in flight settles with what the server
+  sent so far, and new ones are refused (`no server on port`).
 
 ## Other tiers
 

@@ -18,6 +18,11 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
   further run exited 139 with no output. `snapshot()` now carries the table (`prot`), and
   `serializeSnapshot` writes it as format v3. A snapshot without a table (v2) restores with
   every page accessible.
+- A cancelled run's servers stop with it. The listening socket used to outlive `cancelRun()`,
+  so a later `virtualServer.injectConnection()` queued on it and never settled (the SDK's
+  `startServer().stop()` followed by a request hung). An injection now fails at once while
+  no run is live (`no server on port`), and connections in flight at the cancel settle with
+  what the server sent so far.
 
 ### Changed
 - The release asset `busybox-<v>-source.tar.gz` (BusyBox's GPL corresponding source) is

@@ -40,6 +40,11 @@ export class VirtualServer {
     if (!vm._scratchPtr) {
       throw new Error("Scratch buffer not allocated");
     }
+    // No live run (it ended or was cancelled): nothing will accept the
+    // connection, so it's refused like one to a port nobody listens on.
+    if (!vm._liveRunId) {
+      throw new Error(`inject_connection failed: -1 (no server on port ${port}?)`);
+    }
 
     // Inject with the first chunk only — it must fit the 32 KB scratch buffer
     // and the socket's 16 KB receive ring (a bigger request used to be copied
