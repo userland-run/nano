@@ -10,6 +10,8 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+## [1.0.0-rc.5] - 2026-12-06
+
 ### Fixed
 - `restoreAndRun()` starts every run from the snapshot's page permissions. A restore used to
   keep the previous run's, so once a run unmapped or `mprotect`ed pages the snapshot has
