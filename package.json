@@ -41,6 +41,7 @@
       "default": "./runners/riscv/host/vm-layout.generated.mjs"
     },
     "./wasm/nano.wasm": "./wasm/nano.wasm",
+    "./wasm/nano.busybox.wasm": "./wasm/nano.busybox.wasm",
     "./wasm/boa.wasm": "./wasm/boa.wasm",
     "./wasm/nano-syscalls.json": "./wasm/nano-syscalls.json",
     "./package.json": "./package.json"
@@ -56,6 +57,7 @@
     "runners/wasm/src/",
     "runners/boa/host/",
     "wasm/nano.wasm",
+    "wasm/nano.busybox.wasm",
     "wasm/boa.wasm",
     "wasm/nano-syscalls.json",
     "types/",

@@ -10,6 +10,12 @@ Release notes are generated from this file: `node tools/version.mjs notes <versi
 
 ## [Unreleased]
 
+### Added
+- The npm package ships `wasm/nano.busybox.wasm` (the runtime with BusyBox built in) next to
+  `wasm/nano.wasm` and `wasm/boa.wasm`, so the whole core comes from one package version. Once
+  a version is on npm, a page can load the core from jsDelivr instead of hosting copies
+  ([docs/embedding.md](docs/embedding.md#loading-the-core-from-a-cdn)).
+
 ## [1.0.0-rc.5] - 2026-12-06
 
 ### Fixed

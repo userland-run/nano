@@ -14,7 +14,8 @@
 //      with the expected exports; NanoVM boots the packaged nano.wasm.
 //   5. the same entry points bundled by esbuild (as tsup and Vite's dev
 //      pre-bundling do): every export is defined, NanoVM boots.
-// Needs `npm ci` (typescript, publint, attw, esbuild) and wasm/nano.wasm + wasm/boa.wasm.
+// Needs `npm ci` (typescript, publint, attw, esbuild) and wasm/nano.wasm +
+// wasm/nano.busybox.wasm + wasm/boa.wasm.
 
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, statSync, writeFileSync, copyFileSync, readFileSync } from "node:fs";
@@ -32,7 +33,7 @@ const step = (name, fn) => {
   catch (e) { failed++; console.log(`  FAIL: ${name}${e.status != null ? ` (exit ${e.status})` : `: ${e.message}`}`); }
 };
 
-for (const f of ["wasm/nano.wasm", "wasm/boa.wasm"]) {
+for (const f of ["wasm/nano.wasm", "wasm/nano.busybox.wasm", "wasm/boa.wasm"]) {
   try { statSync(join(root, f)); } catch { console.error(`check-package: ${f} missing (build it first)`); process.exit(1); }
 }
 
@@ -58,7 +59,7 @@ step("publint --strict", () => run(bin("publint"), ["--strict", "--pack", "npm"]
 
 // 3. attw
 step("attw (types resolve for every entry point, esm-only)", () =>
-  run(bin("attw"), [tgz, "--profile", "esm-only", "--exclude-entrypoints", "./wasm/nano.wasm", "./wasm/boa.wasm", "./wasm/nano-syscalls.json", "./package.json"]));
+  run(bin("attw"), [tgz, "--profile", "esm-only", "--exclude-entrypoints", "./wasm/nano.wasm", "./wasm/nano.busybox.wasm", "./wasm/boa.wasm", "./wasm/nano-syscalls.json", "./package.json"]));
 
 // 4. install into a consumer project
 const app = join(work, "app");
@@ -77,7 +78,7 @@ const WANT = {
   "@userland-run/nano/boa": ["BoaRuntime", "ScriptError", "registerBoaScripting", "default"],
   "@userland-run/nano/layout": ["VM", "VM_ABI_VERSION", "VM_STRUCT_SIZE", "MAX_FDS", "CWD_SIZE", "FD_ENTRY", "FS_REQUEST"],
 };
-step("every entry point imports under Node; NanoVM boots the packaged wasm", () => {
+step("every entry point imports under Node; NanoVM boots the packaged wasms", () => {
   writeFileSync(join(app, "smoke.mjs"), `
     import { readFileSync } from "node:fs";
     import { fileURLToPath } from "node:url";
@@ -107,6 +108,11 @@ step("every entry point imports under Node; NanoVM boots the packaged wasm", () 
     if (fr.exitCode !== 0 || !fr.stdout.includes("group/session checks child exit: 0")) throw new Error("forking guest: " + JSON.stringify(fr).slice(0, 300));
     if (warned.length) throw new Error("forking guest warned: " + warned.join("; "));
     vm.destroy();
+    // The core a page loads from the CDN: the runtime with BusyBox embedded.
+    const core = await NanoVM.create({ ramMB: 256, wasm: readFileSync(fileURLToPath(import.meta.resolve("@userland-run/nano/wasm/nano.busybox.wasm"))) });
+    const er = await core.run("echo core-ok");
+    if (er.exitCode !== 0 || er.stdout !== "core-ok\\n") throw new Error("nano.busybox.wasm: " + JSON.stringify(er).slice(0, 300));
+    core.destroy();
     // Real workloads from the installed files: catches a module, worker entry,
     // fixture or vendored bundle the "files" list forgot.
     const { Kernel, registerBuiltinServices } = await import("@userland-run/nano/kernel");

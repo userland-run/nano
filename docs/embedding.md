@@ -10,7 +10,7 @@ you install them into the VFS yourself.
 | Piece | Where it comes from |
 |---|---|
 | the host (JS) | the npm package `@userland-run/nano` (each release attaches the tarball) |
-| the emulator | `wasm/nano.wasm` in the package (the bare emulator), or the release asset `nano.busybox.wasm`, which has BusyBox built in |
+| the emulator | `wasm/nano.wasm` in the package (the bare emulator), or `wasm/nano.busybox.wasm`, which has BusyBox built in (also a release asset) |
 | a guest userland | BusyBox: built into `nano.busybox.wasm`, or add the ELF yourself |
 | in a browser | a cross-origin-isolated page (COOP/COEP headers): [browser-support.md](browser-support.md) |
 
@@ -20,8 +20,9 @@ npm install https://github.com/userland-run/nano/releases/download/v0.4.0/userla
 
 ## The smallest program
 
-With `nano.busybox.wasm` (from the [release](https://github.com/userland-run/nano/releases)),
-the guest has a shell and the BusyBox applets right away:
+With `nano.busybox.wasm` (in the package, and attached to each
+[release](https://github.com/userland-run/nano/releases)), the guest has a shell and the BusyBox
+applets right away:
 
 ```js
 import { readFileSync } from "node:fs";
@@ -130,6 +131,28 @@ true })` to turn it off, or `setNetwork({ corsProxyUrl })` to route through an o
 it into bytes you can store, and `deserializeSnapshot(bytes)` reads them back for
 `restoreAndRun`. Snapshots record the ABI and build that wrote them, and are refused by an
 incompatible `nano.wasm` (see [stability.md](stability.md)).
+
+## Loading the core from a CDN
+
+The package's wasm files (`wasm/nano.wasm`, `wasm/nano.busybox.wasm`, `wasm/boa.wasm`) are the
+core every page needs; programs beyond BusyBox come from the catalog, fetched when a page asks for
+them. A page doesn't have to host copies of the core: once a version is on npm, jsDelivr serves
+it immutably, with `Access-Control-Allow-Origin: *` and `Cross-Origin-Resource-Policy:
+cross-origin`, so a cross-origin-isolated page (COEP `require-corp`) can load it:
+
+```js
+import { NanoVM } from "@userland-run/nano";
+import pkg from "@userland-run/nano/package.json" with { type: "json" };
+
+// The wasm must come from the same release as the host (see Versions).
+const core = `https://cdn.jsdelivr.net/npm/@userland-run/nano@${pkg.version}/wasm/`;
+const vm = await NanoVM.create({ wasm: core + "nano.busybox.wasm" });
+```
+
+Pin the exact version, never a range or `latest`: the host refuses a wasm with another ABI.
+Each release's `SHA256SUMS` lists the same files (`nano.min.wasm` is the package's
+`wasm/nano.wasm`). The JavaScript, and `vm-worker.mjs` in particular, stays in your bundle:
+browsers start Workers only from the page's own origin.
 
 ## Versions
 

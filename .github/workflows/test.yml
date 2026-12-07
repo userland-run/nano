@@ -79,10 +79,15 @@ jobs:
           workspaces: |
             . -> target
             runners/boa/crate -> target
+      # nano.busybox.wasm embeds the real BusyBox image (`make build-busybox`
+      # refuses an LFS pointer).
+      - name: Pull the BusyBox guest image
+        run: git lfs pull --include="runners/riscv/images/busybox"
       # nano.wasm = bare emulator + trace (what the suite runs); nano.min/.trace
-      # are the release pair the trace-feature gate compares; boa.wasm = scripting.
+      # are the release pair the trace-feature gate compares; boa.wasm = scripting;
+      # nano.busybox.wasm = the core with BusyBox embedded (in the npm package).
       - name: Build the runtime wasms
-        run: make build-min build-minimal build-trace build-boa
+        run: make build-min build-minimal build-trace build-boa build-busybox
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wasm
@@ -90,6 +95,7 @@ jobs:
             wasm/nano.wasm
             wasm/nano.min.wasm
             wasm/nano.trace.wasm
+            wasm/nano.busybox.wasm
             wasm/boa.wasm
           if-no-files-found: error
           retention-days: 7
