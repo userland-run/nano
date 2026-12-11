@@ -1,7 +1,8 @@
 name: bench
 
 # Weekly (and on dispatch): the cross-runner workload benchmarks, bench/*.js on
-# the host's Node.js vs the RISC-V Node.js inside NanoVM (bench/run.mjs), on the
+# the host's Node.js vs the RISC-V Node.js inside NanoVM (bench/run.mjs), and the
+# syscall / fork / interpreter microbenchmarks (bench/sys/run.mjs), on the
 # release runtime. The results are uploaded. Once bench/baseline.json exists
 # (recorded from this job's artifact on the same runner type), a benchmark
 # that runs more than 35% slower than the baseline (guest MIPS; else the
@@ -26,8 +27,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the release runtime
         run: make build-min
-      - name: Pull the RISC-V Node.js image
-        run: git lfs pull --include="runners/riscv/images/node"
+      - name: Pull the RISC-V Node.js and BusyBox images
+        run: git lfs pull --include="runners/riscv/images/node,runners/riscv/images/busybox"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -38,10 +39,23 @@ jobs:
           args=(--json bench-results.json --timeout 600)
           if [ -f bench/baseline.json ]; then args+=(--compare bench/baseline.json); fi
           node bench/run.mjs "${args[@]}"
+      # Syscall, fork and interpreter microbenchmarks on the shipped host
+      # (bench/sys/run.mjs): best of 3; compared once bench/sys/baseline.json
+      # exists (recorded from this job's artifact, like bench/baseline.json).
+      - name: Microbenchmarks (shipped host)
+        if: always()
+        env:
+          NANOVM_WASM: wasm/nano.min.wasm
+        run: |
+          args=(--repeat 3 --json bench-sys-results.json)
+          if [ -f bench/sys/baseline.json ]; then args+=(--compare bench/sys/baseline.json); fi
+          node bench/sys/run.mjs "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: bench-results
-          path: bench-results.json
+          path: |
+            bench-results.json
+            bench-sys-results.json
           if-no-files-found: warn
           retention-days: 90
