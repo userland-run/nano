@@ -79,6 +79,7 @@ export class VirtualServer {
       // wake so the next _parkServer() returns immediately.
       vm._serverWakePending = true;
       if (vm._serverWake) vm._serverWake();
+      vm._wake?.();
     });
   }
 }

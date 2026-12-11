@@ -226,18 +226,11 @@ class ParallelMethods {
   _applySliceOutput(res) {
     for (const [fd, bytes] of res.out ?? []) {
       if (this._onStdoutBytes) this._onStdoutBytes(fd, bytes);
-      const text = new TextDecoder().decode(bytes);
+      const text = (this._textDecoder ??= new TextDecoder()).decode(bytes);
       this._stdout += text;
       if (this._onStdout) this._onStdout(text);
     }
     if (res.ledger?.length && SC_LEDGER) for (const nr of res.ledger) SC_LEDGER(nr);
-  }
-
-  /** Idle with every process parked: until a Worker slice finishes, or 1 ms (timers, host events). */
-  _idleWait() {
-    const busy = (this._procs || []).map((q) => q.inflight).filter(Boolean);
-    const tick = new Promise((r) => setTimeout(r, 1));
-    return busy.length ? Promise.race([tick, ...busy]) : tick;
   }
 
   /** Wait until no forked process has a slice in flight (before writing into another process's memory). */

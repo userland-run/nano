@@ -143,6 +143,7 @@ class Inotify {
     if (last && last.length === ev.length && last.every((b, i) => b === ev[i])) return;
     p.chunks.push(ev);
     p.avail += ev.length;
+    this._wake?.(); // a guest blocked reading the instance
   }
 
   /** Read whole events from instance `id` into guest `dstPhys` (count bytes). */

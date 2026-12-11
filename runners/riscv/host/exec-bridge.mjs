@@ -178,6 +178,7 @@ class ExecBridgeMethods {
       const p = this._pipeGet(fe.host_fd);
       p.chunks.push(bytes.slice());
       p.avail += bytes.length;
+      this._wake(); // a guest reader of this pipe may be blocked
     } else if (fe.fd_type === FD_TYPE_FILE) {
       const desc = this._desc(fe);
       if (!desc || this._isDevNull(desc.node)) return;

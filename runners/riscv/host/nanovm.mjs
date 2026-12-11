@@ -17,7 +17,7 @@ import { randomFill } from "./random.mjs";
 import { checkElf, elfInterp, elfIsDyn } from "./elf-check.mjs";
 import { VM, FD_ENTRY, FS_REQUEST, VM_ABI_VERSION } from "./vm-layout.generated.mjs";
 import { Kernel, ERRNO } from "../../../kernel/index.mjs";
-import { VM_STRUCT_SIZE, FD_TYPE_STDIN, FD_TYPE_STDOUT, FD_TYPE_STDERR, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, SC_LEDGER, nanoWasmVersion, checkAbi, vmStatus, SIGNAL_NUMBERS, isGuestFault, CONN_CHUNK, STATUS_OK, STATUS_FAULT, STATUS_FS_PENDING, STATUS_EPOLL_BLOCKED, STATUS_RUNNING, SYS_OPENAT, SYS_READ, SYS_PREAD64, SYS_NEWFSTATAT, SYS_STATX, REG } from "./vm-constants.mjs";
+import { VM_STRUCT_SIZE, FD_TYPE_STDIN, FD_TYPE_STDOUT, FD_TYPE_STDERR, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, SC_LEDGER, nanoWasmVersion, checkAbi, vmStatus, SIGNAL_NUMBERS, isGuestFault, CONN_CHUNK, STATUS_OK, STATUS_FAULT, STATUS_FS_PENDING, STATUS_EPOLL_BLOCKED, STATUS_RUNNING, SYS_OPENAT, SYS_READ, SYS_PREAD64, SYS_NEWFSTATAT, SYS_STATX, REG, SERVER_IDLE_HEARTBEAT_MS } from "./vm-constants.mjs";
 import { fsDispatch } from "./fs-dispatch.mjs";
 import { processMethods } from "./processes.mjs";
 import { guestIoMethods } from "./guest-io.mjs";
@@ -30,6 +30,9 @@ import { inotifyMethods } from "./inotify.mjs";
 import { MountedFs } from "./mounted-fs.mjs";
 import { VirtualServer } from "./virtual-server.mjs";
 import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
+
+/** How often a busy run loop lets the host's event loop run (ms of guest work). */
+const YIELD_EVERY_MS = 8;
 
 // ============================================================
 // NanoVM class
@@ -175,6 +178,12 @@ class NanoVM {
     this._cur = this._rootProc;
     this._rr = 0;
     this._idleParks = 0;
+    // Run-loop pacing (see _maybeYield / _idleSleep): when the loop last let the
+    // host's event loop run, and the resolver of an idle sleep that a host event
+    // (_wake) ends early.
+    this._lastYield = 0;
+    this._wakeFn = null;
+    this._wakePending = false;
 
     const X = this._exports;
     const RAM_SIZE = ramMB * 1024 * 1024;
@@ -829,6 +838,7 @@ class NanoVM {
     this._stdinEof = false; // new input cancels a prior EOF
     if (this._stdinWake) this._stdinWake(); // wake a run loop parked on idle stdin
     if (this._serverWake) this._serverWake(); // …or one parked on an idle server
+    this._wake(); // …or one sleeping with every process blocked
   }
 
   /**
@@ -864,6 +874,7 @@ class NanoVM {
     this._stdinEof = true;
     if (this._exports) this._ttyEof();
     if (this._stdinWake) this._stdinWake(); // wake a run loop parked on idle stdin
+    this._wake();
   }
 
   /** Total bytes currently queued on stdin. */
@@ -1004,7 +1015,7 @@ class NanoVM {
     // Raw-byte tap: lets a terminal/vte consumer receive undecoded bytes
     // (escape sequences, partial UTF-8) before any lossy string decode.
     if (this._onStdoutBytes) this._onStdoutBytes(fd, bytes);
-    const text = new TextDecoder().decode(bytes);
+    const text = (this._textDecoder ??= new TextDecoder()).decode(bytes);
     this._stdout += text;
     if (this._onStdout) this._onStdout(text);
   }
@@ -1470,11 +1481,11 @@ class NanoVM {
   async _runLoopBody(maxSteps) {
     const BUDGET = 100_000;
     const maxIter = Math.ceil(maxSteps / BUDGET);
-    let yieldCounter = 0;
-    let stepCounter = 0;
     let serverMode = false;
+    let listenFrom = 0; // stdout already checked for a server's "listening" banner
     this._snapshotRequested = false;
-    this._lastYieldPc = null; // adaptive-yield progress tracker (see _adaptiveYield)
+    this._idleParks = 0;
+    this._idleTick = Infinity;
     this._serverMode = false; // set once a guest server is listening (see get serving)
     this._servingPort = null;
     if (this._kernel && this._process) this._kernel.ports.closeAllFor(this._process.pid);
@@ -1527,7 +1538,6 @@ class NanoVM {
         fdv.setInt32(this._vmPtr + VM.status, STATUS_FAULT, true);
       }
 
-      stepCounter++;
       const status = vmStatus(X, this._vmPtr);
 
       if (status === STATUS_FAULT && this._cur !== this._rootProc && !this._forkStack.length) {
@@ -1606,17 +1616,22 @@ class NanoVM {
           iter--;
           continue;
         }
-        // A request the host parked (blocking pipe op, wait4): give the other
-        // processes their turn; when every one of them is parked, sleep a moment.
-        if (this._parked) {
+        // A request that can't complete yet: one the host parked (blocking pipe
+        // op, wait4, ppoll), a guest sleep / timerfd wait, or — with other
+        // processes to run — a read of the idle terminal. Give the other
+        // processes their turn; when every one of them is blocked in a row (no
+        // process ran guest code or completed a request since), only the host
+        // can unblock them: sleep until a host event (_wake), a Worker slice
+        // finishing, or the shortest retry tick any of them needs (timers and
+        // timeouts 1 ms; the terminal 50 ms, as _parkStdin).
+        const stdinWait = this._blockedOnStdin && this._procs.length > 1;
+        if (this._parked || this._blockedOnTimer || stdinWait) {
+          this._idleTick = Math.min(this._idleTick, this._parked || this._blockedOnTimer ? 1 : 50);
           this._parked = false;
+          this._blockedOnTimer = false;
+          this._blockedOnStdin = false;
           iter--;
-          if (++this._idleParks >= this._procs.length) {
-            this._idleParks = 0;
-            // With Workers running, a finished slice may be what unblocks us:
-            // wake on it instead of a fixed millisecond.
-            await (this._parallelOn() ? this._idleWait() : new Promise((r) => setTimeout(r, 1)));
-          }
+          if (++this._idleParks >= this._procs.length) await this._idleRound();
           continue;
         }
         this._idleParks = 0;
@@ -1644,20 +1659,16 @@ class NanoVM {
             // Other processes keep running meanwhile (one may be feeding its
             // stdin); this one sits out until the program exits.
             const bp = this._cur;
-            bp.bridged = run.then((code) => { bp.bridgedCode = code; });
+            bp.bridged = run.then((code) => { bp.bridgedCode = code; this._wake(); });
           } else {
             this._exitGuest(await run);
           }
         }
         iter--; // FS operations don't consume execution budget
         if (this._blockedOnStdin) {
-          // Idle interactive prompt: sleep until keystrokes arrive (or a short
-          // fallback) instead of busy-polling the tty ~50k times/sec.
+          // Idle interactive prompt (the only process): sleep until keystrokes
+          // arrive (or a short fallback) instead of busy-polling the tty.
           await this._parkStdin();
-        } else if (this._blockedOnTimer) {
-          // A guest sleep / timerfd wait: yield to the host for a tick.
-          this._blockedOnTimer = false;
-          await (this._parallelOn() && this._procs.length > 1 ? this._idleWait() : new Promise((r) => setTimeout(r, 1)));
         } else if (this._blockedOnSocket) {
           // A blocking socket read with nothing buffered yet: wait for an
           // injected connection's next request bytes (or a short fallback).
@@ -1668,8 +1679,10 @@ class NanoVM {
           // stream pump delivers data / EOF (or a short fallback), mirroring
           // the stdin park above. The pending read is then re-attempted.
           await this._parkNet();
-        } else if (++yieldCounter % 200 === 0) {
-          await new Promise(r => setTimeout(r, 0));
+        } else {
+          // A steady stream of syscalls: let the host's event loop in now and then.
+          const y = this._maybeYield();
+          if (y) await y;
         }
         continue;
       }
@@ -1688,7 +1701,15 @@ class NanoVM {
         // timeout in ms (-1 = infinite); fall back to the idle heartbeat on older
         // wasm without the export.
         const timeoutMs = X.vm_epoll_timeout_ms ? X.vm_epoll_timeout_ms() : -1;
-        await this._parkServer(timeoutMs);
+        if (this._procs.length > 1) {
+          // Other processes may be runnable (one may write the pipe this epoll
+          // waits on): a blocked process like any other. It re-polls on its next
+          // turn (EINTR below; libuv retries with its remaining timeout).
+          this._idleTick = Math.min(this._idleTick, timeoutMs < 0 ? SERVER_IDLE_HEARTBEAT_MS : Math.max(1, timeoutMs));
+          if (++this._idleParks >= this._procs.length) await this._idleRound();
+        } else {
+          await this._parkServer(timeoutMs);
+        }
         this._pollConnections();
         const dv = new DataView(this._memory.buffer);
         dv.setBigInt64(this._vmPtr + REG(10), BigInt(-ERRNO.EINTR), true); // a0
@@ -1701,7 +1722,12 @@ class NanoVM {
         return { exitCode: -1, stdout: this._stdout };
       }
 
-      if (!serverMode && /listening/i.test(this._stdout)) {
+      // Guest code ran: progress, so blocked processes aren't all stuck.
+      this._idleParks = 0;
+
+      // Only the output since the last look (a run's stdout can be megabytes).
+      if (!serverMode && this._stdout.length > listenFrom &&
+          /listening/i.test(this._stdout.slice(Math.max(0, listenFrom - 9)))) {
         serverMode = true;
         this._serverMode = true;
         // Best-effort: pull the port from the server's banner ("listening on
@@ -1715,25 +1741,41 @@ class NanoVM {
           this._registerVmPort(this._servingPort);
         }
       }
+      listenFrom = this._stdout.length;
       if (serverMode) iter--;
 
       this._pollConnections();
 
-      if (stepCounter % 5 === 0) {
-        await this._adaptiveYield(X);
-      }
+      const y = this._maybeYield();
+      if (y) await y;
     }
 
     return { exitCode: -1, stdout: this._stdout };
   }
 
   /**
-   * Macrotask yield via MessageChannel. Unlike `setTimeout(0)` — which Chrome
-   * clamps to ~1s in background/hidden tabs — `postMessage` is NOT throttled, so
-   * an actively-running guest (cold-starting Node, serving HTTP) keeps full
-   * interpreter speed even when the tab isn't focused. Used by {@link _adaptiveYield}.
+   * Let the host's event loop run (timers, I/O, input, rendering) once about
+   * YIELD_EVERY_MS of guest work has passed since the last time; null when it
+   * isn't due, so the hot path awaits nothing. A guest that is busy is never
+   * slowed down by a timer: a blocked one sleeps through _idleSleep instead.
+   * @returns {Promise<void>|null}
+   */
+  _maybeYield() {
+    const now = performance.now();
+    if (now - this._lastYield < YIELD_EVERY_MS) return null;
+    this._lastYield = now;
+    return this._fastYield();
+  }
+
+  /**
+   * A macrotask yield that doesn't sleep. `setTimeout(0)` waits about 1 ms in
+   * Node and 4 ms when nested in a browser (about 1 s in a hidden tab), which
+   * at one per slice halves a busy guest's speed. Node: setImmediate. Browser:
+   * MessageChannel, whose `postMessage` isn't throttled, so an actively running
+   * guest keeps full speed even when the tab isn't focused.
    */
   _fastYield() {
+    if (typeof setImmediate === "function") return new Promise((resolve) => setImmediate(resolve));
     if (!this._yieldChannel) {
       this._yieldQueue = [];
       this._yieldChannel = new MessageChannel();
@@ -1749,17 +1791,40 @@ class NanoVM {
   }
 
   /**
-   * Yield to the host event loop, fast or slow depending on whether the guest is
-   * making progress. While it executes (PC advancing) or a connection is pending,
-   * use the unthrottled MessageChannel yield; when idle (e.g. an interactive
-   * shell parked on an empty stdin read — same PC, no pending work), fall back to
-   * `setTimeout(0)` so a quiet terminal doesn't busy-spin the CPU.
+   * Every process was blocked in a row: sleep for the shortest retry tick one
+   * of them asked for (this round's `_idleTick`), unless a host event ends it.
    */
-  _adaptiveYield(X) {
-    const pc = X.debug_pc ? X.debug_pc(this._vmPtr) : null;
-    const active = pc === null || pc !== this._lastYieldPc || this._pendingConnections.length > 0;
-    this._lastYieldPc = pc;
-    return active ? this._fastYield() : new Promise((r) => setTimeout(r, 0));
+  _idleRound() {
+    const ms = this._idleTick;
+    this._idleParks = 0;
+    this._idleTick = Infinity;
+    return this._idleSleep(ms === Infinity ? 1 : ms);
+  }
+
+  /**
+   * Sleep while no guest process can run: until `ms` passes, a host event that
+   * may unblock one (_wake: terminal input, an injected connection, data from
+   * a bridged program into a pipe, an inotify event), or a Worker slice
+   * finishing (its process may have written what another one waits for).
+   */
+  _idleSleep(ms) {
+    if (this._wakePending || this._pendingConnections.length > 0) {
+      this._wakePending = false;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let timer = 0;
+      const done = () => { if (this._wakeFn === done) this._wakeFn = null; clearTimeout(timer); resolve(); };
+      timer = setTimeout(done, ms);
+      this._wakeFn = done;
+      for (const q of this._procs || []) if (q.inflight) q.inflight.then(done);
+    });
+  }
+
+  /** A host event that may unblock a guest process: end an idle sleep now (or the next one). */
+  _wake() {
+    if (this._wakeFn) this._wakeFn();
+    else this._wakePending = true;
   }
 
   _pollConnections() {
