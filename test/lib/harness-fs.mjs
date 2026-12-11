@@ -56,16 +56,18 @@ export function createHarnessFs({ X, memory, vmPtr, memfs, layout, readStdin = (
     return {
       fd_type: dv.getInt32(o + FD_ENTRY.fd_type, true),
       host_fd: dv.getInt32(o + FD_ENTRY.host_fd, true),
-      offset: Number(dv.getBigInt64(o + FD_ENTRY.offset, true)),
+      dev: dv.getInt32(o + FD_ENTRY.dev, true),
       flags: dv.getInt32(o + FD_ENTRY.flags, true),
     };
   }
 
-  function fdWrite(dv, gfd, fd_type, host_fd, offset, flags) {
+  // dev: FdEntry.dev (FD_DEV_*); this harness answers device I/O itself, so 0.
+  function fdWrite(dv, gfd, fd_type, host_fd, dev, flags) {
     const o = vmPtr + FD_TABLE_OFF + gfd * FD_ENTRY.size;
     dv.setInt32(o + FD_ENTRY.fd_type, fd_type, true);
     dv.setInt32(o + FD_ENTRY.host_fd, host_fd, true);
-    dv.setBigInt64(o + FD_ENTRY.offset, BigInt(offset), true);
+    dv.setInt32(o + FD_ENTRY.dev, dev, true);
+    dv.setInt32(o + FD_ENTRY.dev + 4, 0, true); // reserved
     dv.setInt32(o + FD_ENTRY.flags, flags, true);
     dv.setInt32(o + FD_ENTRY.fd_flags, (flags & 0x80000) ? 1 : 0, true); // FD_CLOEXEC from O_CLOEXEC
   }

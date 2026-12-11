@@ -185,6 +185,11 @@ export const SYS_RT_SIGTIMEDWAIT = 137;
 export const VM_PID_OFF     = VM.pid; // Vm.pid (i32), Vm.ppid right after
 export const SYS_CLOCK_NANOSLEEP = 115;
 export const FD_TYPE_TIMERFD = 11;
+// FdEntry.dev (types.rs): a FILE fd on a device whose reads and writes the
+// emulator answers without a request (0 = forward them, as for any file).
+export const FD_DEV_NULL = 1;
+export const FD_DEV_ZERO = 2;
+export const FD_DEV_RANDOM = 3;
 export const O_NONBLOCK = 0x800;
 export const SYS_WRITE      = 64;
 export const SYS_PPOLL      = 73;

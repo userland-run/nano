@@ -74,7 +74,7 @@ export const FD_ENTRY = Object.freeze({
   size: 24,
   fd_type: 0,
   host_fd: 4,
-  offset: 8,
+  dev: 8,
   flags: 16,
   fd_flags: 20,
 });

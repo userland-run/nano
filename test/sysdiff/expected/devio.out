@@ -1,0 +1,39 @@
+open /dev/null, /dev/zero, /dev/urandom: yes
+read /dev/null: 0
+write /dev/null: 5
+read /dev/zero: 100
+read /dev/zero — zeros, nothing past them: yes
+write /dev/zero: 256
+read /dev/urandom: 64
+read /dev/urandom — not all zero: yes
+read 0 bytes from /dev/zero: 0
+pread /dev/zero at 1000000: 32
+pread /dev/zero — zeros: yes
+pread /dev/null: 0
+pwrite /dev/null at 7: 32
+pread /dev/zero at -1: -EINVAL
+pwrite /dev/null at -1: -EINVAL
+readv /dev/zero (8 + 0 + 24): 32
+readv /dev/zero — the buffers zeroed, the gap kept: yes
+readv /dev/null: 0
+writev /dev/null: 32
+writev /dev/zero: 32
+preadv /dev/zero at 4096: 32
+preadv /dev/zero — zeros: yes
+pwritev /dev/null at 4096: 32
+preadv /dev/zero at -1: -EINVAL
+read /dev/null opened write-only: -EBADF
+readv /dev/null opened write-only: -EBADF
+pread /dev/null opened write-only: -EBADF
+write /dev/zero opened read-only: -EBADF
+writev /dev/zero opened read-only: -EBADF
+pwrite /dev/zero opened read-only: -EBADF
+write /dev/urandom opened read-only: -EBADF
+write /dev/null opened write-only: 8
+read /dev/zero opened read-only: 8
+read /dev/zero into a read-only page: -EFAULT
+read /dev/zero into unmapped memory: -EFAULT
+read a dup of /dev/zero: 16
+read a dup of /dev/zero — zeros: yes
+a forked child reads /dev/zero and writes /dev/null (exit status): 0
+read a closed dup: -EBADF

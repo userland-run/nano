@@ -7,9 +7,9 @@
 // Mixed into NanoVM.prototype by nanovm.mjs, so `this` is the VM.
 
 import { randomFill } from "./random.mjs";
-import { VM } from "./vm-layout.generated.mjs";
+import { VM, FD_ENTRY } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_CLOEXEC, O_CLOEXEC, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, CWD_SIZE } from "./vm-constants.mjs";
+import { FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_CLOEXEC, O_CLOEXEC, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, CWD_SIZE, FD_DEV_NULL, FD_DEV_ZERO, FD_DEV_RANDOM } from "./vm-constants.mjs";
 
 /** One decoder for guest strings (a TextDecoder per call cost more than the decode). */
 const UTF8 = new TextDecoder();
@@ -55,21 +55,26 @@ class GuestIoMethods {
   _fdRead(dv, gfd) {
     const o = this._vmPtr + FD_TABLE_OFF + gfd * FD_ENTRY_SIZE;
     return {
-      fd_type:  dv.getInt32(o, true),
-      host_fd:  dv.getInt32(o + 4, true),
-      offset:   Number(dv.getBigInt64(o + 8, true)),
-      flags:    dv.getInt32(o + 16, true),
-      fd_flags: dv.getInt32(o + 20, true),
+      fd_type:  dv.getInt32(o + FD_ENTRY.fd_type, true),
+      host_fd:  dv.getInt32(o + FD_ENTRY.host_fd, true),
+      dev:      dv.getInt32(o + FD_ENTRY.dev, true),
+      flags:    dv.getInt32(o + FD_ENTRY.flags, true),
+      fd_flags: dv.getInt32(o + FD_ENTRY.fd_flags, true),
     };
   }
 
-  _fdWrite(dv, gfd, fd_type, host_fd, offset, flags) {
+  /**
+   * Write fd entry `gfd`. `dev` (FD_DEV_*, _devCode) marks a FILE fd on a
+   * device the emulator reads and writes itself; 0 forwards them here.
+   */
+  _fdWrite(dv, gfd, fd_type, host_fd, dev, flags) {
     const o = this._vmPtr + FD_TABLE_OFF + gfd * FD_ENTRY_SIZE;
-    dv.setInt32(o, fd_type, true);
-    dv.setInt32(o + 4, host_fd, true);
-    dv.setBigInt64(o + 8, BigInt(offset), true);
-    dv.setInt32(o + 16, flags, true);
-    dv.setInt32(o + 20, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, true);
+    dv.setInt32(o + FD_ENTRY.fd_type, fd_type, true);
+    dv.setInt32(o + FD_ENTRY.host_fd, host_fd, true);
+    dv.setInt32(o + FD_ENTRY.dev, dev, true);
+    dv.setInt32(o + FD_ENTRY.dev + 4, 0, true); // reserved
+    dv.setInt32(o + FD_ENTRY.flags, flags, true);
+    dv.setInt32(o + FD_ENTRY.fd_flags, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, true);
     // Keep vm.fd_hwm above every used fd (0 = a build that doesn't keep it).
     if (fd_type !== FD_TYPE_NONE) {
       const h = this._vmPtr + VM.fd_hwm;
@@ -140,6 +145,18 @@ class GuestIoMethods {
   _isDevNull(node) {
     return !!node && node.name === "null" && !!node.parent && node.parent.name === "dev" &&
       node.parent.parent === this._memfs.root;
+  }
+
+  /**
+   * FdEntry.dev for a file opened on `node`: the device the emulator then
+   * reads and writes itself (/dev/null, /dev/zero, /dev/(u)random), else 0.
+   * This dispatcher answers those devices too, for a build without it.
+   */
+  _devCode(node) {
+    if (!node || !node.parent || node.parent.name !== "dev") return 0;
+    if (this._isDevNull(node)) return FD_DEV_NULL;
+    if (this._isDevZero(node)) return FD_DEV_ZERO;
+    return this._isDevRandom(node) ? FD_DEV_RANDOM : 0;
   }
 
   /** Read a NUL-terminated C string from guest address `gptr`. */

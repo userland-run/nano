@@ -95,7 +95,7 @@ The `Vm` struct is `#[repr(C)]` with compile-time size assertion. Key regions:
 |--------|------|-------|
 | 0 | 560 | CPU state: `x[32]`, `pc`, `f[32]`, `fcsr`, status, exit_code, budget, fault info |
 | 560 | 32 | brk_start, brk_current, pid, ppid, stack_limit |
-| 592 | 24576 | fd_table[1024] (24 bytes each: fd_type, host_fd, offset, flags, fd_flags) |
+| 592 | 24576 | fd_table[1024] (24 bytes each: fd_type, host_fd, dev, flags, fd_flags; `dev` marks a FILE fd on /dev/null, /dev/zero or /dev/(u)random, read and written without the host) |
 | 25168 | 40 | FsRequest (syscall_nr, fd, args, buf); paths are at `vm_fs_path_ptr()` |
 | 25208 | 24 | FsResponse |
 | 25232 | 8 | mmap_next_addr |

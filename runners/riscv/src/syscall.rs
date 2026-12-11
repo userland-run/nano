@@ -2541,6 +2541,39 @@ unsafe fn fd_type_of(vm: &Vm, fd: i32) -> i32 {
 /// Hand a whole iovec array to the host in ONE FS request (buf_ptr = the array,
 /// arg1 = iovcnt, arg2 = offset, -1 = the description's cursor), so a vectored
 /// transfer moves every buffer — not just the first, as it used to.
+/// The device a FILE fd is open on, when its reads and writes are answered
+/// here (FdEntry::dev: FD_DEV_*), or 0. `fd` is in range.
+#[inline(always)]
+unsafe fn file_dev(vm: &Vm, fd: i32) -> i32 {
+    let e = &vm.fd_table[fd as usize];
+    if e.fd_type == FD_TYPE_FILE { e.dev } else { 0 }
+}
+
+/// Whether a device fd's open mode allows reading (or writing): O_RDONLY
+/// reads, O_WRONLY writes, O_RDWR both, access mode 3 neither (as on Linux).
+#[inline(always)]
+unsafe fn dev_mode_ok(vm: &Vm, fd: i32, write: bool) -> bool {
+    let acc = vm.fd_table[fd as usize].flags & 3;
+    if write { acc == 1 || acc == 2 } else { acc == 0 || acc == 2 }
+}
+
+/// A read from a device into [buf, buf+count), already checked writable:
+/// /dev/null is at EOF; /dev/zero and /dev/(u)random fill the whole buffer.
+unsafe fn dev_fill(vm: &Vm, dev: i32, buf: u64, count: u64) -> i64 {
+    match dev {
+        FD_DEV_NULL => 0,
+        FD_DEV_ZERO => {
+            mem::zero_mem(vm.ram_base, buf, count as usize);
+            count as i64
+        }
+        _ => {
+            host::host_random_fill(mem::ea(vm.ram_base, buf), count as u32);
+            mem::note_store_range(buf, count);
+            count as i64
+        }
+    }
+}
+
 unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offset: i64) -> i64 {
     if !mem::user_readable(iov, iovcnt as u64 * 16) {
         return EFAULT;
@@ -2552,9 +2585,14 @@ unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offs
         }
         i += 1;
     }
+    let read = matches!(nr, SYS_READV | SYS_PREADV);
+    let dev = file_dev(vm, fd);
+    if dev != 0 && !dev_mode_ok(vm, fd, !read) {
+        return EBADF;
+    }
     // Linux moves the buffers in order and stops at the first it can't access:
     // the result is the bytes moved before it, or EFAULT when that's none.
-    let deny = if matches!(nr, SYS_READV | SYS_PREADV) { mem::DENY_W } else { mem::DENY_R };
+    let deny = if read { mem::DENY_W } else { mem::DENY_R };
     let (mut n, mut before) = (0u32, 0u64);
     while n < iovcnt {
         let base = mem::read_u64(vm.ram_base, iov + (n as u64) * 16);
@@ -2567,6 +2605,20 @@ unsafe fn fs_vectored(vm: &mut Vm, nr: u64, fd: i32, iov: u64, iovcnt: u32, offs
         }
         before = before.saturating_add(len);
         n += 1;
+    }
+    if dev != 0 {
+        // A device: a write takes every byte; a read fills each buffer (none from /dev/null).
+        if !read || dev == FD_DEV_NULL {
+            return if read { 0 } else { before as i64 };
+        }
+        let mut i = 0u32;
+        while i < n {
+            let base = mem::read_u64(vm.ram_base, iov + (i as u64) * 16);
+            let len = mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8);
+            dev_fill(vm, dev, base, len);
+            i += 1;
+        }
+        return before as i64;
     }
     vm.fs_request.syscall_nr = nr as i32;
     vm.fs_request.fd = fd;
@@ -2656,8 +2708,20 @@ unsafe fn sys_pread64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) -
 
     match fd_type {
         FD_TYPE_FILE => {
+            let dev = file_dev(vm, fd);
+            if dev != 0 {
+                if (offset as i64) < 0 {
+                    return EINVAL;
+                }
+                if !dev_mode_ok(vm, fd, false) {
+                    return EBADF;
+                }
+            }
             if !mem::user_writable(buf, count as u64) {
                 return EFAULT;
+            }
+            if dev != 0 {
+                return dev_fill(vm, dev, buf, count as u64);
             }
             // Delegate to host via FS protocol with SYS_PREAD64 marker
             // arg1 = count, arg2 = explicit offset
@@ -2670,7 +2734,6 @@ unsafe fn sys_pread64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) -
             vm.status = STATUS_FS_PENDING;
             0
         }
-        FD_TYPE_DEVNULL => 0,
         _ => EBADF,
     }
 }
@@ -2688,8 +2751,20 @@ unsafe fn sys_pwrite64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) 
 
     match fd_type {
         FD_TYPE_FILE => {
+            let dev = file_dev(vm, fd);
+            if dev != 0 {
+                if (offset as i64) < 0 {
+                    return EINVAL;
+                }
+                if !dev_mode_ok(vm, fd, true) {
+                    return EBADF;
+                }
+            }
             if !mem::user_readable(buf, count as u64) {
                 return EFAULT;
+            }
+            if dev != 0 {
+                return count as i64; // a device discards what it is written
             }
             // Delegate to host via FS protocol with SYS_PWRITE64 marker.
             // arg1 = count, arg2 = explicit offset (the FD cursor is left alone).
@@ -2702,7 +2777,6 @@ unsafe fn sys_pwrite64(vm: &mut Vm, fd: i32, buf: u64, count: u32, offset: u64) 
             vm.status = STATUS_FS_PENDING;
             0
         }
-        FD_TYPE_DEVNULL => count as i64, // /dev/null: pretend the whole buffer was written
         _ => EBADF,
     }
 }
@@ -2717,15 +2791,6 @@ unsafe fn sys_pwritev(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32, offset: u64) 
     }
     match vm.fd_table[fd as usize].fd_type {
         FD_TYPE_FILE => fs_vectored(vm, SYS_PWRITEV, fd, iov, iovcnt, offset as i64),
-        FD_TYPE_DEVNULL => {
-            let mut total: i64 = 0;
-            let mut i = 0u32;
-            while i < iovcnt {
-                total += mem::read_u64(vm.ram_base, iov + (i as u64) * 16 + 8) as i64;
-                i += 1;
-            }
-            total
-        }
         FD_TYPE_PIPE | FD_TYPE_SOCKET => ESPIPE,
         FD_TYPE_NONE => EBADF,
         _ => EINVAL,
@@ -2741,7 +2806,6 @@ unsafe fn sys_preadv(vm: &mut Vm, fd: i32, iov: u64, iovcnt: u32, offset: u64) -
     }
     match vm.fd_table[fd as usize].fd_type {
         FD_TYPE_FILE => fs_vectored(vm, SYS_PREADV, fd, iov, iovcnt, offset as i64),
-        FD_TYPE_DEVNULL => 0,
         FD_TYPE_PIPE | FD_TYPE_SOCKET => ESPIPE,
         FD_TYPE_NONE => EBADF,
         _ => EINVAL,
@@ -2808,10 +2872,16 @@ unsafe fn sys_write(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
             console_write_tty(vm, fd, buf, count);
             count as i64
         }
-        FD_TYPE_DEVNULL => count as i64,
         FD_TYPE_FILE | FD_TYPE_PIPE => {
+            let dev = file_dev(vm, fd);
+            if dev != 0 && !dev_mode_ok(vm, fd, true) {
+                return EBADF;
+            }
             if !mem::user_readable(buf, count as u64) {
                 return EFAULT;
+            }
+            if dev != 0 {
+                return count as i64; // a device discards what it is written
             }
             // Delegate to host via FS protocol
             vm.fs_request.syscall_nr = SYS_WRITE as i32;
@@ -2866,8 +2936,15 @@ unsafe fn sys_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
             }
         }
         FD_TYPE_FILE | FD_TYPE_PIPE => {
+            let dev = file_dev(vm, fd);
+            if dev != 0 && !dev_mode_ok(vm, fd, false) {
+                return EBADF;
+            }
             if !mem::user_writable(buf, count as u64) {
                 return EFAULT;
+            }
+            if dev != 0 {
+                return dev_fill(vm, dev, buf, count as u64);
             }
             // Delegate to host via FS protocol
             vm.fs_request.syscall_nr = SYS_READ as i32;
@@ -2878,7 +2955,6 @@ unsafe fn sys_read(vm: &mut Vm, fd: i32, buf: u64, count: u32) -> i64 {
             vm.status = STATUS_FS_PENDING;
             0
         }
-        FD_TYPE_DEVNULL => 0,
         FD_TYPE_EVENTFD => {
             // Read eventfd per-fd counter
             if count < 8 {
@@ -2939,7 +3015,7 @@ unsafe fn other_fd_ref(vm: &Vm, fd: usize, fd_type: i32, host_fd: i32) -> bool {
 // fork (vm_fork_hold) and pops it when the child exits (vm_fork_exit).
 const FORK_MAX_DEPTH: usize = 32;
 // All-zero so the tables cost no wasm data; only rows < FORK_DEPTH are read.
-const ZERO_FD: FdEntry = FdEntry { fd_type: FD_TYPE_NONE, host_fd: 0, offset: 0, flags: 0, fd_flags: 0 };
+const ZERO_FD: FdEntry = FdEntry { fd_type: FD_TYPE_NONE, host_fd: 0, dev: 0, _reserved: 0, flags: 0, fd_flags: 0 };
 static mut FORK_FD_TABLES: [[FdEntry; MAX_FDS]; FORK_MAX_DEPTH] = [[ZERO_FD; MAX_FDS]; FORK_MAX_DEPTH];
 static mut FORK_DEPTH: usize = 0;
 
@@ -3049,7 +3125,7 @@ unsafe fn drop_fd_local(vm: &mut Vm, fd: usize) -> FdEntry {
         }
         _ => {}
     }
-    vm.fd_table[fd] = FdEntry { fd_type: FD_TYPE_NONE, host_fd: -1, offset: 0, flags: 0, fd_flags: 0 };
+    vm.fd_table[fd] = FdEntry { fd_type: FD_TYPE_NONE, host_fd: -1, dev: 0, _reserved: 0, flags: 0, fd_flags: 0 };
     e
 }
 
@@ -3921,7 +3997,7 @@ unsafe fn sys_dup3(vm: &mut Vm, old_fd: i32, new_fd: i32, flags: i32) -> i64 {
     if old_fd == new_fd || flags & !O_CLOEXEC != 0 {
         return EINVAL;
     }
-    let mut prev = FdEntry { fd_type: FD_TYPE_NONE, host_fd: -1, offset: 0, flags: 0, fd_flags: 0 };
+    let mut prev = FdEntry { fd_type: FD_TYPE_NONE, host_fd: -1, dev: 0, _reserved: 0, flags: 0, fd_flags: 0 };
     if vm.fd_table[new_fd as usize].fd_type != FD_TYPE_NONE {
         prev = vm.fd_table[new_fd as usize];
         if host_owned(prev.fd_type) {
@@ -4204,8 +4280,8 @@ unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
     fd_used(vm, fd0);
     fd_used(vm, fd1);
-    vm.fd_table[fd0] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, offset: 0, flags: st, fd_flags: fdf }; // read end
-    vm.fd_table[fd1] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, offset: 0, flags: st | 1, fd_flags: fdf }; // write end
+    vm.fd_table[fd0] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, dev: 0, _reserved: 0, flags: st, fd_flags: fdf }; // read end
+    vm.fd_table[fd1] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, dev: 0, _reserved: 0, flags: st | 1, fd_flags: fdf }; // write end
 
     vm.pipe_read_fd = fds[0];
     vm.pipe_write_fd = fds[1];
@@ -4629,7 +4705,7 @@ unsafe fn sys_epoll_create1(vm: &mut Vm, flags: i32) -> i64 {
     if n >= 0 {
         let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
         fd_used(vm, n as usize);
-        vm.fd_table[n as usize] = FdEntry { fd_type: FD_TYPE_EPOLL, host_fd: -1, offset: 0, flags: 0, fd_flags: fdf };
+        vm.fd_table[n as usize] = FdEntry { fd_type: FD_TYPE_EPOLL, host_fd: -1, dev: 0, _reserved: 0, flags: 0, fd_flags: fdf };
     }
     n
 }
@@ -4847,7 +4923,7 @@ unsafe fn sys_eventfd2(vm: &mut Vm, initval: u32, flags: i32) -> i64 {
     EVENTFD_COUNTERS[slot as usize] = initval;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
     fd_used(vm, fd as usize);
-    vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_EVENTFD, host_fd: slot, offset: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
+    vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_EVENTFD, host_fd: slot, dev: 0, _reserved: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
     fd
 }
 
@@ -4915,7 +4991,7 @@ unsafe fn sys_timerfd_create(vm: &mut Vm, flags: i32) -> i64 {
     TIMERFD_INTERVAL_MS[slot as usize] = 0.0;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
     fd_used(vm, fd as usize);
-    vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_TIMERFD, host_fd: slot, offset: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
+    vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_TIMERFD, host_fd: slot, dev: 0, _reserved: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
     fd
 }
 
@@ -5158,7 +5234,8 @@ unsafe fn sys_socketpair(vm: &mut Vm, domain: i32, sock_type: i32, proto: i32, s
         vm.fd_table[fd as usize] = FdEntry {
             fd_type: FD_TYPE_SOCKET,
             host_fd: slot as i32,
-            offset: 0,
+            dev: 0,
+            _reserved: 0,
             flags: if nonblock { O_NONBLOCK } else { 0 },
             fd_flags: if cloexec { FD_CLOEXEC } else { 0 },
         };

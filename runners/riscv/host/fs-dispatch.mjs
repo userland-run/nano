@@ -381,7 +381,7 @@ export const fsDispatch = {
           } else {
             const entry = memfs.openFiles.get(hostFd);
             const fdType = (entry && entry.node.isDir) ? FD_TYPE_DIR : FD_TYPE_FILE;
-            this._fdWrite(dv, newGfd, fdType, hostFd, 0, flags);
+            this._fdWrite(dv, newGfd, fdType, hostFd, fdType === FD_TYPE_FILE && entry ? this._devCode(entry.node) : 0, flags);
             result = newGfd;
           }
         }

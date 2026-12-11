@@ -21,7 +21,8 @@ pub const FD_TYPE_DIR: i32 = 5;
 pub const FD_TYPE_PIPE: i32 = 6;
 pub const FD_TYPE_EPOLL: i32 = 7;
 pub const FD_TYPE_EVENTFD: i32 = 8;
-pub const FD_TYPE_DEVNULL: i32 = 9;
+// 9 is unused (it was a /dev/null type nothing set: /dev/null is a FILE fd
+// with FdEntry::dev = FD_DEV_NULL).
 pub const FD_TYPE_SOCKET: i32 = 10;
 pub const FD_TYPE_TIMERFD: i32 = 11;
 
@@ -49,17 +50,27 @@ pub const FD_CLOEXEC: i32 = 1;
 /// For FILE/DIR fds the authoritative file offset and open (status) flags live
 /// on the host's shared open-file description (MemFS.openFiles[host_fd]), which
 /// dup/dup3/F_DUPFD and fork share — so `cmd >f 2>&1` appends instead of
-/// overwriting. `offset` here is unused for those types; `flags` keeps a
-/// per-process copy of the status flags for F_GETFL.
+/// overwriting. `flags` keeps a per-process copy of the status flags for
+/// F_GETFL. `dev` marks a FILE fd open on a device whose reads and writes are
+/// answered here, without the host (FD_DEV_*; the host sets it at open, and
+/// dup/fork/exec carry it with the entry); 0 forwards them as for any file.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct FdEntry {
     pub fd_type: i32,     // 0
     pub host_fd: i32,     // 4
-    pub offset: i64,      // 8
+    pub dev: i32,         // 8: FD_DEV_* (FILE fds), else 0
+    pub _reserved: i32,   // 12
     pub flags: i32,       // 16: open/status flags (O_APPEND, O_NONBLOCK, …)
     pub fd_flags: i32,    // 20: descriptor flags (FD_CLOEXEC)
 }
+
+/// FdEntry::dev: /dev/null (reads are EOF, writes are discarded).
+pub const FD_DEV_NULL: i32 = 1;
+/// FdEntry::dev: /dev/zero (reads fill with zeros, writes are discarded).
+pub const FD_DEV_ZERO: i32 = 2;
+/// FdEntry::dev: /dev/urandom or /dev/random (reads fill with CSPRNG bytes, writes are discarded).
+pub const FD_DEV_RANDOM: i32 = 3;
 
 /// FS request block (40 bytes)
 ///
@@ -234,6 +245,7 @@ mod tests {
         assert_eq!(offset_of!(Vm, fd_table), 592);
         assert_eq!(offset_of!(Vm, fs_request), 592 + MAX_FDS * 24);
         assert_eq!(size_of::<FdEntry>(), 24);
+        assert_eq!(offset_of!(FdEntry, dev), 8);
         assert_eq!(offset_of!(FdEntry, flags), 16);
         assert_eq!(offset_of!(FdEntry, fd_flags), 20);
         assert_eq!(size_of::<FsRequest>(), 40);
@@ -338,7 +350,7 @@ mod layout_gen {
             ram_base, ram_size, heap_ptr, thread_area,
         )));
         js.push('\n');
-        js.push_str(&table("FD_ENTRY", "Byte offsets within one `VM.fd_table` entry, and the entry `size`.", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, offset, flags, fd_flags)));
+        js.push_str(&table("FD_ENTRY", "Byte offsets within one `VM.fd_table` entry, and the entry `size`.", size_of::<FdEntry>(), fields!(FdEntry; fd_type, host_fd, dev, flags, fd_flags)));
         js.push('\n');
         js.push_str(&table("FS_REQUEST", "Byte offsets within the FS_PENDING request block (`vm_fs_request_ptr()`), and its `size`.", size_of::<FsRequest>(), fields!(FsRequest; syscall_nr, fd, arg1, arg2, arg3, buf_ptr, buf_len)));
         js.push('\n');

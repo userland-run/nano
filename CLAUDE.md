@@ -112,7 +112,7 @@ The core design principle is a **single monolithic `exec()` function** with dens
 The host takes every offset from `vm-layout.generated.mjs`; these are for orientation:
 - `0..560` — CPU state (x[32], pc, f[32], fcsr, status, exit_code, budget, fault info)
 - `560..592` — brk / process (brk_start, brk_current, pid, ppid, stack_limit)
-- `592..25168` — fd_table[MAX_FDS = 1024] (24 bytes each: fd_type, host_fd, offset, flags, fd_flags=FD_CLOEXEC). For FILE/DIR fds the real offset + status flags live on the host's shared open-file description (`memfs.openFiles[host_fd]`), shared by dup/fork
+- `592..25168` — fd_table[MAX_FDS = 1024] (24 bytes each: fd_type, host_fd, dev, flags, fd_flags=FD_CLOEXEC). For FILE/DIR fds the real offset + status flags live on the host's shared open-file description (`memfs.openFiles[host_fd]`), shared by dup/fork. `dev` (FD_DEV_*, set by the host at open) marks a FILE fd on /dev/null, /dev/zero or /dev/(u)random, whose reads and writes Rust answers itself
 - `25168..25208` — FsRequest (40 bytes: syscall_nr, fd, args, buf). The request's paths (PATH_MAX 4096, ENAMETOOLONG beyond) are at `vm_fs_path_ptr()` / `vm_fs_path2_ptr()`
 - `25208..25232` — FsResponse (24 bytes); `25232` mmap_next_addr
 - `25240..25560` — signals, TLS, thread bookkeeping, tty / termios
