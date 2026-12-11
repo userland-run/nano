@@ -779,13 +779,15 @@ unsafe fn exec_block(
                 // A0: FP / AMO executed inline (raw insn carried in the imm slot).
                 // rd/f3/rs1/rs2 come from the packed word (same decode as the raw insn);
                 // funct7/rs3/fmt are recovered from the raw insn by the helpers.
+                // A denied FP access ends the block like an integer one: precise
+                // SIGSEGV at this instruction, nothing written.
                 OP_FP_LOAD => {
                     let insn = imm as u32;
-                    exec_load_fp(base, f, x, &mut pc, step, insn, rd, f3, rs1);
+                    if !exec_load_fp(base, f, x, &mut pc, step, insn, rd, f3, rs1) { mem_fault(vm, pc); return pc; }
                 }
                 OP_FP_STORE => {
                     let insn = imm as u32;
-                    exec_store_fp(base, f, x, &mut pc, step, insn, f3, rs1, rs2);
+                    if !exec_store_fp(base, f, x, &mut pc, step, insn, f3, rs1, rs2) { mem_fault(vm, pc); return pc; }
                 }
                 OP_FP_OP => {
                     let insn = imm as u32;

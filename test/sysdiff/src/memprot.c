@@ -35,6 +35,13 @@ static void prot_none_load(void) { sc3(NR_mprotect, (i64)g_page, 4096, PROT_NONE
 static u8 *g_code, *g_gone;
 static void ro_store(void) { sc3(NR_mprotect, (i64)g_page, 4096, PROT_READ); g_page[0] = 1; sc1(NR_exit, 7); }
 static void ro_load(void) { sc3(NR_mprotect, (i64)g_page, 4096, PROT_READ); sc1(NR_exit, g_page[0] + 7); }
+// The same through the FP unit (fld / fsd: a separate path in the interpreter).
+// Inline asm with integer bit patterns: no FP constants (they'd add a .sdata
+// section, and the linker would then merge text and data into one RWX segment).
+static double fld_at(const void *p) { double d; __asm__ volatile("fld %0, 0(%1)" : "=f"(d) : "r"(p) : "memory"); return d; }
+static void fsd_bits(void *p, u64 bits) { __asm__ volatile("fmv.d.x ft0, %1\n\tfsd ft0, 0(%0)" :: "r"(p), "r"(bits) : "ft0", "memory"); }
+static void fp_prot_none_load(void) { sc3(NR_mprotect, (i64)g_page, 4096, PROT_NONE); sc1(NR_exit, (i64)fld_at(g_page) + 7); }
+static void fp_ro_store(void) { sc3(NR_mprotect, (i64)g_page, 4096, PROT_READ); fsd_bits(g_page, 0x3FF8000000000000UL /* 1.5 */); sc1(NR_exit, 7); }
 /// Write a `ret` into g_code, give the page `prot`, and call it.
 static void run_code(i64 prot) {
   *(volatile u32 *)g_code = 0x00008067; // jalr x0, 0(ra)
@@ -66,6 +73,14 @@ static void resume_after_fix(void) {
   sc3(NR_mprotect, (i64)g_fix, 4096, PROT_NONE);
   ((volatile u8 *)g_fix)[8] = 5;
   sc1(NR_exit, g_fix[8] + (g_si_addr == (u64)(g_fix + 8) ? 10 : 0) + 100 * g_si_code);
+}
+/// The same with an fsd: exit 5 + 10 (si_addr right) + 100*si_code.
+static void fp_resume_after_fix(void) {
+  struct k_sigaction { u64 handler, flags, mask; } a = {(u64)fixing_handler, SA_SIGINFO, 0};
+  sc4(NR_rt_sigaction, SIGSEGV, &a, 0, 8);
+  sc3(NR_mprotect, (i64)g_fix, 4096, PROT_NONE);
+  fsd_bits(g_fix + 16, 0x4014000000000000UL /* 5.0 */);
+  sc1(NR_exit, (i64)fld_at(g_fix + 16) + (g_si_addr == (u64)(g_fix + 16) ? 10 : 0) + 100 * g_si_code);
 }
 static void code_handler(int s, void *si, void *uc) { (void)s; (void)uc; sc1(NR_exit, 50 + *(i32 *)((u8 *)si + 8)); }
 /// si_code for an unmapped page (SEGV_MAPERR = 1): exit 51.
@@ -100,6 +115,8 @@ int main(void) {
   in_child("load from a PROT_NONE page", prot_none_load);
   in_child("store to a read-only page", ro_store);
   in_child("load from a read-only page", ro_load);
+  in_child("fld from a PROT_NONE page", fp_prot_none_load);
+  in_child("fsd to a read-only page", fp_ro_store);
   g_code = (u8 *)sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   g_gone = (u8 *)sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   B("mmap code + scratch pages", (i64)g_code > 0 && (i64)g_gone > 0);
@@ -111,6 +128,7 @@ int main(void) {
   g_fix = (u8 *)sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   in_child("SIGSEGV handler fixes the page; the store resumes (si_addr, SEGV_ACCERR)", resume_after_fix);
   in_child("SIGSEGV on an unmapped page is SEGV_MAPERR", maperr_code);
+  in_child("SIGSEGV handler fixes the page; the fsd resumes (si_addr, SEGV_ACCERR)", fp_resume_after_fix);
   S("parent alive", "yes");
   return 0;
 }
