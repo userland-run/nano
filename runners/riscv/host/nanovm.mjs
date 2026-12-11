@@ -193,6 +193,8 @@ class NanoVM {
     // Create VM
     this._vmPtr = X.vm_create(RAM_SIZE);
     if (this._vmPtr === 0) throw new Error("vm_create failed");
+    // A build that keeps vm.fd_hwm initializes it (to 3); older ones leave 0.
+    this._fdHwmKept = new DataView(this._memory.buffer).getInt32(this._vmPtr + VM.fd_hwm, true) > 0;
 
     this._ramPtr = X.vm_ram_ptr(this._vmPtr);
     this._ramSize = X.vm_ram_size(this._vmPtr);
@@ -1968,6 +1970,7 @@ class NanoVM {
     dv.setUint32(v + VM.ram_base, this._ramPtr, true);
     dv.setUint32(v + VM.ram_size, this._ramSize, true);
     dv.setUint32(v + VM.heap_ptr, this._ramPtr, true);
+    this._fdHwmRecompute(dv);
   }
 
   _setupArgv(argv, envVars = []) {

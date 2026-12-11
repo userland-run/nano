@@ -141,6 +141,9 @@ jobs:
           # Docker build; opencode's assets are a terminal-repo build output.
           # wasi-testsuite (a 100 MB fetch) runs once, in the coverage job.
           NANO_ALLOW_SKIP: "^(Devenv tool tests|nodert real-app: opencode|wasi-testsuite \\(wasip1\\))$"
+          # The host's fd-table scans stop at each process's fd_hwm; verify that
+          # no used fd ever sits above it (a fill site that forgot fd_used()).
+          NANO_FD_VERIFY: "1"
         run: bash test/run_tests.sh --strict
       - name: Convert ledger to results contract
         if: always() && matrix.node == 20 && github.ref == 'refs/heads/main'

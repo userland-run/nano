@@ -117,7 +117,7 @@ The host takes every offset from `vm-layout.generated.mjs`; these are for orient
 - `25208..25232` — FsResponse (24 bytes); `25232` mmap_next_addr
 - `25240..25560` — signals, TLS, thread bookkeeping, tty / termios
 - `25560..29656` — cwd[CWD_SIZE = 4096]
-- `29656..29692` — run state (tid, term_sig, run_status, ram_base, ram_size, heap_ptr), then the thread area
+- `29656..29692` — run state (tid, term_sig, run_status, fd_hwm, ram_base, ram_size, heap_ptr), then the thread area
 
 ### FS_PENDING Protocol
 

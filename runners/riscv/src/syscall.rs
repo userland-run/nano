@@ -3803,11 +3803,22 @@ unsafe fn sys_clone(
     new_tid as i64
 }
 
+/// Fd `fd` is being filled: keep `vm.fd_hwm` (one past the highest fd ever
+/// used) above it. Every site that stores a non-empty fd_table entry calls
+/// this; the host relies on no entry at or above fd_hwm being in use.
+#[inline(always)]
+pub(crate) fn fd_used(vm: &mut Vm, fd: usize) {
+    if fd as i32 >= vm.fd_hwm {
+        vm.fd_hwm = fd as i32 + 1;
+    }
+}
+
 /// Copy fd `old` into slot `new` (sharing the host open-file description /
 /// socket / eventfd …), with a fresh descriptor-flag word (FD_CLOEXEC is
 /// per-descriptor and never inherited by a dup).
 #[inline(always)]
 unsafe fn dup_into(vm: &mut Vm, old: usize, new: usize, cloexec: bool) {
+    fd_used(vm, new);
     vm.fd_table[new] = vm.fd_table[old];
     vm.fd_table[new].fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
 }
@@ -4134,6 +4145,8 @@ unsafe fn sys_pipe2(vm: &mut Vm, pipefd: u64, flags: i32) -> i64 {
     PIPE_NEXT_ID = (id & !0xffff) | if next > 0xffff { 1 } else { next };
     let st = flags & O_NONBLOCK;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
+    fd_used(vm, fd0);
+    fd_used(vm, fd1);
     vm.fd_table[fd0] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, offset: 0, flags: st, fd_flags: fdf }; // read end
     vm.fd_table[fd1] = FdEntry { fd_type: FD_TYPE_PIPE, host_fd: id, offset: 0, flags: st | 1, fd_flags: fdf }; // write end
 
@@ -4558,6 +4571,7 @@ unsafe fn sys_epoll_create1(vm: &mut Vm, flags: i32) -> i64 {
     let n = lowest_free_fd(vm, 0);
     if n >= 0 {
         let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
+        fd_used(vm, n as usize);
         vm.fd_table[n as usize] = FdEntry { fd_type: FD_TYPE_EPOLL, host_fd: -1, offset: 0, flags: 0, fd_flags: fdf };
     }
     n
@@ -4775,6 +4789,7 @@ unsafe fn sys_eventfd2(vm: &mut Vm, initval: u32, flags: i32) -> i64 {
     }
     EVENTFD_COUNTERS[slot as usize] = initval;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
+    fd_used(vm, fd as usize);
     vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_EVENTFD, host_fd: slot, offset: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
     fd
 }
@@ -4842,6 +4857,7 @@ unsafe fn sys_timerfd_create(vm: &mut Vm, flags: i32) -> i64 {
     TIMERFD_EXPIRY_MS[slot as usize] = 0.0; // disarmed
     TIMERFD_INTERVAL_MS[slot as usize] = 0.0;
     let fdf = if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 };
+    fd_used(vm, fd as usize);
     vm.fd_table[fd as usize] = FdEntry { fd_type: FD_TYPE_TIMERFD, host_fd: slot, offset: 0, flags: flags & O_NONBLOCK, fd_flags: fdf };
     fd
 }
@@ -5020,6 +5036,7 @@ unsafe fn sys_socket(vm: &mut Vm, domain: i32, sock_type: i32, _proto: i32) -> i
     SOCKETS[slot].guest_fd = fd;
     set_sock_kind(slot, domain, base_type);
 
+    fd_used(vm, fd as usize);
     vm.fd_table[fd as usize].fd_type = FD_TYPE_SOCKET;
     vm.fd_table[fd as usize].host_fd = slot as i32;
     vm.fd_table[fd as usize].flags = if nonblock { 0x800 } else { 0 }; // O_NONBLOCK
@@ -5065,6 +5082,7 @@ unsafe fn sys_socketpair(vm: &mut Vm, domain: i32, sock_type: i32, proto: i32, s
         return fa;
     }
     // Mark fa used while looking for the second fd.
+    fd_used(vm, fa as usize);
     vm.fd_table[fa as usize].fd_type = FD_TYPE_SOCKET;
     let fb = lowest_free_fd(vm, 0);
     if fb < 0 {
@@ -5079,6 +5097,7 @@ unsafe fn sys_socketpair(vm: &mut Vm, domain: i32, sock_type: i32, proto: i32, s
         SOCKETS[slot].peer_idx = peer;
         SOCKETS[slot].guest_fd = fd as i32;
         set_sock_kind(slot, 1, 1);
+        fd_used(vm, fd as usize);
         vm.fd_table[fd as usize] = FdEntry {
             fd_type: FD_TYPE_SOCKET,
             host_fd: slot as i32,
@@ -5212,6 +5231,7 @@ unsafe fn sys_accept4(vm: &mut Vm, fd: i32, addr: u64, addrlen: u64, flags: i32)
     SOCKETS[server_sock_idx].guest_fd = new_fd;
     SOCKETS[server_sock_idx].nonblock = if nonblock { 1 } else { 0 };
 
+    fd_used(vm, new_fd as usize);
     vm.fd_table[new_fd as usize].fd_type = FD_TYPE_SOCKET;
     vm.fd_table[new_fd as usize].host_fd = server_sock_idx as i32;
     vm.fd_table[new_fd as usize].flags = if nonblock { 0x800 } else { 0 };

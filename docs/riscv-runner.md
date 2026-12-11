@@ -93,7 +93,7 @@ The `Vm` struct is `#[repr(C)]` with compile-time size assertion. Key regions:
 | 25232 | 8 | mmap_next_addr |
 | 25240 | 320 | Signal state, TLS, thread bookkeeping, tty / termios |
 | 25560 | 4096 | Current working directory |
-| 29656 | 36 | Run state (tid, term_sig, run_status, ram_base, ram_size, heap_ptr) |
+| 29656 | 36 | Run state (tid, term_sig, page0_unmapped, run_status, fd_hwm, ram_base, ram_size, heap_ptr) |
 | 29692 | 8708 | Thread area (16 slots x 544 bytes) |
 
 These offsets are shared between Rust and the JS host — both sides must agree on the layout.

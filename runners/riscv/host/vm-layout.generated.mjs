@@ -62,6 +62,7 @@ export const VM = Object.freeze({
   term_sig: 29664,
   page0_unmapped: 29668,
   run_status: 29672,
+  fd_hwm: 29676,
   ram_base: 29680,
   ram_size: 29684,
   heap_ptr: 29688,

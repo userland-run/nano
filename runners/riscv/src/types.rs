@@ -181,7 +181,15 @@ pub struct Vm {
     pub term_sig: i32,           // 3944..3948 (init: 0)
     pub page0_unmapped: i32,     // 3948..3952: 1 = the image leaves page 0 unmapped (null derefs fault)
     pub run_status: i32,         // 3952..3956 (init: STATUS_RUNNING = 18)
-    pub _run_pad: i32,           // 3956..3960
+    /// One past the highest fd this process has ever opened (only raised,
+    /// except where the host rewrites the whole table and re-derives it:
+    /// _fdHwmRecompute): every fd_table entry at or above it is empty,
+    /// so the host's fd-table scans (pipe reader/writer counts, description
+    /// refcounts) stop here instead of walking all MAX_FDS entries. Raised by
+    /// fd_used() at every Rust site that fills an entry, and by the host's
+    /// _fdWrite; copied with the Vm by fork and snapshots. 0 = unknown (an
+    /// older build): scan everything.
+    pub fd_hwm: i32,             // 3956..3960
 
     // === RAM pointers (offset 3960, 12 bytes) ===
     pub ram_base: u32,           // 3960..3964
@@ -264,6 +272,7 @@ impl Vm {
         self.fd_table[1].host_fd = 1;
         self.fd_table[2].fd_type = FD_TYPE_STDERR;
         self.fd_table[2].host_fd = 2;
+        self.fd_hwm = 3;
 
         // CWD = "/"
         self.cwd[0] = b'/';
@@ -325,7 +334,7 @@ mod layout_gen {
             sigaltstack_sp, sigaltstack_size, sigaltstack_flags, tls_base, clear_child_tid,
             parent_vm, thread_count, pipe_read_fd, pipe_write_fd, eventfd_val, shared_efd,
             thread_tids, thread_ctids, tty_enabled, ws_row, ws_col, c_iflag, c_oflag, c_cflag,
-            c_lflag, c_cc, c_line, cwd, tid, term_sig, page0_unmapped, run_status,
+            c_lflag, c_cc, c_line, cwd, tid, term_sig, page0_unmapped, run_status, fd_hwm,
             ram_base, ram_size, heap_ptr, thread_area,
         )));
         js.push('\n');

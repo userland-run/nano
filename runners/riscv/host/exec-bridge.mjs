@@ -341,6 +341,7 @@ class ExecBridgeMethods {
     if (pid > 0 && this._procs.length > 1) this._vforkRelease(pid);
 
     new Uint8Array(this._memory.buffer).set(fdTable, v + FD_TABLE_OFF);
+    this._fdHwmRecompute(new DataView(this._memory.buffer));
     new Uint8Array(this._memory.buffer).set(cwd, v + VM.cwd);
     new Uint8Array(this._memory.buffer).set(ttyState, v + VM.tty_enabled);
     // Close-on-exec: fds marked FD_CLOEXEC (O_CLOEXEC opens, F_DUPFD_CLOEXEC,

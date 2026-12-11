@@ -25,24 +25,36 @@ const le32 = LITTLE_ENDIAN ? (v) => v | 0
   : (v) => ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24);
 const W_PIPE = le32(FD_TYPE_PIPE), W_FILE = le32(FD_TYPE_FILE), W_DIR = le32(FD_TYPE_DIR);
 const W_WRONLY = le32(1);
-/** buffer → (byte offset → the fd table's words). Weak: a dead process's memory goes. */
+/** vm.fd_hwm (one past the highest fd ever used; 0 = unknown), in words from the table's start. */
+const HWM_W = (VM.fd_hwm - FD_TABLE_OFF) >> 2;
+/** buffer → (byte offset → the fd table's words, through fd_hwm). Weak: a dead process's memory goes. */
 const fdWordViews = new WeakMap();
+/** NANO_FD_VERIFY=1 (Node): check every scan's bound — no used fd at or above fd_hwm. */
+const VERIFY_HWM = typeof process !== "undefined" && process.env?.NANO_FD_VERIFY === "1";
 
 function fdWords(buf, off) {
   let m = fdWordViews.get(buf);
   if (!m) fdWordViews.set(buf, (m = new Map()));
   let w = m.get(off);
-  if (!w) m.set(off, (w = new Int32Array(buf, off, MAX_FDS * FD_W)));
+  if (!w) m.set(off, (w = new Int32Array(buf, off, HWM_W + 1)));
   return w;
 }
 
 /**
  * fd entries in one table whose type is t1 or t2 and host_fd is `id` (as
- * words), with (flags & mask) === want; stops once `limit` are found.
+ * words), with (flags & mask) === want; stops once `limit` are found. Scans
+ * only below the table's fd_hwm (le32 swaps back on a big-endian host).
  */
 function countRefs(w, t1, t2, id, mask, want, limit) {
+  const hwm = le32(w[HWM_W]);
+  const end = hwm > 0 && hwm < MAX_FDS ? hwm * FD_W : MAX_FDS * FD_W;
+  if (VERIFY_HWM) {
+    for (let o = end; o < MAX_FDS * FD_W; o += FD_W) {
+      if (w[o] !== 0) throw new Error(`fd_hwm ${hwm} but fd ${o / FD_W} is in use (type ${le32(w[o])})`);
+    }
+  }
   let n = 0;
-  for (let o = 0; o < w.length; o += FD_W) {
+  for (let o = 0; o < end; o += FD_W) {
     const t = w[o];
     if ((t === t1 || t === t2) && w[o + 1] === id && (w[o + 4] & mask) === want && ++n >= limit) break;
   }

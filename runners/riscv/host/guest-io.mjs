@@ -70,6 +70,27 @@ class GuestIoMethods {
     dv.setBigInt64(o + 8, BigInt(offset), true);
     dv.setInt32(o + 16, flags, true);
     dv.setInt32(o + 20, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, true);
+    // Keep vm.fd_hwm above every used fd (0 = a build that doesn't keep it).
+    if (fd_type !== FD_TYPE_NONE) {
+      const h = this._vmPtr + VM.fd_hwm;
+      const hwm = dv.getInt32(h, true);
+      if (hwm > 0 && hwm <= gfd) dv.setInt32(h, gfd + 1, true);
+    }
+  }
+
+  /**
+   * Re-derive vm.fd_hwm (one past the highest used fd) from the table, after
+   * the host rewrote the whole table (the reset before a program load, exec's
+   * restore). Only on a build that keeps fd_hwm (vm_create set it); otherwise
+   * it stays 0, which means "scan every entry".
+   */
+  _fdHwmRecompute(dv) {
+    if (!this._fdHwmKept) return;
+    let hwm = 1;
+    for (let i = MAX_FDS - 1; i > 0; i--) {
+      if (dv.getInt32(this._vmPtr + FD_TABLE_OFF + i * FD_ENTRY_SIZE, true) !== FD_TYPE_NONE) { hwm = i + 1; break; }
+    }
+    dv.setInt32(this._vmPtr + VM.fd_hwm, hwm, true);
   }
 
   _fdClear(dv, gfd) {
