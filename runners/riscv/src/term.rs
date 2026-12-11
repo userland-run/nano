@@ -495,3 +495,17 @@ pub extern "C" fn term_compose(offset: u32) {
 pub extern "C" fn term_view_ptr() -> u32 {
     unsafe { addr_of!(VIEW) as u32 }
 }
+
+/// The grid, scrollback and view statics as [start, end) addresses (~1.8 MiB,
+/// blank cells, not zeros): only the terminal owner's instance uses them
+/// (tty-device.mjs), so a fork leaves them out of the child.
+pub fn state_ranges() -> [(u32, u32); 3] {
+    unsafe {
+        let r = |p: u32, n: usize| (p, p + n as u32);
+        [
+            r(addr_of!(TERM) as u32, core::mem::size_of::<Term>()),
+            r(addr_of!(SB) as u32, core::mem::size_of::<Scrollback>()),
+            r(addr_of!(VIEW) as u32, core::mem::size_of::<[Cell; MAX_CELLS]>()),
+        ]
+    }
+}

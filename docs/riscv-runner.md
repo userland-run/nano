@@ -34,6 +34,14 @@ WASM Linear Memory
 
 Guest RAM hosts the ELF program text, heap (grows up via brk/mmap), and stack (grows down from top of RAM). The guest uses 64-bit virtual addresses that map directly to offsets within the RAM region.
 
+A fork copies only what the program can have stored to (`vm_fork_ranges`): the image and
+the heap below the break, the mmap region below its frontier, the span of `MAP_FIXED`
+mappings, and the stack (from 64 KiB below `sp`, or the whole 8 MiB stack reserve when `sp`
+is elsewhere, such as a signal stack). The 64 MiB between the break and the mmap region is
+not copied. Nothing is mapped there, so on Linux a store to it faults. nano doesn't trap
+such a store, and the byte stays with the process that wrote it: a child created by
+`fork: "instances"` doesn't see it.
+
 The WASM data section only holds bundled ELFs when the build embeds them. The **default
 build embeds nothing** (guest programs install on demand from the catalog); the legacy
 `make build-full` bundle embeds busybox + node + devenv. See [Build Guide](build.md).

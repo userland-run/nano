@@ -1,0 +1,7 @@
+heap (brk): exit 0
+anonymous mmap: exit 0
+MAP_FIXED far above the mmap frontier: exit 0
+MAP_FIXED between the break and the mmap region: exit 0
+memory a shrinking brk gave back is zero when the child regrows it: exit 0
+fork on an alternate signal stack (handler + main stack frames): exit 0
+parent's memory intact after the forks: 0 (0 = all)

@@ -205,6 +205,17 @@ pub fn reset_blocks() {
     reset_stats();
 }
 
+/// reset_blocks for a forked child on a fresh memory, into which the host
+/// copied neither the block cache nor the code-page table: both are zero
+/// already, so only the bookkeeping is reset. Writing the 16384 tags (528 bytes
+/// apart) would commit the whole 8 MiB cache in every child.
+pub fn reset_blocks_fresh() {
+    unsafe {
+        mem::clear_code_dirty();
+    }
+    reset_stats();
+}
+
 /// Address + byte size of the direct-mapped block cache. The host snapshots it
 /// alongside guest RAM so a warm-restored VM keeps its decoded-instruction blocks
 /// (BlockEntry is pure value data — tag + packed ops, no host pointers — and the

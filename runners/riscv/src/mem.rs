@@ -458,9 +458,21 @@ pub unsafe fn take_dirty_pages() -> Option<([u32; DIRTY_MAX], usize)> {
 /// Clear all code-page marks (on program load / snapshot restore).
 pub unsafe fn clear_code_pages() {
     core::ptr::write_bytes(CODE_PAGES.as_mut_ptr(), 0, NUM_CODE_PAGES);
+    clear_code_dirty();
+}
+
+/// Forget pending dirty-code pages (the code-page table itself untouched).
+pub unsafe fn clear_code_dirty() {
     CODE_DIRTY = false;
     DIRTY_COUNT = 0;
 }
+
+/// Address + byte size of the code-page table, which a fork doesn't copy: the
+/// child starts with an empty block cache, so no page holds decoded code.
+pub fn code_pages_ptr() -> u32 {
+    core::ptr::addr_of!(CODE_PAGES) as u32
+}
+pub const CODE_PAGES_BYTES: u32 = NUM_CODE_PAGES as u32;
 
 // Opt-in diagnostic (cargo feature `memcheck`, off by default → zero cost):
 // log any guest access whose effective address leaves linear memory, or whose

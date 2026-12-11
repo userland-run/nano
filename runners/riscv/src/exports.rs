@@ -654,6 +654,45 @@ pub extern "C" fn vm_reset_blocks() {
     cpu::reset_blocks();
 }
 
+extern "C" {
+    // Defined by wasm-ld: the shadow (Rust) stack's bounds.
+    static __stack_low: u8;
+    static __stack_high: u8;
+}
+
+/// vm_fork_skip's result: [count, start0, end0, …] (u32 addresses).
+static mut FORK_SKIP: [u32; 1 + 2 * 8] = [0; 1 + 2 * 8];
+
+/// The statics below guest RAM a fork (fork: "instances") doesn't copy into
+/// the child's fresh memory, as [count, start, end, …] u32 addresses at the
+/// returned address: the shadow stack (no frame is live between calls), the
+/// decoded-block cache and code-page table (the child starts with an empty
+/// cache: vm_fork_child_blocks), the terminal grid (the owner's alone).
+#[no_mangle]
+pub unsafe extern "C" fn vm_fork_skip() -> u32 {
+    let t = &mut *core::ptr::addr_of_mut!(FORK_SKIP);
+    let blocks = (cpu::blocks_ptr(), cpu::blocks_ptr() + cpu::blocks_bytes());
+    let code = (crate::mem::code_pages_ptr(), crate::mem::code_pages_ptr() + crate::mem::CODE_PAGES_BYTES);
+    let stack = (core::ptr::addr_of!(__stack_low) as u32, core::ptr::addr_of!(__stack_high) as u32);
+    let mut n = 0;
+    for (a, b) in [stack, blocks, code].into_iter().chain(crate::term::state_ranges()) {
+        if a < b && n < 8 {
+            t[1 + 2 * n] = a;
+            t[2 + 2 * n] = b;
+            n += 1;
+        }
+    }
+    t[0] = n as u32;
+    t.as_ptr() as u32
+}
+
+/// A forked child's empty block cache, on a fresh memory the host didn't copy
+/// the cache or the code-page table into (vm_fork_skip): bookkeeping only.
+#[no_mangle]
+pub extern "C" fn vm_fork_child_blocks() {
+    cpu::reset_blocks_fresh();
+}
+
 /// Reset all cached state for snapshot restore (block cache + syscall statics)
 #[no_mangle]
 pub unsafe extern "C" fn vm_snapshot_restore_reset() {
@@ -731,6 +770,22 @@ pub unsafe extern "C" fn vm_prot_restored(len: u32) {
 pub unsafe extern "C" fn vm_fork_hold(vm_ptr: u32) -> i32 {
     let vm = &*(vm_ptr as *const Vm);
     crate::syscall::fork_hold(vm)
+}
+
+/// The guest ranges a fork copies into the child (fork: "instances") or saves
+/// for the parent (serialized), as [count, start, end, …] u64 guest addresses
+/// at the returned address (syscall::fork_ranges). Valid until the next call.
+#[no_mangle]
+pub unsafe extern "C" fn vm_fork_ranges(vm_ptr: u32) -> u32 {
+    let vm = &*(vm_ptr as *const Vm);
+    crate::syscall::fork_ranges(vm)
+}
+
+/// Address of the MAP_FIXED span (two u64s, [lo, hi)), which a serialized
+/// fork saves with the parent and restores when the child is done.
+#[no_mangle]
+pub extern "C" fn vm_fixed_span_ptr() -> u32 {
+    crate::syscall::fixed_span_ptr()
 }
 
 /// The forked child exited: release its VM-local fds and pop the parent's

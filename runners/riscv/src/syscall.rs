@@ -2078,6 +2078,8 @@ unsafe fn sys_mmap(
         // again by the free list, and if it overlaps the bump frontier the
         // frontier moves past it so the next bump allocation can't alias it.
         free_list_remove(guest_addr, len);
+        FIXED_SPAN[0] = FIXED_SPAN[0].min(guest_addr);
+        FIXED_SPAN[1] = FIXED_SPAN[1].max(end);
         if guest_addr < vm.mmap_next_addr && end > vm.mmap_next_addr {
             vm.mmap_next_addr = end;
         }
@@ -2305,6 +2307,61 @@ static mut MMAP_FREE_COUNT: usize = 0;
 /// load / snapshot restore — so freed ranges from a prior image aren't reused).
 pub unsafe fn reset_mmap_free() {
     MMAP_FREE_COUNT = 0;
+    FIXED_SPAN = [u64::MAX, 0];
+}
+
+/// The span [lo, hi) every MAP_FIXED mapping of this image has covered (empty:
+/// lo > hi). A fixed mapping can sit anywhere — between the break and the mmap
+/// region, above the bump frontier — where nothing else would make a fork
+/// copy it. A serialized fork saves and restores it (the child's execve resets
+/// it): fixed_span_ptr.
+static mut FIXED_SPAN: [u64; 2] = [u64::MAX, 0];
+
+/// Address of the MAP_FIXED span (two u64s).
+pub fn fixed_span_ptr() -> u32 {
+    core::ptr::addr_of!(FIXED_SPAN) as u32
+}
+/// vm_fork_ranges' result: [count, start0, end0, start1, end1, …].
+static mut FORK_RANGES: [u64; 1 + 2 * 4] = [0; 1 + 2 * 4];
+
+/// The guest ranges [start, end) a fork copies into the child, or a
+/// serialized fork saves for the parent (the host scans them for non-zero
+/// pages): everything the program can have stored to. The
+/// image and the heap below the break; the mmap region up to its frontier;
+/// the MAP_FIXED span; the live stack (from 64 KiB below sp, or the whole
+/// stack reserve when sp is elsewhere: a thread's or a signal stack, while
+/// the main stack's frames still matter). Not copied, as on Linux nothing
+/// is there: the gap between the break and the mmap region (64 MiB, which a
+/// fork used to scan page by page), memory a shrinking brk or a munmap at
+/// the frontier gave back (it is zeroed when handed out again), the rest of
+/// the stack reserve. Ranges may overlap. Returns the table's address.
+pub unsafe fn fork_ranges(vm: &Vm) -> u32 {
+    let ram = vm.ram_size as u64;
+    let r = &mut *core::ptr::addr_of_mut!(FORK_RANGES);
+    let mut n = 0usize;
+    let mut push = |a: u64, b: u64| {
+        let b = b.min(ram);
+        if a < b && n < 4 {
+            r[1 + 2 * n] = a;
+            r[2 + 2 * n] = b;
+            n += 1;
+        }
+    };
+    if vm.brk_start == u64::MAX {
+        // No program image laid out (nothing loaded yet): below both frontiers.
+        push(0, vm.brk_current.max(vm.mmap_next_addr));
+    } else {
+        push(0, vm.brk_current.max(vm.brk_start));
+        push(vm.brk_start.saturating_add(BRK_SPAN).min(vm.mmap_next_addr), vm.mmap_next_addr);
+    }
+    if FIXED_SPAN[0] < FIXED_SPAN[1] {
+        push(FIXED_SPAN[0], FIXED_SPAN[1]);
+    }
+    let reserve = ram.saturating_sub(STACK_RESERVE);
+    let sp = vm.x[2];
+    push(if sp >= reserve && sp <= ram { sp.saturating_sub(65536) & PAGE_MASK } else { reserve }, ram);
+    r[0] = n as u64;
+    r.as_ptr() as u32
 }
 
 pub fn mmap_free_ptr() -> u32 {

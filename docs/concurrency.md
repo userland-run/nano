@@ -22,9 +22,12 @@ What it does, in the host (`runners/riscv/host/nanovm.mjs`, `fs-dispatch.mjs`):
 
 - **The process table.** A fork creates a process record with its own instance and memory;
   the host switches `_exports` / `_memory` per process.
-- **fork** copies the parent's used memory into a new instance; the decoded-block cache is
-  not copied. **vfork** is handled as fork, with the parent waiting until the child execs or
-  exits.
+- **fork** copies into a new instance what the parent can have written: the image and
+  heap, the mmap region, MAP_FIXED mappings and the live stack (`vm_fork_ranges`), and the
+  Rust statics except the decoded-block cache, the shadow stack and the terminal grid
+  (`vm_fork_skip`). The child starts with an empty block cache. fork+exit+wait takes about
+  0.3 ms, fork+exec of BusyBox `true` about 1.2 ms (`bench/sys`, Apple M3 Max, Node 24).
+  **vfork** is handled as fork, with the parent waiting until the child execs or exits.
 - **The scheduler** gives each process one 100,000-instruction slice in turn. When every
   process is parked, it sleeps 1 ms.
 - **Parking.** Reading an empty pipe that still has a writer, writing a full pipe (64 KiB)
@@ -41,26 +44,30 @@ Limits, and what the default switch needs:
   serialized: that state lives in Rust statics, so a copy would split it between parent and
   child. Forking servers (busybox httpd) work this way. Moving the socket table to a shared
   owner removes the fallback.
-- **Memory.** A fork copies only the parent's non-zero 4 KiB pages; a fresh Memory's
-  untouched pages cost nothing. A forked shell costs about 12.7 MiB RSS (nine live
-  processes: +101 MiB). Copying every used page cost 77.8 MiB each (+623 MiB). That is
-  workable on desktop; iOS Safari still needs measuring before this becomes the default.
+- **Memory.** A fork copies only the non-zero 4 KiB pages of those ranges; a fresh
+  Memory's untouched pages cost nothing. A child costs the memory its parent had written
+  plus about 1.4 MiB RSS (eight children of a small program: +11 MiB). Before the copy was
+  limited to the ranges above, the block-cache reset and the terminal grid made that about
+  12 MiB per child; copying every used page cost 77.8 MiB each. iOS Safari still needs
+  measuring.
 - **Threads.** CLONE_VM threads are still cooperative inside one instance (Stage C).
 
 ## Today: serialized fork
 
 `clone` without `CLONE_VM` snapshots the parent and runs the child in place:
 
-- the Vm struct, the used RAM and a few Rust statics, kept on `_forkStack`
+- the Vm struct, the non-zero pages of the ranges an instance fork copies, and a few Rust
+  statics, kept on `_forkStack`
 - the child runs on the same wasm instance
-- the parent is restored when the child exits
+- the parent is restored when the child exits: the pages the child made non-zero in its
+  ranges, the parent's and the stack area are zeroed, then the parent's pages written back
 
 Consequences:
 
 - **Pipelines run one stage at a time.** `seq 100000 | tail -1` works because the writer
   finishes before the reader starts. `yes | head -1` never terminates: `yes` fills the pipe
   before `head` exists.
-- **fork+exec costs about 130 ms** (50 iterations of `/bin/true` in a shell loop: 6.5 s).
+- **fork+exec costs about 1.2 ms** (fork+exit+wait about 0.6 ms; `bench/sys`).
 - **Guest threads** (`CLONE_VM`) are cooperative on one host thread. Four Node.js
   `worker_threads` finish, in 71.8 s.
 

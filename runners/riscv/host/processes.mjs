@@ -61,6 +61,47 @@ function countRefs(w, t1, t2, id, mask, want, limit) {
   return n;
 }
 
+const PAGE = 4096;
+/** The stack area below the stack top (syscall.rs STACK_RESERVE, the RLIMIT_STACK reported). */
+const STACK_RESERVE = 8 << 20;
+
+/**
+ * Call fn(start, end) for each maximal run of 4 KiB pages in [from, to) of
+ * `bytes` (byte offsets) holding a non-zero byte; `words` views the same
+ * buffer. Whole pages are tested eight words per step (4-5x faster than one).
+ */
+function forNonZeroRuns(bytes, words, from, to, fn) {
+  if (to <= from) return;
+  let run = -1; // start of a run of non-zero pages
+  for (let pg = from; pg < to; pg += PAGE) {
+    const end = Math.min(pg + PAGE, to);
+    let nonzero = false;
+    if ((pg & 3) === 0 && end - pg === PAGE) {
+      for (let w = pg >> 2, we = end >> 2; w < we; w += 8) {
+        if ((words[w] | words[w + 1] | words[w + 2] | words[w + 3] | words[w + 4] | words[w + 5] | words[w + 6] | words[w + 7]) !== 0) { nonzero = true; break; }
+      }
+    } else if ((pg & 3) === 0 && (end & 3) === 0) {
+      for (let w = pg >> 2, we = end >> 2; w < we; w++) if (words[w] !== 0) { nonzero = true; break; }
+    } else {
+      for (let b = pg; b < end; b++) if (bytes[b] !== 0) { nonzero = true; break; }
+    }
+    if (nonzero) { if (run < 0) run = pg; }
+    else if (run >= 0) { fn(run, pg); run = -1; }
+  }
+  if (run >= 0) fn(run, to);
+}
+
+/** [start, end) ranges sorted and merged where they overlap or touch; empty ones dropped. */
+function mergeRanges(ranges) {
+  const merged = [];
+  for (const [a, b] of ranges.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0])) {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else merged.push([a, b]);
+  }
+  return merged;
+}
+
 /** A process's turn on the main thread when others are ready too (_turnOver). */
 const TURN_MS = 2;
 
@@ -217,27 +258,26 @@ class ProcessMethods {
     // high-water mark is mostly pages it never wrote (a shell: ~78 MiB copied
     // in full, a few MiB of it real).
     const words = new Int32Array(this._memory.buffer);
-    const PAGE = 4096;
-    const copy = (from, to) => {
-      if (to <= from) return;
-      let run = -1; // start of a run of non-zero pages
-      for (let pg = from; pg < to; pg += PAGE) {
-        const end = Math.min(pg + PAGE, to);
-        let nonzero = false;
-        if ((pg & 3) === 0 && (end & 3) === 0) {
-          for (let w = pg >> 2, we = end >> 2; w < we; w++) if (words[w] !== 0) { nonzero = true; break; }
-        } else {
-          for (let b = pg; b < end; b++) if (src[b] !== 0) { nonzero = true; break; }
-        }
-        if (nonzero) { if (run < 0) run = pg; }
-        else if (run >= 0) { dst.set(src.subarray(run, pg), run); run = -1; }
-      }
-      if (run >= 0) dst.set(src.subarray(run, to), run);
-    };
-    copy(0, Math.min(bStart || this._ramPtr, this._ramPtr));
-    if (bEnd) copy(bEnd, this._ramPtr);
-    copy(this._ramPtr, this._ramPtr + lowEnd);
-    copy(this._ramPtr + stackStart, src.length);
+    const copy = (from, to) => forNonZeroRuns(src, words, from, to, (a, b) => dst.set(src.subarray(a, b), a));
+    // The Rust statics below guest RAM, minus what the child doesn't need
+    // (vm_fork_skip: the shadow stack, the block cache and code-page table —
+    // the child starts with an empty cache — and the terminal grid, which only
+    // its owner uses); an older build skips the block cache only.
+    const fresh = !!(X.vm_fork_child_blocks && X.vm_fork_skip);
+    const skip = [[bStart, bEnd]];
+    if (fresh) {
+      const at = X.vm_fork_skip() >>> 0, t = new Uint32Array(this._memory.buffer, at, 1 + 2 * 8);
+      for (let i = 0; i < t[0]; i++) skip.push([t[1 + 2 * i], t[2 + 2 * i]]);
+    }
+    let from = 0;
+    for (const [a, b] of skip.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0])) {
+      copy(from, Math.min(a, this._ramPtr));
+      from = Math.max(from, b);
+    }
+    copy(from, this._ramPtr);
+    for (const [a, b] of this._forkGuestRanges(pdv, lowEnd, stackStart)) copy(this._ramPtr + a, this._ramPtr + b);
+    // After guest RAM: the Vm struct and the host's scratch.
+    copy(this._ramPtr + this._ramSize, src.length);
     const instance = await WebAssembly.instantiate(this._module, {
       env: { ...this._importEnv, memory, console_write: (fd, ptr, len) => this._consoleWrite(memory, fd, ptr, len) },
     });
@@ -254,7 +294,8 @@ class ProcessMethods {
     this._procs.push(child);
     this._switchTo(child);
     const cX = this._exports, cdv = new DataView(this._memory.buffer);
-    if (cX.vm_reset_blocks) cX.vm_reset_blocks();
+    if (fresh) cX.vm_fork_child_blocks();
+    else if (cX.vm_reset_blocks) cX.vm_reset_blocks();
     if (cX.vm_set_pid) cX.vm_set_pid(v, childPid, parentPid);
     // Pending terminal input stays with the terminal (tty-device.mjs), not copied;
     // timers and CPU time aren't inherited either.
@@ -266,6 +307,39 @@ class ProcessMethods {
     this._setA0(cdv, 0);
     cdv.setInt32(v + VM.status, STATUS_OK, true);
     this._switchTo(parent);
+  }
+
+  /**
+   * The guest ranges [start, end) a fork copies, merged: what the emulator
+   * says the program can have written (vm_fork_ranges: image + heap, mmap
+   * region, MAP_FIXED span, live stack — not the unmapped gap after the
+   * break, which made every fork scan 64 MiB of zeros), or with an older
+   * build everything below both frontiers and the stack from 64 KiB below sp.
+   */
+  /** [lowEnd, stackStart] of the current process: below both frontiers, and the stack from 64 KiB below sp. */
+  _forkFrontiers() {
+    const dv = new DataView(this._memory.buffer), v = this._vmPtr;
+    const brk = Number(dv.getBigUint64(v + VM.brk_current, true));
+    const mmapNext = Number(dv.getBigUint64(v + VM.mmap_next_addr, true));
+    const lowEnd = Math.min(Math.max(brk, mmapNext), this._ramSize);
+    const sp = Number(dv.getBigUint64(v + REG(2), true));
+    return [lowEnd, Math.max(lowEnd, (sp - 65536) & ~0xfff)];
+  }
+
+  _forkGuestRanges(dv, lowEnd, stackStart) {
+    const X = this._exports;
+    let ranges;
+    if (X.vm_fork_ranges) {
+      const at = X.vm_fork_ranges(this._vmPtr) >>> 0;
+      const n = Number(dv.getBigUint64(at, true));
+      ranges = [];
+      for (let i = 0; i < n; i++) {
+        ranges.push([Number(dv.getBigUint64(at + 8 + 16 * i, true)), Number(dv.getBigUint64(at + 16 + 16 * i, true))]);
+      }
+    } else {
+      ranges = [[0, lowEnd], [stackStart, this._ramSize]];
+    }
+    return mergeRanges(ranges);
   }
 
   /** A vfork child exec'd or exited: its parent's clone() returns now. */
@@ -494,16 +568,27 @@ class ProcessMethods {
     // Page permissions live in a Rust static too, and the child's execve resets them.
     const protLen = X.vm_prot_len?.() ?? 0;
     const prot = protLen ? new Uint8Array(this._memory.buffer, X.vm_prot_ptr(), protLen).slice() : null;
+    // Guest memory: the non-zero pages of what the program can have written
+    // (_forkGuestRanges), not everything below both frontiers (64 MiB and more:
+    // the gap after the break) and the stack.
+    const ranges = this._forkGuestRanges(dv, lowEnd, stackStart);
+    const bytes = new Uint8Array(this._memory.buffer), words = new Int32Array(this._memory.buffer);
+    const runs = [];
+    for (const [a, b] of ranges) {
+      forNonZeroRuns(bytes, words, this._ramPtr + a, this._ramPtr + b, (x, y) => runs.push([x - this._ramPtr, bytes.slice(x, y)]));
+    }
+    // The MAP_FIXED span is a Rust static too, which the child's execve resets.
+    const fixedSpan = X.vm_fixed_span_ptr ? new Uint8Array(this._memory.buffer, X.vm_fixed_span_ptr(), 16).slice() : null;
     return {
       vmStruct: new Uint8Array(this._memory.buffer, v, VM_STRUCT_SIZE).slice(),
-      lowRAM: new Uint8Array(this._memory.buffer, this._ramPtr, lowEnd).slice(),
-      stackRAM: new Uint8Array(this._memory.buffer, this._ramPtr + stackStart, this._ramSize - stackStart).slice(),
-      lowEnd,
-      stackStart,
+      ranges,
+      runs,
+      sp,
       sigState,
       sigAddr,
       mmapFree,
       prot,
+      fixedSpan,
     };
   }
 
@@ -513,24 +598,26 @@ class ProcessMethods {
     // and after an execve, a different image lives at the same addresses — so
     // the parent must not resume on the child's cached blocks.
     if (this._exports.vm_reset_blocks) this._exports.vm_reset_blocks();
-    const mem = new Uint8Array(this._memory.buffer);
+    const mem = new Uint8Array(this._memory.buffer), words = new Int32Array(this._memory.buffer);
+    // The child ran in place (after an execve, a fresh image grew its own heap,
+    // mmap region and stack here). Everything it can have written — its own
+    // ranges now, the parent's, the stack area the parent's stack grows into —
+    // reads as zero again (only its non-zero pages are touched), then the
+    // parent's saved pages go back: the parent's memory is as it was, and the
+    // rest as fresh as before the fork.
+    const childRanges = this._forkGuestRanges(new DataView(this._memory.buffer), ...this._forkFrontiers());
+    const stackLo = Math.max(0, this._ramSize - STACK_RESERVE);
+    const parentStack = Math.max(stackLo, (snap.sp - 65536) & ~0xfff);
+    const dirty = mergeRanges([...childRanges, ...snap.ranges, [stackLo, parentStack]]);
+    for (const [a, b] of dirty) forNonZeroRuns(mem, words, this._ramPtr + a, this._ramPtr + Math.min(b, this._ramSize), (x, y) => mem.fill(0, x, y));
     mem.set(snap.vmStruct, this._vmPtr);
-    mem.set(snap.lowRAM, this._ramPtr);
-    // Zero the gap between the parent's heap/mmap top and its stack. The child
-    // ran in-place — execve loaded a fresh image that grew its own heap/stack
-    // through this region — so it holds the child's garbage. The parent treats
-    // this as free memory and expects zeroed pages when it later grows brk/stack
-    // into it; leaving child bytes here corrupts the parent nondeterministically.
-    // Mirrors the gap-zero in restoreAndRun()'s persistence restore.
-    if (snap.stackStart > snap.lowEnd) {
-      mem.fill(0, this._ramPtr + snap.lowEnd, this._ramPtr + snap.stackStart);
-    }
-    if (snap.stackRAM.length) mem.set(snap.stackRAM, this._ramPtr + snap.stackStart);
+    for (const [at, bytes] of snap.runs) mem.set(bytes, this._ramPtr + at);
     // The child's munmap/execve can change the free list independently of
     // the frontier in vmStruct. Restore it even when the parent had no entries.
     const X = this._exports;
     if (snap.mmapFree) mem.set(snap.mmapFree, X.vm_mmap_free_ptr());
     X.vm_mmap_free_set_size?.(snap.mmapFree?.length ?? 0);
+    if (snap.fixedSpan) mem.set(snap.fixedSpan, X.vm_fixed_span_ptr());
     if (X.vm_prot_restored) {
       if (snap.prot) mem.set(snap.prot, X.vm_prot_ptr());
       X.vm_prot_restored(snap.prot?.length ?? 0);
