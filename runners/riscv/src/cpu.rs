@@ -837,6 +837,10 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
     mem::set_page0_unmapped(vm.page0_unmapped != 0);
     let mut pc = vm.pc;
     let mut remaining = budget;
+    // The budget a stop leaves unused (0 when it runs out): the host's
+    // scheduler tells a process that keeps stopping for the host from one
+    // that computes (parallel.mjs).
+    vm.insn_budget = 0;
 
     // Load registers into locals for hot path
     let mut x = vm.x;
@@ -868,6 +872,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
         if BLOCKS[bidx].len > 0 {
             pc = exec_block(&mut BLOCKS[bidx], base, &mut x, &mut f, &mut fcsr, vm, &mut remaining);
             if vm.status != STATUS_OK && vm.status != STATUS_RUNNING {
+                vm.insn_budget = remaining.max(0);
                 remaining = 0;
                 break;
             }
@@ -1074,6 +1079,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
                         f = vm.f;
                         fcsr = vm.fcsr;
                         if vm.status != STATUS_OK && vm.status != STATUS_RUNNING {
+                            vm.insn_budget = remaining.max(0);
                             remaining = 0;
                             break;
                         }

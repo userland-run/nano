@@ -30,9 +30,7 @@ export const fsDispatch = {
     this._blockedOnNet = false;   // set true below when a net read parks awaiting a stream chunk
     const reqPtr = this._vmPtr + VM.fs_request;
     // One DataView per process memory (a new one per request showed in profiles).
-    const cur = this._cur, buf = this._memory.buffer;
-    if (cur.dvBuf !== buf) { cur.dvBuf = buf; cur.dv = new DataView(buf); }
-    const dv = cur.dv;
+    const dv = this._procDv(this._cur);
     const ramPtr = this._ramPtr;
     const memfs = this._memfs;
 

@@ -9,7 +9,7 @@
 
 import { VM } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
-import { VM_STRUCT_SIZE, FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_PIPE, FD_CLOEXEC, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, STATUS_OK, REG, FD_TYPE_SOCKET, FD_TYPE_EPOLL, FD_TYPE_EVENTFD, FD_TYPE_TIMERFD } from "./vm-constants.mjs";
+import { VM_STRUCT_SIZE, FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_PIPE, FD_CLOEXEC, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, STATUS_OK, STATUS_RUNNING, REG, FD_TYPE_SOCKET, FD_TYPE_EPOLL, FD_TYPE_EVENTFD, FD_TYPE_TIMERFD } from "./vm-constants.mjs";
 
 // ---- Fast fd-table scans ----
 // Pipe reader/writer counts and description refcounts are computed on demand by
@@ -60,6 +60,9 @@ function countRefs(w, t1, t2, id, mask, want, limit) {
   }
   return n;
 }
+
+/** A process's turn on the main thread when others are ready too (_turnOver). */
+const TURN_MS = 2;
 
 class ProcessMethods {
   /** countRefs over every live fd table: the current process's, the other instances', suspended fork parents'. */
@@ -131,6 +134,39 @@ class ProcessMethods {
     return false;
   }
 
+
+  /**
+   * Whether the current process's turn is over, with several processes: it
+   * can't run on (a request waiting for the host, a park, an exit, a vfork
+   * child to wait for, a bridged program), it has had TURN_MS, or (parallel)
+   * another process's Worker slice is back and waits to be handled. A process
+   * whose requests complete at once keeps running, as on Linux until its time
+   * slice ends or it blocks: switching after every request made a pipe reader
+   * wake for every write (64 B at a time) and re-polled every parked process.
+   */
+  _turnOver() {
+    const p = this._cur;
+    if (p.vforkChild || p.bridged || !this._procs.includes(p)) return true;
+    const st = this._vmStatusOf(p);
+    if (st !== STATUS_OK && st !== STATUS_RUNNING) return true;
+    if (performance.now() - this._turnStart >= TURN_MS) return true;
+    if (this._parallelOn && this._parallelOn()) {
+      for (const q of this._procs) if (q !== p && q.slice) return true;
+    }
+    return false;
+  }
+
+  /** A DataView of process `p`'s memory, kept until the memory grows. */
+  _procDv(p) {
+    const buf = p === this._cur ? this._memory.buffer : p.memory.buffer;
+    if (p.dvBuf !== buf) { p.dvBuf = buf; p.dv = new DataView(buf); }
+    return p.dv;
+  }
+
+  /** Process `p`'s vm status (STATUS_*), from its memory. */
+  _vmStatusOf(p) {
+    return this._procDv(p).getInt32(this._vmPtr + VM.status, true);
+  }
 
   /** Round-robin: switch to the next process that isn't waiting for a vfork child. */
   _nextProc() {
@@ -205,7 +241,9 @@ class ProcessMethods {
     const instance = await WebAssembly.instantiate(this._module, {
       env: { ...this._importEnv, memory, console_write: (fd, ptr, len) => this._consoleWrite(memory, fd, ptr, len) },
     });
-    const child = { pid: childPid, ppid: parentPid, exports: instance.exports, memory, parked: false, vforkChild: 0 };
+    // hostBound: its first slices run on the main thread (parallel.mjs) — most
+    // children exec or exit after a few syscalls; one that computes moves to a Worker.
+    const child = { pid: childPid, ppid: parentPid, exports: instance.exports, memory, parked: false, vforkChild: 0, hostBound: true };
     // Parent: clone() returns the child's pid (a vfork parent only once the child execs or exits).
     if (vfork) parent.vforkChild = childPid;
     else {

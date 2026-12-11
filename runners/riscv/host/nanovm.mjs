@@ -179,6 +179,7 @@ class NanoVM {
     this._procs = [this._rootProc];
     this._cur = this._rootProc;
     this._rr = 0;
+    this._turnStart = 0; // when the current process's turn began (_turnOver)
     this._idleParks = 0;
     // Run-loop pacing (see _maybeYield / _idleSleep): when the loop last let the
     // host's event loop run, and the resolver of an idle sleep that a host event
@@ -1499,8 +1500,11 @@ class NanoVM {
       if (this._runId !== myRunId) {
         return { exitCode: -1, stdout: this._stdout, cancelled: true };
       }
-      // Several guest processes (fork: "instances"): one budget slice each, in turn.
-      if (this._procs.length > 1) this._nextProc();
+      // Several guest processes (fork: "instances"): each runs for a turn (_turnOver).
+      if (this._procs.length > 1 && this._turnOver()) {
+        this._nextProc();
+        this._turnStart = performance.now();
+      }
       this._checkBridgeFeeds();
       // ^C / ^\ typed since the last turn: to the foreground process group.
       if (this._ttySignals && this._ttySignals.length) {

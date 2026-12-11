@@ -23,6 +23,11 @@ import { VM } from "./vm-layout.generated.mjs";
 import { STATUS_OK, STATUS_RUNNING, SC_LEDGER } from "./vm-constants.mjs";
 
 const PIPE_SLOTS = 4096;
+/**
+ * A slice that stops for the host after fewer instructions than this marks its
+ * process host-bound (a quarter of the run loop's 100k budget).
+ */
+const HOST_BOUND_INSNS = 25_000;
 /** Idle Workers kept for the next fork; more are terminated. */
 const POOL_MAX = 4;
 /** The table's seqlock word, after the (id, state) pairs: odd while being rewritten. */
@@ -186,30 +191,77 @@ class ParallelMethods {
   /** Whether `q` can run a slice now: not parked, not waiting for the host. */
   _runnable(q) {
     if (q.parked || q.inflight || q.slice || q.bridged) return false;
-    const st = new DataView(q.memory.buffer).getInt32(this._vmPtr + VM.status, true);
+    const st = this._vmStatusOf(q);
     return st === STATUS_OK || st === STATUS_RUNNING;
   }
 
   /**
    * Run (or finish) one slice of the current process `p` with the others
-   * running in parallel: every other runnable forked process gets a slice in
-   * its Worker first. Returns the slice's trap, if any ({ name, message }).
+   * running in parallel: every other runnable compute-bound forked process
+   * gets a slice in its Worker first. Returns the slice's trap, if any
+   * ({ name, message }).
+   *
+   * Workers are for computing. A process whose slices keep stopping early for
+   * the host (a syscall the dispatcher serves) runs on the main thread, which
+   * has its own instance on the process's memory: in its Worker each request
+   * costs a postMessage round trip, ~20x the request (a forwarded read 0.7 us
+   * here, ~15 us there). A new child starts that way too, so a fork+exec or a
+   * short-lived child never waits for a Worker to attach. Each slice re-decides:
+   * one that runs out its budget moves the process (back) to its Worker.
    */
   async _parallelStep(p, budget) {
     for (const q of this._procs) {
-      if (q === p || q === this._rootProc) continue;
+      if (q === p || q === this._rootProc || q.hostBound) continue;
       if (!q.worker) { if (!q.attaching && this._runnable(q)) this._attachWorker(q); continue; }
       if (this._runnable(q)) this._dispatchSlice(q, budget);
     }
     if (p === this._rootProc) return this._localStep(p, budget);
-    if (!p.worker) await this._attachWorker(p);
-    // No Worker after all (they failed): this process runs on the main thread.
-    if (!p.worker && !p.inflight && !p.slice) return this._localStep(p, budget);
-    if (!p.inflight && !p.slice) this._dispatchSlice(p, budget);
-    const res = p.slice ?? (await p.inflight);
+    // A slice that ran in p's Worker: its outcome.
+    if (p.inflight || p.slice) return this._finishWorkerSlice(p, await this._sliceOf(p), budget);
+    // Host-bound, or waiting on the host (a parked request: vm_step does nothing): here.
+    const st = this._vmStatusOf(p);
+    const runs = st === STATUS_OK || st === STATUS_RUNNING;
+    if (p.hostBound || !runs) {
+      const trap = this._localStep(p, budget);
+      if (runs) this._noteSlice(p, budget);
+      return trap;
+    }
+    // Computing without a Worker yet: start attaching one and run this slice
+    // here meanwhile (spawning a Worker takes milliseconds); without Workers
+    // (they failed) the process stays on the main thread.
+    if (!p.worker) {
+      if (!p.attaching) this._attachWorker(p);
+      const trap = this._localStep(p, budget);
+      this._noteSlice(p, budget);
+      return trap;
+    }
+    this._dispatchSlice(p, budget);
+    return this._finishWorkerSlice(p, await this._sliceOf(p), budget);
+  }
+
+  /** The result of p's Worker slice (already back, or awaited). */
+  _sliceOf(p) {
+    return p.slice ?? p.inflight;
+  }
+
+  _finishWorkerSlice(p, res, budget) {
     p.slice = null;
     this._applySliceOutput(res);
+    this._noteSlice(p, budget);
     return res.trap;
+  }
+
+  /**
+   * After a slice of `p` ran: host-bound if it stopped for the host (not
+   * running, not out of budget) having executed fewer than HOST_BOUND_INSNS
+   * instructions (vm.insn_budget holds what the stop left unused; an older
+   * build leaves 0, so nothing counts as host-bound there).
+   */
+  _noteSlice(p, budget) {
+    const dv = this._procDv(p);
+    const st = dv.getInt32(this._vmPtr + VM.status, true);
+    const left = dv.getInt32(this._vmPtr + VM.insn_budget, true);
+    p.hostBound = st !== STATUS_OK && st !== STATUS_RUNNING && budget - left < HOST_BOUND_INSNS;
   }
 
   /** One slice of the current process on the main thread. */

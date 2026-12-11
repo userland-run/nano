@@ -109,7 +109,7 @@ pub struct Vm {
     pub _fp_pad: u32,
     pub status: i32,             // VM status code
     pub exit_code: i32,          // process exit code
-    pub insn_budget: i32,        // instructions remaining
+    pub insn_budget: i32,        // budget the last vm_step left unused when it stopped early (a syscall for the host, a fault); 0 when it ran out
     pub _budget_pad: i32,
     pub fault_pc: u64,
     pub fault_addr: u64,
