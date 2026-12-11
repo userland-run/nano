@@ -15,6 +15,9 @@
 
 import { workerContext } from "../../../kernel/platform.mjs";
 
+/** performance.timeOrigin, read once (its getter is slow; host_now_ms runs twice per slice). */
+const TIME_ORIGIN = performance.timeOrigin;
+
 // No top-level await: bundlers may build a worker entry as a classic script
 // (Vite's default worker format is IIFE). A failed start is rethrown as an
 // uncaught error, which the parent sees as the Worker's error event.
@@ -74,7 +77,7 @@ async function main() {
           }
         },
         host_pipe_state(id) { return pipeState(id); },
-        host_now_ms() { return performance.timeOrigin + performance.now(); },
+        host_now_ms() { return TIME_ORIGIN + performance.now(); },
         emscripten_date_now() { return Date.now(); },
         // The guest may reuse its buffer before the main thread looks: copy now,
         // and the bytes travel with the slice's result, in order.

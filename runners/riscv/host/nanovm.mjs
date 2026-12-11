@@ -33,6 +33,8 @@ import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
 
 /** How often a busy run loop lets the host's event loop run (ms of guest work). */
 const YIELD_EVERY_MS = 8;
+/** performance.timeOrigin, read once: its getter is far slower than performance.now() (host_now_ms runs twice per vm_step). */
+const TIME_ORIGIN = performance.timeOrigin;
 
 // ============================================================
 // NanoVM class
@@ -150,7 +152,7 @@ class NanoVM {
         host_random_fill(ptr, len) { randomFill(self._memory.buffer, ptr >>> 0, len >>> 0); },
         host_pipe_state(id) { return self._pipeState(id); },
         // Wall-clock ms with sub-ms precision that never jumps back (the guest's clocks).
-        host_now_ms() { return performance.timeOrigin + performance.now(); },
+        host_now_ms() { return TIME_ORIGIN + performance.now(); },
         emscripten_date_now() { return Date.now(); }, // pre-ABI-1 wasm builds only
         // This instance's memory: the terminal owner echoes while another
         // process may be current (a forked instance gets its own closure).
@@ -2047,7 +2049,14 @@ class NanoVM {
   // ============================================================
 
   _setA0(dv, value) {
-    dv.setBigInt64(this._vmPtr + REG(10), BigInt(value), true);
+    const o = this._vmPtr + REG(10);
+    if ((value | 0) === value) {
+      // Almost every result fits 32 bits: two int32 stores, no BigInt.
+      dv.setInt32(o, value, true);
+      dv.setInt32(o + 4, value >> 31, true);
+    } else {
+      dv.setBigInt64(o, BigInt(value), true);
+    }
   }
 
   /**

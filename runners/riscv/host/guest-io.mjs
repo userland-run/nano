@@ -11,12 +11,14 @@ import { VM } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
 import { FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_CLOEXEC, O_CLOEXEC, AT_FDCWD, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, CWD_SIZE } from "./vm-constants.mjs";
 
+/** One decoder for guest strings (a TextDecoder per call cost more than the decode). */
+const UTF8 = new TextDecoder();
+
 class GuestIoMethods {
   _readCwd() {
     const cwdBytes = new Uint8Array(this._memory.buffer, this._vmPtr + VM.cwd, CWD_SIZE);
-    let end = 0;
-    while (end < CWD_SIZE && cwdBytes[end] !== 0) end++;
-    return new TextDecoder().decode(cwdBytes.slice(0, end)) || "/";
+    const end = cwdBytes.indexOf(0);
+    return UTF8.decode(cwdBytes.slice(0, end < 0 ? CWD_SIZE : end)) || "/";
   }
 
   /**
@@ -137,7 +139,7 @@ class GuestIoMethods {
     // The browser's TextDecoder rejects views backed by the SharedArrayBuffer
     // that `_memory.buffer` is (WASM memory is shared:true). Node's is lenient,
     // so this only bites in the browser (e.g. reading execve argv).
-    return new TextDecoder().decode(view.slice(0, e));
+    return UTF8.decode(view.slice(0, e));
   }
 
   /**
@@ -169,8 +171,9 @@ class GuestIoMethods {
   /** Read a NUL-terminated string of at most `cap` bytes at linear address `ptr`. */
   _readPathAt(ptr, cap) {
     const bytes = new Uint8Array(this._memory.buffer, ptr, cap);
-    let e = 0; while (e < cap && bytes[e] !== 0) e++;
-    return e > 0 ? new TextDecoder().decode(bytes.slice(0, e)) : "";
+    let e = bytes.indexOf(0);
+    if (e < 0) e = cap;
+    return e > 0 ? UTF8.decode(bytes.slice(0, e)) : "";
   }
 }
 

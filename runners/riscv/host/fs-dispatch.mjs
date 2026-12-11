@@ -13,13 +13,26 @@ import { ERRNO } from "../../../kernel/index.mjs";
 import { FD_TYPE_NONE, FD_TYPE_STDIN, FD_TYPE_STDERR, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_SOCKET, FD_TYPE_PIPE, O_APPEND, SETFL_MASK, AT_FDCWD, SNAPSHOT_SENTINEL_FD, NET_SENTINEL_FD, AT_EMPTY_PATH, MAX_FDS, vmStatus, STATUS_OK, STATUS_FS_PENDING, SYS_DUP3, SYS_FCNTL, SYS_CHDIR, SYS_MMAP, SYS_CLONE, SYS_EXECVE, SYS_WAIT4, SYS_MKDIRAT, SYS_UNLINKAT, SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_STATFS, SYS_FSTATFS, SYS_SETPGID, SYS_GETPGID, SYS_GETSID, SYS_SETSID, SYS_IOCTL, SYS_WAITID, SYS_FCHDIR, SYS_FLOCK, SYS_FALLOCATE, SYS_MEMFD_CREATE, SYS_CLOSE_RANGE, O_CLOEXEC, SYS_MSYNC, SYS_MUNMAP, SYS_PSELECT6, SYS_SENDFILE, SYS_COPY_FILE_RANGE, SYS_INOTIFY_INIT1, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_RM_WATCH, SYS_SYMLINKAT, SYS_LINKAT, SYS_TRUNCATE, SYS_FTRUNCATE, SYS_FCHMOD, SYS_OPENAT, SYS_CLOSE, SYS_GETDENTS64, SYS_LSEEK, SYS_READ, SYS_NANOSLEEP, SYS_KILL, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, VM_PID_OFF, SYS_CLOCK_NANOSLEEP, FD_TYPE_TIMERFD, O_NONBLOCK, SYS_WRITE, SYS_PPOLL, SYS_PREAD64, SYS_PWRITE64, SYS_READV, SYS_WRITEV, SYS_PREADV, SYS_PWRITEV, SYS_READLINKAT, SYS_NEWFSTATAT, SYS_FSTAT, SYS_UTIMENSAT, SYS_RENAMEAT2, SYS_STATX, REG, CWD_SIZE } from "./vm-constants.mjs";
 import { statfsOf, writeStatfs } from "./statfs.mjs";
 
+/** Path-taking *at() syscalls: a relative path resolves against the request's dirfd (its fd field). */
+const AT_CALLS = new Set([SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
+  SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE]);
+/**
+ * Every request that carries a path (execve/chdir/statfs/inotify/memfd use the
+ * cwd). The emulator stages a path only for these; for the rest the path
+ * buffer holds a stale one, so it isn't decoded (that was half a read()'s cost).
+ */
+const PATH_CALLS = new Set([...AT_CALLS, SYS_EXECVE, SYS_CHDIR, SYS_STATFS, SYS_INOTIFY_ADD_WATCH, SYS_MEMFD_CREATE]);
+
 export const fsDispatch = {
   _processFsRequestInner() {
     const X = this._exports;
     this._blockedOnStdin = false; // set true below when a stdin read parks (idle prompt)
     this._blockedOnNet = false;   // set true below when a net read parks awaiting a stream chunk
-    const reqPtr = X.vm_fs_request_ptr(this._vmPtr);
-    const dv = new DataView(this._memory.buffer);
+    const reqPtr = this._vmPtr + VM.fs_request;
+    // One DataView per process memory (a new one per request showed in profiles).
+    const cur = this._cur, buf = this._memory.buffer;
+    if (cur.dvBuf !== buf) { cur.dvBuf = buf; cur.dv = new DataView(buf); }
+    const dv = cur.dv;
     const ramPtr = this._ramPtr;
     const memfs = this._memfs;
 
@@ -36,8 +49,9 @@ export const fsDispatch = {
     // run loop re-polls (and yields to the event loop so keystrokes can arrive).
     // A blocking socket read parked waiting for data (e.g. the next chunk of
     // a streamed injected request): push queued request bytes, then retry.
-    if (X.vm_io_retry && syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS &&
-        this._fdRead(dv, gfd).fd_type === FD_TYPE_SOCKET) {
+    // read()'s fd entry, read once for the checks below and the READ case.
+    const readFe = syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS ? this._fdRead(dv, gfd) : null;
+    if (X.vm_io_retry && readFe && readFe.fd_type === FD_TYPE_SOCKET) {
       this._pollConnections();
       X.vm_io_retry(this._vmPtr);
       this._blockedOnSocket = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
@@ -47,7 +61,7 @@ export const fsDispatch = {
     // retry; while still pending, the run loop sleeps a moment.
     if (X.vm_io_retry && (syscallNr === SYS_NANOSLEEP || syscallNr === SYS_CLOCK_NANOSLEEP ||
         syscallNr === SYS_RT_SIGSUSPEND || syscallNr === SYS_RT_SIGTIMEDWAIT ||
-        (syscallNr === SYS_READ && gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_TIMERFD))) {
+        (readFe && readFe.fd_type === FD_TYPE_TIMERFD))) {
       X.vm_io_retry(this._vmPtr);
       this._blockedOnTimer = vmStatus(X, this._vmPtr) === STATUS_FS_PENDING;
       return;
@@ -62,7 +76,7 @@ export const fsDispatch = {
     }
     if (X.vm_io_retry && (syscallNr === SYS_READ || syscallNr === SYS_PPOLL || syscallNr === SYS_PSELECT6)) {
       const isStdin = syscallNr === SYS_PPOLL || syscallNr === SYS_PSELECT6 ||
-        (gfd >= 0 && gfd < MAX_FDS && this._fdRead(dv, gfd).fd_type === FD_TYPE_STDIN);
+        (readFe !== null && readFe.fd_type === FD_TYPE_STDIN);
       if (isStdin) {
         // A process in another instance than the terminal's owner gets the
         // owner's ready input first (tty-device.mjs).
@@ -81,15 +95,12 @@ export const fsDispatch = {
       dv.setInt32(this._vmPtr + VM.status, STATUS_OK, true);
     };
 
-    // The request's paths (PATH_MAX, NUL-terminated) in the wasm's path buffers.
-    const rawPath = this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap());
+    // The request's paths (PATH_MAX, NUL-terminated) in the wasm's path buffers,
+    // for the syscalls that carry one (PATH_CALLS).
+    const hasPath = PATH_CALLS.has(syscallNr);
+    const rawPath = hasPath ? this._readPathAt(X.vm_fs_path_ptr(), X.vm_fs_path_cap()) : "";
     const rawPath2 = () => this._readPathAt(X.vm_fs_path2_ptr(), X.vm_fs_path_cap());
-
-    // Path-taking *at() syscalls resolve relative paths against their dirfd
-    // (the request's fd field); execve/chdir and the rest use the cwd.
-    const AT_CALLS = [SYS_OPENAT, SYS_NEWFSTATAT, SYS_READLINKAT, SYS_MKDIRAT, SYS_UNLINKAT,
-      SYS_FACCESSAT, SYS_FCHMODAT, SYS_FCHOWNAT, SYS_UTIMENSAT, SYS_STATX, SYS_RENAMEAT2, SYS_LINKAT, SYS_SYMLINKAT, SYS_TRUNCATE];
-    const path = this._resolvePath(rawPath, AT_CALLS.includes(syscallNr) ? gfd : AT_FDCWD);
+    const path = hasPath ? this._resolvePath(rawPath, AT_CALLS.has(syscallNr) ? gfd : AT_FDCWD) : null;
 
     if (syscallNr === SYS_EXECVE) {
       if (typeof path === "number") return done(path);
@@ -351,7 +362,7 @@ export const fsDispatch = {
     }
 
     // Any path error (bad dirfd, …) for the remaining path syscalls.
-    if (AT_CALLS.includes(syscallNr) && typeof path === "number") return done(path);
+    if (AT_CALLS.has(syscallNr) && typeof path === "number") return done(path);
 
     let result = 0;
 
@@ -540,7 +551,7 @@ export const fsDispatch = {
 
       case SYS_READ: {
         if (gfd < 0 || gfd >= MAX_FDS) { result = -ERRNO.EBADF; break; }
-        const fe = this._fdRead(dv, gfd);
+        const fe = readFe;
         const count = bufLen || arg1;
         if (!this._guestOk(bufPtr, count)) { result = -ERRNO.EFAULT; break; }
         if (fe.fd_type === FD_TYPE_STDIN) {
@@ -563,7 +574,7 @@ export const fsDispatch = {
           // blocking read would wait — under serialized fork that writer can
           // only be this process or a suspended parent, so EOF stands in
           // (WS-4 makes pipes block); O_NONBLOCK gets the honest EAGAIN.
-          if (result === 0 && count > 0 && this._pipeEnds(fe.host_fd, true) > 0) {
+          if (result === 0 && count > 0 && this._pipeHasEnd(fe.host_fd, true)) {
             if (fe.flags & O_NONBLOCK) result = -ERRNO.EAGAIN;
             else if (this._forkMode === "instances") { this._parkCurrent(); return; }
           }

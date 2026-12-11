@@ -161,7 +161,7 @@ class ExecBridgeMethods {
   _checkBridgeFeeds() {
     if (!this._bridgeFeeds || !this._bridgeFeeds.size) return;
     for (const [id, feed] of this._bridgeFeeds) {
-      if (this._pipeEnds(id, true) > 0) continue;
+      if (this._pipeHasEnd(id, true)) continue;
       this._drainFeed(id);
       try { feed.pin.closeWrite(); } catch {}
       this._bridgeFeeds.delete(id);

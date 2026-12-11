@@ -11,7 +11,67 @@ import { VM } from "./vm-layout.generated.mjs";
 import { ERRNO } from "../../../kernel/index.mjs";
 import { VM_STRUCT_SIZE, FD_TYPE_NONE, FD_TYPE_FILE, FD_TYPE_DIR, FD_TYPE_PIPE, FD_CLOEXEC, FD_TABLE_OFF, FD_ENTRY_SIZE, MAX_FDS, STATUS_OK, REG, FD_TYPE_SOCKET, FD_TYPE_EPOLL, FD_TYPE_EVENTFD, FD_TYPE_TIMERFD } from "./vm-constants.mjs";
 
+// ---- Fast fd-table scans ----
+// Pipe reader/writer counts and description refcounts are computed on demand by
+// scanning every live fd table (so they can't drift from what the guests hold).
+// The scan reads the table as int32 words through a view cached per buffer: a
+// DataView + closure + generator per call made it most of a pipe op's cost.
+
+/** int32 words per fd entry: fd_type, host_fd, offset (2), flags, fd_flags. */
+const FD_W = FD_ENTRY_SIZE >> 2;
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+/** An int32 as an Int32Array over wasm (little-endian) memory reads it on this host. */
+const le32 = LITTLE_ENDIAN ? (v) => v | 0
+  : (v) => ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24);
+const W_PIPE = le32(FD_TYPE_PIPE), W_FILE = le32(FD_TYPE_FILE), W_DIR = le32(FD_TYPE_DIR);
+const W_WRONLY = le32(1);
+/** buffer → (byte offset → the fd table's words). Weak: a dead process's memory goes. */
+const fdWordViews = new WeakMap();
+
+function fdWords(buf, off) {
+  let m = fdWordViews.get(buf);
+  if (!m) fdWordViews.set(buf, (m = new Map()));
+  let w = m.get(off);
+  if (!w) m.set(off, (w = new Int32Array(buf, off, MAX_FDS * FD_W)));
+  return w;
+}
+
+/**
+ * fd entries in one table whose type is t1 or t2 and host_fd is `id` (as
+ * words), with (flags & mask) === want; stops once `limit` are found.
+ */
+function countRefs(w, t1, t2, id, mask, want, limit) {
+  let n = 0;
+  for (let o = 0; o < w.length; o += FD_W) {
+    const t = w[o];
+    if ((t === t1 || t === t2) && w[o + 1] === id && (w[o + 4] & mask) === want && ++n >= limit) break;
+  }
+  return n;
+}
+
 class ProcessMethods {
+  /** countRefs over every live fd table: the current process's, the other instances', suspended fork parents'. */
+  _countFdRefs(t1, t2, hostId, mask, want, limit) {
+    const id = le32(hostId);
+    let n = countRefs(fdWords(this._memory.buffer, this._vmPtr + FD_TABLE_OFF), t1, t2, id, mask, want, limit);
+    if (n >= limit) return n;
+    const stacks = [this._forkStack];
+    for (const p of this._procs || []) {
+      if (p === this._cur) continue;
+      n += countRefs(fdWords(p.memory.buffer, this._vmPtr + FD_TABLE_OFF), t1, t2, id, mask, want, limit - n);
+      if (n >= limit) return n;
+      stacks.push(p.forkStack);
+    }
+    for (const stack of stacks) {
+      for (const frame of stack || []) {
+        const t = frame.snap.vmStruct;
+        n += countRefs(fdWords(t.buffer, t.byteOffset + FD_TABLE_OFF), t1, t2, id, mask, want, limit - n);
+        if (n >= limit) return n;
+      }
+    }
+    return n;
+  }
+
   _pipeGet(id) {
     let p = this._pipes.get(id);
     if (!p) { p = { chunks: [], head: 0, headOff: 0, avail: 0 }; this._pipes.set(id, p); }
@@ -26,7 +86,7 @@ class ProcessMethods {
   _pipeState(id) {
     const p = this._pipes && this._pipes.get(id);
     const avail = Math.min(p ? p.avail : 0, 0xffffff);
-    return (avail | (this._pipeEnds(id, true) ? 1 << 24 : 0) | (this._pipeEnds(id, false) ? 1 << 25 : 0)) >>> 0;
+    return (avail | (this._pipeHasEnd(id, true) ? 1 << 24 : 0) | (this._pipeHasEnd(id, false) ? 1 << 25 : 0)) >>> 0;
   }
 
   // ============================================================
@@ -59,21 +119,6 @@ class ProcessMethods {
     return false;
   }
 
-  /** The fd tables of every live process other than the current one. */
-  *_otherFdTables() {
-    for (const frame of this._forkStack || []) {
-      const t = frame.snap.vmStruct;
-      yield [t.buffer, t.byteOffset + FD_TABLE_OFF];
-    }
-    for (const p of this._procs || []) {
-      if (p === this._cur) continue;
-      yield [p.memory.buffer, this._vmPtr + FD_TABLE_OFF];
-      for (const frame of p.forkStack || []) {
-        const t = frame.snap.vmStruct;
-        yield [t.buffer, t.byteOffset + FD_TABLE_OFF];
-      }
-    }
-  }
 
   /** Round-robin: switch to the next process that isn't waiting for a vfork child. */
   _nextProc() {
@@ -213,34 +258,30 @@ class ProcessMethods {
     return true;
   }
 
-  /** Number of open fds on pipe `id`'s write end (writer) or read end, all processes. */
-  _pipeEnds(id, writer) {
+  /**
+   * Number of open fds on pipe `id`'s write end (writer) or read end, all
+   * processes; counting stops at `limit` (callers that only ask "any?" pass 1).
+   */
+  _pipeEnds(id, writer, limit = Infinity) {
     // An inotify instance has a phantom writer: an empty queue blocks, it isn't EOF.
     if (writer && this._inotify && this._inotify.has(id)) return 1;
-    const count = (buf, off) => {
-      const dv = new DataView(buf, off, MAX_FDS * FD_ENTRY_SIZE);
-      let n = 0;
-      for (let i = 0; i < MAX_FDS; i++) {
-        const o = i * FD_ENTRY_SIZE;
-        if (dv.getInt32(o, true) === FD_TYPE_PIPE && dv.getInt32(o + 4, true) === id &&
-            ((dv.getInt32(o + 16, true) & 1) === 1) === writer) n++;
-      }
-      return n;
-    };
-    let n = count(this._memory.buffer, this._vmPtr + FD_TABLE_OFF);
-    for (const [buf, off] of this._otherFdTables()) n += count(buf, off);
-    return n;
+    return this._countFdRefs(W_PIPE, W_PIPE, id, W_WRONLY, writer ? W_WRONLY : 0, limit);
+  }
+
+  /** Some process holds pipe `id`'s write end (writer) or read end. */
+  _pipeHasEnd(id, writer) {
+    return this._pipeEnds(id, writer, 1) > 0;
   }
 
   /** The pipe holds a full buffer and still has a reader (so a writer must wait). */
   _pipeFull(id) {
     const p = this._pipes && this._pipes.get(id);
-    return !!p && p.avail >= this.constructor.PIPE_CAPACITY && this._pipeEnds(id, false) > 0;
+    return !!p && p.avail >= this.constructor.PIPE_CAPACITY && this._pipeHasEnd(id, false);
   }
 
   /** A pipe write with no read end left: EPIPE, and SIGPIPE for the writer. */
   _pipeBroken(id) {
-    if (this._pipeEnds(id, false) > 0) return false;
+    if (this._pipeHasEnd(id, false)) return false;
     if (this._exports.vm_raise_signal) this._exports.vm_raise_signal(this._vmPtr, 13);
     return true;
   }
@@ -297,18 +338,8 @@ class ProcessMethods {
   /** Number of live fd entries (all processes) referencing a host object. */
   _hostRefs(fdType, hostFd) {
     const isPipe = fdType === FD_TYPE_PIPE;
-    const match = (t, h) => h === hostFd &&
-      (isPipe ? t === FD_TYPE_PIPE : (t === FD_TYPE_FILE || t === FD_TYPE_DIR));
-    const count = (buf, off) => {
-      const dv = new DataView(buf, off, MAX_FDS * FD_ENTRY_SIZE);
-      let n = 0;
-      for (let i = 0; i < MAX_FDS; i++) {
-        if (match(dv.getInt32(i * FD_ENTRY_SIZE, true), dv.getInt32(i * FD_ENTRY_SIZE + 4, true))) n++;
-      }
-      return n;
-    };
-    let n = count(this._memory.buffer, this._vmPtr + FD_TABLE_OFF);
-    for (const [buf, off] of this._otherFdTables()) n += count(buf, off);
+    let n = isPipe ? this._countFdRefs(W_PIPE, W_PIPE, hostFd, 0, 0, Infinity)
+      : this._countFdRefs(W_FILE, W_DIR, hostFd, 0, 0, Infinity);
     // A MAP_SHARED mapping holds its description open too (shared-maps.mjs).
     if (!isPipe && this._shmRefs) n += this._shmRefs(hostFd);
     return n;
