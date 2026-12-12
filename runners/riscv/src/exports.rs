@@ -553,7 +553,8 @@ pub unsafe extern "C" fn debug_fault_addr(vm_ptr: u32) -> u64 {
 }
 
 // ---------- C1: block-cache instrumentation ----------
-// Counters are global (not per-VM) and reset on block-cache reset.
+// Counters are global (not per-VM) and reset on block-cache reset. Hits,
+// builds and the instruction counts are kept by a `trace` build only (0 else).
 
 #[no_mangle]
 pub extern "C" fn debug_block_hits() -> u64 {
@@ -586,21 +587,6 @@ pub extern "C" fn debug_block_full_flushes() -> u64 {
 #[no_mangle]
 pub extern "C" fn debug_block_page_flushes() -> u64 {
     cpu::stat_dirty_page_flushes()
-}
-
-#[no_mangle]
-pub extern "C" fn debug_jalr_execs() -> u64 {
-    cpu::stat_jalr_execs()
-}
-
-#[no_mangle]
-pub extern "C" fn debug_jalfwd_execs() -> u64 {
-    cpu::stat_jalfwd_execs()
-}
-
-#[no_mangle]
-pub extern "C" fn debug_brfwd_execs() -> u64 {
-    cpu::stat_brfwd_execs()
 }
 
 // ---------- Virtual Server ----------
@@ -666,16 +652,15 @@ static mut FORK_SKIP: [u32; 1 + 2 * 8] = [0; 1 + 2 * 8];
 /// The statics below guest RAM a fork (fork: "instances") doesn't copy into
 /// the child's fresh memory, as [count, start, end, …] u32 addresses at the
 /// returned address: the shadow stack (no frame is live between calls), the
-/// decoded-block cache and code-page table (the child starts with an empty
-/// cache: vm_fork_child_blocks), the terminal grid (the owner's alone).
+/// decoded-block cache (the child starts with an empty cache:
+/// vm_fork_child_blocks), the terminal grid (the owner's alone).
 #[no_mangle]
 pub unsafe extern "C" fn vm_fork_skip() -> u32 {
     let t = &mut *core::ptr::addr_of_mut!(FORK_SKIP);
     let blocks = (cpu::blocks_ptr(), cpu::blocks_ptr() + cpu::blocks_bytes());
-    let code = (crate::mem::code_pages_ptr(), crate::mem::code_pages_ptr() + crate::mem::CODE_PAGES_BYTES);
     let stack = (core::ptr::addr_of!(__stack_low) as u32, core::ptr::addr_of!(__stack_high) as u32);
     let mut n = 0;
-    for (a, b) in [stack, blocks, code].into_iter().chain(crate::term::state_ranges()) {
+    for (a, b) in [stack, blocks].into_iter().chain(crate::term::state_ranges()) {
         if a < b && n < 8 {
             t[1 + 2 * n] = a;
             t[2 + 2 * n] = b;
@@ -687,7 +672,8 @@ pub unsafe extern "C" fn vm_fork_skip() -> u32 {
 }
 
 /// A forked child's empty block cache, on a fresh memory the host didn't copy
-/// the cache or the code-page table into (vm_fork_skip): bookkeeping only.
+/// the cache into (vm_fork_skip): bookkeeping, and the parent's CODE marks
+/// off the copied page table.
 #[no_mangle]
 pub extern "C" fn vm_fork_child_blocks() {
     cpu::reset_blocks_fresh();
@@ -741,10 +727,10 @@ pub unsafe extern "C" fn vm_mmap_free_set_size(size: u32) {
     crate::syscall::mmap_free_set_size(size);
 }
 
-/// The page-permission table (WS-3c, one byte per page: the access it denies)
-/// and how many bytes of it are in use, 0 while nothing is restricted. The
-/// host saves it with the parent at a serialized fork, since the child's
-/// execve resets it.
+/// The page-permission table (WS-3c, one byte per page: the access it denies,
+/// plus a code-page mark vm_prot_restored strips) and how many bytes of it
+/// are in use, 0 while nothing is restricted. The host saves it with the
+/// parent at a serialized fork, since the child's execve resets it.
 #[no_mangle]
 pub unsafe extern "C" fn vm_prot_ptr() -> u32 {
     crate::mem::prot_table().0
@@ -756,10 +742,15 @@ pub unsafe extern "C" fn vm_prot_len() -> u32 {
 }
 
 /// After the host wrote `len` saved bytes back to vm_prot_ptr() (0: the
-/// parent had nothing restricted, so the table is cleared).
+/// parent had nothing restricted, so the table is cleared). The saved bytes'
+/// code marks were the saving cache's: they go, and the pages of the blocks
+/// cached now are marked again.
 #[no_mangle]
 pub unsafe extern "C" fn vm_prot_restored(len: u32) {
     crate::mem::prot_restored(len);
+    if len != 0 {
+        cpu::remark_if_live();
+    }
 }
 
 /// Serialized fork: record the parent's fd table so a child closing an

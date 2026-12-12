@@ -450,12 +450,6 @@ for (let iter = 0; iter < MAX_ITER; iter++) {
       const covPct = tot > 0 ? (100 * bIns / tot).toFixed(1) : "0.0";
       console.error(`  [blockstats] coverage=${covPct}%  block_insns=${bIns}  baseline_insns=${baseIns}  hits=${Number(X.debug_block_hits())}  builds=${Number(X.debug_block_builds())}` +
         (X.debug_block_page_flushes ? `  smc_page_flushes=${Number(X.debug_block_page_flushes())}  smc_full_flushes=${Number(X.debug_block_full_flushes())}` : ""));
-      if (X.debug_jalr_execs) {
-        const jalr = Number(X.debug_jalr_execs());
-        const jalf = Number(X.debug_jalfwd_execs());
-        const brf = Number(X.debug_brfwd_execs());
-        console.error(`  [cflow] baseline jalr=${jalr}  jal_fwd=${jalf}  branch_fwd=${brf}  (these never enter a block today)`);
-      }
     }
     if (trace) {
       const names = {17:'getcwd',29:'ioctl',25:'fcntl',48:'faccessat',56:'openat',57:'close',61:'getdents64',62:'lseek',63:'read',64:'write',65:'readv',66:'writev',78:'readlinkat',79:'fstatat',80:'fstat',93:'exit',94:'exit_group',96:'set_tid_addr',98:'futex',99:'set_robust_list',101:'nanosleep',113:'clock_gettime',114:'clock_getres',123:'sched_getaff',124:'sched_yield',129:'kill',130:'tkill',131:'tgkill',132:'sigaltstack',134:'rt_sigaction',135:'rt_sigprocmask',153:'times',160:'uname',166:'umask',167:'prctl',172:'getpid',174:'getuid',175:'geteuid',176:'getgid',177:'getegid',178:'gettid',179:'sysinfo',214:'brk',215:'munmap',220:'clone',222:'mmap',226:'mprotect',233:'madvise',261:'prlimit64',278:'getrandom',291:'statx',293:'rseq'};

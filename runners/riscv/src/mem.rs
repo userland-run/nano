@@ -6,8 +6,9 @@
 // A2: self-modifying-code detection
 //
 // The guest (V8) emits no `fence.i`, so we watch guest stores instead. Pages the
-// interpreter has built a block from are marked in CODE_PAGES; a store into a
-// marked page unmarks it, queues its page number in DIRTY_PAGES and sets
+// interpreter has built a block from carry the CODE bit in PAGE_FLAGS (the page
+// table below, so a store's permission and code tests are one load and one
+// compare); a store into a marked page unmarks it, queues its page number in DIRTY_PAGES and sets
 // CODE_DIRTY, and the exec loop drops just the blocks decoded from the queued
 // pages before running the next one (cpu::invalidate_dirty_blocks). More than
 // DIRTY_MAX distinct pages between two checks overflow into a full flush.
@@ -16,26 +17,31 @@
 // Sized to cover the 2GB max guest address space.
 // =====================================================================
 const NUM_CODE_PAGES: usize = 1 << 19; // 524288 * 4KB = 2GB
-static mut CODE_PAGES: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
+/// PAGE_FLAGS bit: a cached block was decoded from this page.
+const CODE: u8 = 16;
+/// The pages marked CODE since the last clear lie in [CODE_LO, CODE_HI]
+/// (CODE_LO > CODE_HI: none), so a clear walks only that span.
+static mut CODE_LO: usize = NUM_CODE_PAGES;
+static mut CODE_HI: usize = 0;
 static mut CODE_DIRTY: bool = false;
 /// Pages queued for invalidation; DIRTY_COUNT > DIRTY_MAX = overflowed.
 pub const DIRTY_MAX: usize = 16;
 static mut DIRTY_PAGES: [u32; DIRTY_MAX] = [0; DIRTY_MAX];
 static mut DIRTY_COUNT: usize = 0;
 
-/// Page index of a guest address in CODE_PAGES (and DIRTY_PAGES).
+/// Page index of a guest address in PAGE_FLAGS (and DIRTY_PAGES).
 #[inline(always)]
 pub fn code_page_of(guest_addr: u64) -> u32 {
     ((guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1)) as u32
 }
 
 /// A store hit marked page `pg`: unmark it and queue it for invalidation.
-/// Out of line and cold: every guest store inlines only the CODE_PAGES test,
+/// Out of line and cold: every guest store inlines only the PAGE_FLAGS test,
 /// and keeping that path small keeps exec() fast.
 #[cold]
 #[inline(never)]
 unsafe fn dirty_page(pg: usize) {
-    CODE_PAGES[pg] = 0;
+    PAGE_FLAGS[pg] &= !CODE;
     CODE_DIRTY = true;
     if DIRTY_COUNT < DIRTY_MAX {
         DIRTY_PAGES[DIRTY_COUNT] = pg as u32;
@@ -48,14 +54,42 @@ unsafe fn dirty_page(pg: usize) {
 /// Mark the 4KB page containing `guest_addr` as holding cached code.
 #[inline(always)]
 pub unsafe fn mark_code_page(guest_addr: u64) {
-    CODE_PAGES[(guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1)] = 1;
+    let pg = (guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1);
+    PAGE_FLAGS[pg] |= CODE;
+    if pg < CODE_LO {
+        CODE_LO = pg;
+    }
+    if pg > CODE_HI {
+        CODE_HI = pg;
+    }
+}
+
+/// Clear PAGE_FLAGS' CODE bit on the pages [lo, hi] (word-wise).
+unsafe fn strip_code(lo: usize, hi: usize) {
+    let t = core::ptr::addr_of_mut!(PAGE_FLAGS) as *mut u8;
+    let mask = !(CODE as u64 * 0x0101_0101_0101_0101);
+    let mut w = lo & !7;
+    while w <= hi {
+        let p = t.add(w) as *mut u64;
+        p.write_unaligned(p.read_unaligned() & mask);
+        w += 8;
+    }
+}
+
+/// Drop every CODE mark, keeping the permissions.
+pub unsafe fn clear_code_marks() {
+    if CODE_LO <= CODE_HI {
+        strip_code(CODE_LO, CODE_HI);
+    }
+    CODE_LO = NUM_CODE_PAGES;
+    CODE_HI = 0;
 }
 
 /// Note a guest store: flag dirty if it lands in a page that holds cached code.
 #[inline(always)]
 unsafe fn note_store(guest_addr: u64) {
     let pg = (guest_addr >> 12) as usize & (NUM_CODE_PAGES - 1);
-    if CODE_PAGES[pg] != 0 {
+    if PAGE_FLAGS[pg] & CODE != 0 {
         dirty_page(pg);
     }
 }
@@ -74,7 +108,7 @@ pub unsafe fn note_store_range(addr: u64, len: u64) {
     let mut pg = first;
     while pg <= last {
         let i = pg as usize & (NUM_CODE_PAGES - 1);
-        if CODE_PAGES[i] != 0 {
+        if PAGE_FLAGS[i] & CODE != 0 {
             dirty_page(i);
         }
         pg += 1;
@@ -155,7 +189,8 @@ pub unsafe fn ea_guest(base: u32, addr: u64) -> u32 {
 }
 
 // ---- Page permissions (v1.0 WS-3c) ----
-// One byte per 4 KiB guest page: the access the page DENIES. 0, the default,
+// One byte per 4 KiB guest page (PAGE_FLAGS): the access the page DENIES,
+// plus the CODE mark above (bit 4), which every permission test ignores. 0, the default,
 // allows everything, so a page no mapping call described stays accessible as
 // it always was; pages are restricted only by mprotect, munmap, a shrinking
 // brk, ELF segment flags and the range below the image. Only the first byte's
@@ -177,7 +212,7 @@ pub const DENY_ALL: u8 = DENY_R | DENY_W | DENY_X;
 /// Nothing is mapped here (munmap, a shrinking brk, below the image), as
 /// opposed to a mapped PROT_NONE page: SEGV_MAPERR rather than SEGV_ACCERR.
 pub const UNMAPPED: u8 = DENY_ALL | 8;
-static mut PAGE_DENY: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
+static mut PAGE_FLAGS: [u8; NUM_CODE_PAGES] = [0; NUM_CODE_PAGES];
 /// Whether any page is restricted since the last reset (fork snapshots skip
 /// the table otherwise).
 static mut PROT_USED: bool = false;
@@ -207,7 +242,8 @@ pub unsafe fn prot_set(addr: u64, len: u64, deny: u8) {
     let last = (end - 1) >> 12;
     let mut p = first;
     while p <= last {
-        PAGE_DENY[p as usize & (NUM_CODE_PAGES - 1)] = deny;
+        let f = &mut PAGE_FLAGS[p as usize & (NUM_CODE_PAGES - 1)];
+        *f = (*f & CODE) | deny;
         p += 1;
     }
     if deny != 0 {
@@ -229,7 +265,7 @@ pub unsafe fn prot_allow(addr: u64, len: u64, allow: u8) {
     let last = (end - 1) >> 12;
     let mut p = first;
     while p <= last {
-        PAGE_DENY[p as usize & (NUM_CODE_PAGES - 1)] &= !allow;
+        PAGE_FLAGS[p as usize & (NUM_CODE_PAGES - 1)] &= !allow;
         p += 1;
     }
 }
@@ -240,7 +276,7 @@ pub unsafe fn prot_reset() {
         let pages = ((RAM_LIMIT >> 12) as usize).min(NUM_CODE_PAGES);
         let mut i = 0;
         while i < pages {
-            PAGE_DENY[i] = 0;
+            PAGE_FLAGS[i] &= CODE;
             i += 1;
         }
         PROT_USED = false;
@@ -250,22 +286,28 @@ pub unsafe fn prot_reset() {
 /// What the page at `addr` denies.
 #[inline(always)]
 pub unsafe fn page_deny(addr: u64) -> u8 {
-    PAGE_DENY[page_of(addr)]
+    PAGE_FLAGS[page_of(addr)] & !CODE
 }
 
 /// The table and how many bytes of it are in use (0: nothing is restricted),
-/// for the host's fork snapshot.
+/// for the host's fork snapshot. The bytes carry CODE marks, which
+/// prot_restored strips again.
 pub unsafe fn prot_table() -> (u32, u32) {
     let used = if PROT_USED { ((RAM_LIMIT >> 12) as usize).min(NUM_CODE_PAGES) as u32 } else { 0 };
-    (core::ptr::addr_of!(PAGE_DENY) as u32, used)
+    (core::ptr::addr_of!(PAGE_FLAGS) as u32, used)
 }
 
 /// After the host restored `len` bytes of the table (0: none were saved).
+/// The saved bytes' CODE marks are the saving block cache's: stripped, so the
+/// caller re-marks the pages of the blocks cached now (cpu::remark_code_pages).
 pub unsafe fn prot_restored(len: u32) {
     if len == 0 {
         prot_reset();
     } else {
         PROT_USED = true;
+        strip_code(0, (len as usize).min(NUM_CODE_PAGES) - 1);
+        CODE_LO = NUM_CODE_PAGES;
+        CODE_HI = 0;
     }
 }
 
@@ -281,14 +323,14 @@ static mut FAULT_SINK: [u64; 2] = [0; 2];
 unsafe fn fault_sink(addr: u64) -> u32 {
     MEM_FAULT = true;
     MEM_FAULT_ADDR = addr;
-    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_DENY[page_of(addr)] & 8 != 0;
+    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_FLAGS[page_of(addr)] & 8 != 0;
     FAULT_SINK = [0; 2];
     core::ptr::addr_of_mut!(FAULT_SINK) as u32
 }
 
 #[inline(always)]
 unsafe fn ea_checked(base: u32, addr: u64, deny: u8) -> u32 {
-    if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_DENY[page_of(addr)] & deny == 0 {
+    if addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_FLAGS[page_of(addr)] & deny == 0 {
         base.wrapping_add(addr as u32)
     } else {
         fault_sink(addr)
@@ -297,7 +339,7 @@ unsafe fn ea_checked(base: u32, addr: u64, deny: u8) -> u32 {
 
 #[inline(always)]
 unsafe fn access_ok(addr: u64, deny: u8) -> bool {
-    addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_DENY[page_of(addr)] & deny == 0
+    addr.wrapping_sub(GUEST_FLOOR) < GUEST_SPAN && PAGE_FLAGS[page_of(addr)] & deny == 0
 }
 
 /// Record a denied access (cold); the caller then raises SIGSEGV.
@@ -306,7 +348,7 @@ unsafe fn access_ok(addr: u64, deny: u8) -> bool {
 unsafe fn fault_at(addr: u64) {
     MEM_FAULT = true;
     MEM_FAULT_ADDR = addr;
-    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_DENY[page_of(addr)] & 8 != 0;
+    MEM_FAULT_MAPERR = addr.wrapping_sub(GUEST_FLOOR) >= GUEST_SPAN || PAGE_FLAGS[page_of(addr)] & 8 != 0;
 }
 
 // The interpreter's guest loads and stores: the permission test is the only
@@ -333,20 +375,35 @@ macro_rules! guest_load {
         }
     };
 }
+// A store's fast path is one PAGE_FLAGS load for both tests: neither denied
+// nor a page holding decoded code (store_slow sorts out which).
 macro_rules! guest_store {
     ($name:ident, $t:ty) => {
         #[inline(always)]
         pub unsafe fn $name(base: u32, addr: u64, val: $t) -> bool {
-            let ea = ea_sel(base, addr, DENY_W);
+            let ea = ea_sel(base, addr, DENY_W | CODE);
             if ea == core::ptr::addr_of_mut!(FAULT_SINK) as u32 {
-                fault_at(addr);
-                return false;
+                return store_slow(base, addr, val);
             }
-            note_store(addr);
             (ea as *mut $t).write_unaligned(val);
             true
         }
     };
+}
+
+/// A store off the fast path: denied (recorded; the instruction faults) or
+/// into a page with decoded code (queued for invalidation; the store goes ahead).
+#[cold]
+#[inline(never)]
+unsafe fn store_slow<T>(base: u32, addr: u64, val: T) -> bool {
+    if access_ok(addr, DENY_W) {
+        note_store(addr);
+        (base.wrapping_add(addr as u32) as *mut T).write_unaligned(val);
+        true
+    } else {
+        fault_at(addr);
+        false
+    }
 }
 guest_load!(ld_u8, u8);
 guest_load!(ld_u16, u16);
@@ -387,7 +444,7 @@ pub unsafe fn ea_guest_x(base: u32, addr: u64) -> u32 {
 /// one that may not, so only an instruction actually reached faults).
 #[inline(always)]
 pub unsafe fn exec_ok(addr: u64) -> bool {
-    PAGE_DENY[page_of(addr)] & DENY_X == 0
+    PAGE_FLAGS[page_of(addr)] & DENY_X == 0
 }
 
 
@@ -404,7 +461,7 @@ pub unsafe fn user_access(addr: u64, len: u64, deny: u8) -> bool {
     }
     let mut p = addr & !0xfff;
     while p < addr + len {
-        if PAGE_DENY[page_of(p)] & deny != 0 {
+        if PAGE_FLAGS[page_of(p)] & deny != 0 {
             return false;
         }
         p += 4096;
@@ -457,7 +514,7 @@ pub unsafe fn take_dirty_pages() -> Option<([u32; DIRTY_MAX], usize)> {
 
 /// Clear all code-page marks (on program load / snapshot restore).
 pub unsafe fn clear_code_pages() {
-    core::ptr::write_bytes(CODE_PAGES.as_mut_ptr(), 0, NUM_CODE_PAGES);
+    clear_code_marks();
     clear_code_dirty();
 }
 
@@ -466,13 +523,6 @@ pub unsafe fn clear_code_dirty() {
     CODE_DIRTY = false;
     DIRTY_COUNT = 0;
 }
-
-/// Address + byte size of the code-page table, which a fork doesn't copy: the
-/// child starts with an empty block cache, so no page holds decoded code.
-pub fn code_pages_ptr() -> u32 {
-    core::ptr::addr_of!(CODE_PAGES) as u32
-}
-pub const CODE_PAGES_BYTES: u32 = NUM_CODE_PAGES as u32;
 
 // Opt-in diagnostic (cargo feature `memcheck`, off by default → zero cost):
 // log any guest access whose effective address leaves linear memory, or whose

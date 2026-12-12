@@ -35,7 +35,7 @@ earlier analysis, kept for its reasoning; their absolute numbers come from older
 
 The interpreter originally had a basic-block cache that was **only entered on backward
 branches**. Instrumentation (a `debug_block_*` hit-rate counter, surfaced in `test/run.mjs`'s
-`[progress]`/`[blockstats]` lines) showed this gave **0.2% block coverage even on `loop-compute`** —
+`[progress]`/`[blockstats]` lines; a `trace` build counts them now) showed this gave **0.2% block coverage even on `loop-compute`** —
 i.e. ~99.8% of the hottest loop ran in the slow per-instruction baseline. The fix landed in stages,
 each gated by the counter and the correctness suite:
 

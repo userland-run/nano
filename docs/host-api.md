@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-101 exports, from `runners/riscv/src/*.rs`.
+98 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -65,11 +65,11 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_exit_code` | `(vm_ptr: u32) -> i32` | — |
 | `vm_fixed_span_ptr` | `() -> u32` | Address of the MAP_FIXED span (two u64s, [lo, hi)), which a serialized fork saves with the parent and restores when the child is done. |
 | `vm_fork_child` | `()` | This instance is a forked child: it has no timers and no CPU time yet. |
-| `vm_fork_child_blocks` | `()` | A forked child's empty block cache, on a fresh memory the host didn't copy the cache or the code-page table into (vm_fork_skip): bookkeeping only. |
+| `vm_fork_child_blocks` | `()` | A forked child's empty block cache, on a fresh memory the host didn't copy the cache into (vm_fork_skip): bookkeeping, and the parent's CODE marks off the copied page table. |
 | `vm_fork_exit` | `(vm_ptr: u32)` | The forked child exited: release its VM-local fds and pop the parent's recorded table. Called before the host restores the parent's Vm struct. |
 | `vm_fork_hold` | `(vm_ptr: u32) -> i32` | Serialized fork: record the parent's fd table so a child closing an inherited socket / eventfd / timerfd / epoll fd doesn't free the parent's object. Called by the host when it snapshots the parent at clone(). Returns 0, or -1 if fork nesting is too deep (then skip vm_fork_exit for it). |
 | `vm_fork_ranges` | `(vm_ptr: u32) -> u32` | The guest ranges a fork copies into the child (fork: "instances") or saves for the parent (serialized), as [count, start, end, …] u64 guest addresses at the returned address (syscall::fork_ranges). Valid until the next call. |
-| `vm_fork_skip` | `() -> u32` | The statics below guest RAM a fork (fork: "instances") doesn't copy into the child's fresh memory, as [count, start, end, …] u32 addresses at the returned address: the shadow stack (no frame is live between calls), the decoded-block cache and code-page table (the child starts with an empty cache: vm_fork_child_blocks), the terminal grid (the owner's alone). |
+| `vm_fork_skip` | `() -> u32` | The statics below guest RAM a fork (fork: "instances") doesn't copy into the child's fresh memory, as [count, start, end, …] u32 addresses at the returned address: the shadow stack (no frame is live between calls), the decoded-block cache (the child starts with an empty cache: vm_fork_child_blocks), the terminal grid (the owner's alone). |
 | `vm_fs_path_cap` | `() -> u32` | Capacity of each vm_fs_path*_ptr buffer, including the NUL. |
 | `vm_fs_path_ptr` | `() -> u32` | Linear-memory address of the full (up to PATH_MAX) first FS request path. Supersedes the 256-byte FsRequest.path for hosts that know about it. |
 | `vm_fs_path2_ptr` | `() -> u32` | Linear-memory address of the full second FS request path (rename target). |
@@ -84,8 +84,8 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_mmap_free_size` | `() -> u32` | — |
 | `vm_note_host_write` | `(guest_addr: u32, len: u32)` | The host wrote [guest_addr, guest_addr+len) of guest RAM directly (a file read(), stat buffer, getdents, mmap populate, …). Flags the self-modifying- code check if that range overlaps a page cached blocks were decoded from, so the next exec() drops them instead of running stale code. |
 | `vm_prot_len` | `() -> u32` | — |
-| `vm_prot_ptr` | `() -> u32` | The page-permission table (WS-3c, one byte per page: the access it denies) and how many bytes of it are in use, 0 while nothing is restricted. The host saves it with the parent at a serialized fork, since the child's execve resets it. |
-| `vm_prot_restored` | `(len: u32)` | After the host wrote `len` saved bytes back to vm_prot_ptr() (0: the parent had nothing restricted, so the table is cleared). |
+| `vm_prot_ptr` | `() -> u32` | The page-permission table (WS-3c, one byte per page: the access it denies, plus a code-page mark vm_prot_restored strips) and how many bytes of it are in use, 0 while nothing is restricted. The host saves it with the parent at a serialized fork, since the child's execve resets it. |
+| `vm_prot_restored` | `(len: u32)` | After the host wrote `len` saved bytes back to vm_prot_ptr() (0: the parent had nothing restricted, so the table is cleared). The saved bytes' code marks were the saving cache's: they go, and the pages of the blocks cached now are marked again. |
 | `vm_raise_signal` | `(vm_ptr: u32, sig: u32)` | Queue signal `sig` (1..=64) for the guest, delivered at its next syscall boundary — the host raises SIGPIPE this way on a write to a reader-less pipe. |
 | `vm_raise_signal_info` | `(vm_ptr: u32, sig: u32, code: i32, pid: i32, status: i32)` | Queue signal `sig` with the siginfo its handler sees: si_code, si_pid and (SIGCHLD) si_status — the host's SIGCHLD on a child exit, and signals another process sent to this one while it was suspended. |
 | `vm_ram_ptr` | `(vm_ptr: u32) -> u32` | — |
@@ -145,11 +145,8 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `debug_block_hits` | `() -> u64` | — |
 | `debug_block_insns` | `() -> u64` | — |
 | `debug_block_page_flushes` | `() -> u64` | Per-page block invalidations caused by guest writes to code. |
-| `debug_brfwd_execs` | `() -> u64` | — |
 | `debug_fault_addr` | `(vm_ptr: u32) -> u64` | — |
 | `debug_fault_pc` | `(vm_ptr: u32) -> u64` | — |
-| `debug_jalfwd_execs` | `() -> u64` | — |
-| `debug_jalr_execs` | `() -> u64` | — |
 | `debug_pc` | `(vm_ptr: u32) -> u64` | — |
 | `debug_read_guest` | `(vm_ptr: u32, addr: u64) -> u32` | — |
 | `debug_reg` | `(vm_ptr: u32, reg: u32) -> u64` | — |

@@ -330,6 +330,23 @@ if (runVM) {
       await rejectsMsg(run({ ...snap, prot: new Uint8Array(snap.prot.length + 1) }, "touch"), /page-permission table/, "oversized table");
       vm.destroy();
     });
+
+    // The page table also marks the pages decoded blocks come from, so a store
+    // there drops them. A restore writes the saved block cache, then the saved
+    // table back: the restored blocks' pages must end up marked, or code the
+    // guest rewrites after a restore runs stale.
+    await testAsync("code rewritten after a restore runs the new code", async () => {
+      const vm = await NanoVM.create({ ramMB: 256, wasm: wasmBytes });
+      const elf = new Uint8Array(readFileSync(resolve(root, "test/snapshot/smc.elf")));
+      const snap = await vm.snapshotApp({ elf, argv: ["smc"] });
+      assert(snap.blocks?.length > 0 && snap.prot?.length > 0, "snapshot carries the block cache and the page table");
+      const run = async (cmd) => (await vm.restoreAndRun(snap, cmd)).stdout;
+      assertEqual(await run("run"), "run: 2000\n", "restored code runs");
+      assertEqual(await run("patch"), "patched: 6000\n", "rewritten code runs rewritten");
+      assertEqual(await run("run"), "run: 2000\n", "the next restore runs the snapshot's code");
+      assertEqual(await run("patch"), "patched: 6000\n", "and rewrites it again");
+      vm.destroy();
+    });
   }
 }
 

@@ -90,16 +90,23 @@ static mut BLOCKS: [BlockEntry; BLOCK_CACHE_SIZE] = [EMPTY_BLOCK; BLOCK_CACHE_SI
 
 // === C1 instrumentation: block-cache hit-rate / dispatch coverage ===
 // Cheap u64 counters (no atomics — single cooperative thread runs exec at a time).
-// Read out via debug_block_* exports; reset on block-cache reset.
+// Read out via debug_block_* exports; reset on block-cache reset. The hot-path
+// ones count only in a `trace` build (stat!): test/run.mjs's [blockstats] and
+// the fuzzer read them there; elsewhere they stay 0.
 static mut BLOCK_HITS: u64 = 0;       // exec_block invocations (block dispatches)
 static mut BLOCK_BUILDS: u64 = 0;     // blocks built (cache misses)
 static mut BLOCK_INSNS: u64 = 0;      // instructions executed inside blocks
 static mut BASELINE_INSNS: u64 = 0;   // instructions executed in the baseline loop
-// Diagnostic: which control-flow ops the baseline takes that DON'T enter a block
-// (the cache only triggers on backward branch/JAL). Confirms where the hot path goes.
-static mut JALR_EXECS: u64 = 0;       // baseline indirect jumps (JALR) — calls/returns/dispatch
-static mut JALFWD_EXECS: u64 = 0;     // baseline forward JAL (direct calls)
-static mut BRFWD_EXECS: u64 = 0;      // baseline forward taken branches
+
+/// A C1 counter update, compiled into `trace` builds only.
+macro_rules! stat {
+    ($($t:tt)*) => {
+        #[cfg(feature = "trace")]
+        {
+            $($t)*;
+        }
+    };
+}
 // A2: self-modifying-code invalidations.
 static mut DIRTY_FLUSHES: u64 = 0;      // full block-cache flushes (dirty-page overflow)
 static mut DIRTY_PAGE_FLUSHES: u64 = 0; // per-page invalidations
@@ -113,12 +120,6 @@ pub fn stat_block_insns() -> u64 { unsafe { BLOCK_INSNS } }
 #[inline(always)]
 pub fn stat_baseline_insns() -> u64 { unsafe { BASELINE_INSNS } }
 #[inline(always)]
-pub fn stat_jalr_execs() -> u64 { unsafe { JALR_EXECS } }
-#[inline(always)]
-pub fn stat_jalfwd_execs() -> u64 { unsafe { JALFWD_EXECS } }
-#[inline(always)]
-pub fn stat_brfwd_execs() -> u64 { unsafe { BRFWD_EXECS } }
-#[inline(always)]
 pub fn stat_dirty_flushes() -> u64 { unsafe { DIRTY_FLUSHES } }
 #[inline(always)]
 pub fn stat_dirty_page_flushes() -> u64 { unsafe { DIRTY_PAGE_FLUSHES } }
@@ -130,9 +131,6 @@ pub fn reset_stats() {
         BLOCK_BUILDS = 0;
         BLOCK_INSNS = 0;
         BASELINE_INSNS = 0;
-        JALR_EXECS = 0;
-        JALFWD_EXECS = 0;
-        BRFWD_EXECS = 0;
         DIRTY_FLUSHES = 0;
         DIRTY_PAGE_FLUSHES = 0;
     }
@@ -144,7 +142,12 @@ unsafe fn clear_block_tags() {
     for i in 0..BLOCK_CACHE_SIZE {
         BLOCKS[i].start_pc = 0;
     }
+    BLOCKS_LIVE = false;
 }
+
+/// Whether the cache may hold a block (one was built or restored since the
+/// last clear): a restored page table then needs the CODE marks re-made.
+static mut BLOCKS_LIVE: bool = false;
 
 /// A block decoded at `start_pc` may extend into the next page (blocks are at
 /// most MAX_BLOCK_OPS 4-byte instructions; build_block marks both pages).
@@ -182,9 +185,11 @@ unsafe fn invalidate_dirty_blocks() {
 }
 
 /// Re-mark the code pages of every cached block (after the host writes a saved
-/// block cache back, whose page marks the restore reset cleared): a guest
+/// block cache back, whose page marks the restore reset cleared; or after a
+/// restored page table, whose saved marks were stripped): a guest
 /// write to restored code must still invalidate it.
 pub unsafe fn remark_code_pages() {
+    BLOCKS_LIVE = true;
     for i in 0..BLOCK_CACHE_SIZE {
         let s = BLOCKS[i].start_pc;
         if s != 0 {
@@ -193,6 +198,13 @@ pub unsafe fn remark_code_pages() {
                 mem::mark_code_page(s + 0x1000);
             }
         }
+    }
+}
+
+/// Re-mark the code pages after a page-table restore if any block is cached.
+pub unsafe fn remark_if_live() {
+    if BLOCKS_LIVE {
+        remark_code_pages();
     }
 }
 
@@ -206,12 +218,17 @@ pub fn reset_blocks() {
 }
 
 /// reset_blocks for a forked child on a fresh memory, into which the host
-/// copied neither the block cache nor the code-page table: both are zero
-/// already, so only the bookkeeping is reset. Writing the 16384 tags (528 bytes
-/// apart) would commit the whole 8 MiB cache in every child.
+/// didn't copy the block cache: it is zero already, so only the bookkeeping
+/// and the page table's CODE marks (copied with the parent's statics; only
+/// their span is walked) are reset. Writing the 16384 tags (528 bytes apart)
+/// would commit the whole 8 MiB cache in every child.
 pub fn reset_blocks_fresh() {
     unsafe {
+        // The page table came over with the parent's statics: its permissions
+        // stand, its CODE marks (the parent's cache) go.
+        mem::clear_code_marks();
         mem::clear_code_dirty();
+        BLOCKS_LIVE = false;
     }
     reset_stats();
 }
@@ -362,7 +379,7 @@ fn classify_insn(insn: u32) -> (u8, i32) {
 
 #[inline(never)] // cold path, don't bloat exec()
 unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
-    BLOCK_BUILDS += 1; // C1: count cache misses (blocks built)
+    stat!(BLOCK_BUILDS += 1); // C1: count cache misses (blocks built)
     blk.start_pc = start_pc;
     let mut pc = start_pc;
     let mut count = 0u16;
@@ -440,6 +457,7 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
     blk.total_budget = count; // match main loop: 1 budget per instruction
     // A2: mark the page(s) this block was decoded from for self-modifying-code detection
     if count > 0 {
+        BLOCKS_LIVE = true;
         mem::mark_code_page(start_pc);
         if total > 1 {
             mem::mark_code_page(start_pc + (total as u64) - 1);
@@ -456,7 +474,7 @@ unsafe fn exec_block(blk: &BlockEntry, base: u32, f: &mut [u64; 32], fcsr: &mut 
     // The integer registers are the Vm's own, used in place (a field borrow:
     // an arm that hands `vm` on returns right after); see exec.
     let x = &mut vm.x;
-    BLOCK_HITS += 1; // C1: count block dispatches
+    stat!(BLOCK_HITS += 1); // C1: count block dispatches
     let mut pc = blk.start_pc;
 
     loop {
@@ -467,7 +485,7 @@ unsafe fn exec_block(blk: &BlockEntry, base: u32, f: &mut [u64; 32], fcsr: &mut 
             break;
         }
         *remaining -= blk.total_budget as i32;
-        BLOCK_INSNS += blk.total_budget as u64; // C1: instructions executed in blocks
+        stat!(BLOCK_INSNS += blk.total_budget as u64); // C1: instructions executed in blocks
 
         pc = blk.start_pc;
         let mut i = 0usize;
@@ -891,7 +909,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
 
         // === baseline single-step (block head not cacheable here, e.g. CSR/illegal) ===
         remaining -= 1;
-        BASELINE_INSNS += 1; // C1: instructions executed in the baseline loop
+        stat!(BASELINE_INSNS += 1); // C1: instructions executed in the baseline loop
 
         // Single 32-bit fetch (1 WASM i32.load instruction); a page without
         // execute permission faults.

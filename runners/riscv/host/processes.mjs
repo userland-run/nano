@@ -260,9 +260,10 @@ class ProcessMethods {
     const words = new Int32Array(this._memory.buffer);
     const copy = (from, to) => forNonZeroRuns(src, words, from, to, (a, b) => dst.set(src.subarray(a, b), a));
     // The Rust statics below guest RAM, minus what the child doesn't need
-    // (vm_fork_skip: the shadow stack, the block cache and code-page table —
-    // the child starts with an empty cache — and the terminal grid, which only
-    // its owner uses); an older build skips the block cache only.
+    // (vm_fork_skip: the shadow stack, the block cache — the child starts with
+    // an empty cache and drops the copied page table's code marks — and the
+    // terminal grid, which only its owner uses); an older build skips the block
+    // cache only.
     const fresh = !!(X.vm_fork_child_blocks && X.vm_fork_skip);
     const skip = [[bStart, bEnd]];
     if (fresh) {
