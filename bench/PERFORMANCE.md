@@ -1,5 +1,100 @@
 # NanoVM Performance Analysis
 
+## Performance pass (2026-12-11/12)
+
+A pass over `runners/riscv/src` and `runners/riscv/host` within the current design (no JIT,
+one wasm instance per process). Measured on an Apple M3 Max, host Node.js v24.22.0, the
+release runtime (`make build-min`): the build before the pass (eaee889) against c74a274, run
+interleaved, best of 3.
+
+**On the shipped host** (`node bench/sys/run.mjs`: `NanoVM`, fork as wasm instances, parallel
+Workers on):
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| getppid (answered in wasm) | 94 ns | 35 ns | 2.7x |
+| clock_gettime | 139 ns | 66 ns | 2.1x |
+| read 64 B from /dev/zero | 7,838 ns | 40 ns | 196x |
+| write 64 B to /dev/null | 8,215 ns | 33 ns | 249x |
+| pipe write + read, 64 B | 18,647 ns | 1,100 ns | 17x |
+| pread 4 KiB from a file | 7,893 ns | 645 ns | 12x |
+| pwrite 4 KiB to a file | 7,485 ns | 748 ns | 10x |
+| open + close | 21,182 ns | 1,519 ns | 14x |
+| fork + exit + wait | 9.57 ms | 0.26 ms | 36x |
+| fork + exec busybox true | 9.26 ms | 0.92 ms | 10x |
+| alu_loop | 9,975 ms | 3,459 ms | 2.9x |
+| fib32 | 255 ms | 159 ms | 1.6x |
+| copy 1 MiB x200 | 351 ms | 138 ms | 2.5x |
+| byte_scan 1 MiB x50 | 843 ms | 294 ms | 2.9x |
+| sieve 2M x10 | 1,253 ms | 490 ms | 2.6x |
+| fp_madd | 1,324 ms | 817 ms | 1.6x |
+| mulhu_loop | 1,320 ms | 575 ms | 2.3x |
+
+Most of the CPU-loop gain on the shipped host is scheduling: the run loop slept
+(`setTimeout(0)`, about 1 ms in Node, 4 ms nested in a browser) every 5 slices of a tight
+loop, that is 1 ms per 500k instructions, and after every 200 forwarded requests. It now
+yields by elapsed time without sleeping and wakes blocked processes on events.
+
+**The interpreter alone** (`node bench/run.mjs`, the RISC-V Node.js guest under the
+single-process `test/run.mjs` harness, which never slept):
+
+| benchmark | before | after | |
+|---|---:|---:|---:|
+| array-sort | 4,487 ms | 4,051 ms | 0.90 |
+| buffer-ops | 28,858 ms | 24,962 ms | 0.86 |
+| crypto-hash | 1,873 ms | 1,824 ms | 0.97 |
+| http-throughput | 1,172 ms | 998 ms | 0.85 |
+| json-parse | 6,137 ms | 5,540 ms | 0.90 |
+| math-compute | 15,840 ms | 13,766 ms | 0.87 |
+| object-create | 1,083 ms | 952 ms | 0.88 |
+| react-like | 2,056 ms | 1,937 ms | 0.94 |
+| regex | 7,334 ms | 6,658 ms | 0.91 |
+| string-ops | 1,183 ms | 990 ms | 0.84 |
+| geometric mean | | | **0.89** |
+
+What changed, in order (each commit message has its own measurements):
+
+- **Run loop** (8bbcbb9, ec2ac40): yield by wall time through `_fastYield()` (`setImmediate` /
+  `MessageChannel`) instead of sleeping; one wake-up path (`_wake`) for terminal input,
+  injected connections, a bridged program's pipe data or exit, inotify events and finished
+  Worker slices; processes
+  that keep stopping for the host run on the main thread, and each runnable process gets a turn.
+- **Request dispatch** (d8d4a40, 03d9641): no path decode for syscalls without a path, one
+  fd-table read per request, fd-table scans bounded by the highest fd in use (`fd_hwm`).
+- **Devices in wasm** (2b14d1f): reads and writes of /dev/null, /dev/zero and /dev/(u)random
+  fds never leave wasm (`FdEntry.dev`).
+- **Fork** (c96d5bb): the child gets only what the program can have written (image and
+  heap below the break, the mmap region below its frontier, MAP_FIXED spans, the stack), not
+  the zero gap after the break or the decoded-block cache; about 1.4 MiB per child instead of
+  11.6 MiB.
+- **Syscall path** (25b5776): the POSIX timer table is skipped while no timer is armed, and
+  the integer registers stay in the Vm struct (no 512-byte copy each way per ecall).
+- **Guest stores** (c74a274): permissions and decoded-code marks share one page byte, so a
+  store tests one table (memory copies -10%, calls -5%).
+
+Tried and dropped, each measured and slower or no better:
+
+- `wasm-opt -O3` on nano.wasm: 5-13% slower on every loop under V8.
+- The FP registers in place in the Vm struct, like the integer ones: integer loops 6-24% slower.
+- Lazy per-op field decode in blocks (each arm extracts its fields, the pc from a per-op
+  offset, x0 destinations removed at build time): sieve -7%, copy +3%, the Node workloads
+  unchanged (geomean 1.004).
+- MULH/MULHU/MULHSU from 32-bit limbs instead of the i128 product: every loop 3-8% slower.
+- `exec_block` returning a stop flag instead of dispatch rereading `vm.status`: 5-18% slower.
+- A 4x block cache (64K slots): 4x fewer block builds on json-parse, Node workloads within
+  noise (geomean 0.987), for 25 MiB more per process and per snapshot.
+
+Small edits to `exec()` move V8's code for the whole function by several percent either way,
+so an interpreter change is kept only when an interleaved A/B shows it faster. The Node
+workloads run 100% inside decoded blocks (14 instructions per dispatch on json-parse), and
+most of each instruction's cost is loading and storing the register file, which a register
+indexed by the instruction keeps in memory: the next large step is compiling hot blocks to
+wasm, not a cheaper interpreter loop.
+
+Still open: when every process is blocked and one of them is parked (a pipe read, wait4), the
+run loop retries every millisecond (an idle `sleep 4 | cat` uses about 5% of a core; an idle
+prompt 0.2%).
+
 ## Current measurements (2026-11-29)
 
 `node bench/run.mjs` on an Apple M3 Max, host Node.js v24.22.0, the release runtime
@@ -27,9 +122,14 @@ loop-compute and math-compute were 58.2 s and 15.4 s in the measurement below, a
 52.4 s and 13.7 s here. The interpreter runs at 250–590 MIPS. CI reruns the benchmarks
 weekly (`.github/workflows/bench.yml`), on the CI runner, and fails when one runs more than
 35% slower than `bench/baseline.json` (guest MIPS, or the slowdown where no instructions are
-counted). The baseline was recorded on that runner (linux-x64, Node 22) on 2026-11-29, where the
-interpreter runs at 170–410 MIPS. The sections below are the
-earlier analysis, kept for its reasoning; their absolute numbers come from older builds.
+counted), and `bench/sys/run.mjs` against `bench/sys/baseline.json` the same way. Both
+baselines were recorded on that runner (linux-x64, Node 22) on 2026-12-12 from c74a274, where
+the interpreter runs at 120–330 MIPS. The runner's speed varies between runs by about 1.5x
+for the same build (fib: 519 MIPS on 2026-11-30, 302 on 2026-12-07, 328 on 2026-12-12), and
+the native times vary with it, so neither MIPS nor the slowdown is steady: the baselines come
+from a slow run, and the check catches large regressions only. Compare builds with an
+interleaved A/B on one machine. The sections below are the earlier analysis, kept for its
+reasoning; their absolute numbers come from older builds.
 
 ## Implemented: block-engine rework (measurement-driven)
 
@@ -147,7 +247,7 @@ The interpreter is a monolithic `exec()` function with:
 - **Nested funct3/funct7 dispatch** inside each opcode handler
 - All helpers marked `#[inline(always)]`, fused by fat LTO into one function
 - 70 `br_table` instructions in the compiled WASM (good density)
-- Hot state (x[32], f[32], pc, fcsr) kept as locals
+- Hot state: pc, f[32] and fcsr as locals; x[32] used in place in the Vm struct (since 25b5776)
 - Single `i32.load` for instruction fetch
 
 ### What's Already Good

@@ -1,0 +1,82 @@
+{
+  "date": "2026-12-12",
+  "host": "linux-x64",
+  "node": "v22.23.5",
+  "wasm": "wasm/nano.min.wasm",
+  "options": {
+    "fork": "default",
+    "parallel": "default",
+    "ramMB": 512,
+    "repeat": 3
+  },
+  "results": {
+    "getppid": {
+      "value": 51,
+      "unit": "ns/op"
+    },
+    "clock_gettime": {
+      "value": 130,
+      "unit": "ns/op"
+    },
+    "read64_devzero": {
+      "value": 61,
+      "unit": "ns/op"
+    },
+    "write64_devnull": {
+      "value": 53,
+      "unit": "ns/op"
+    },
+    "pipe_write_read64": {
+      "value": 3137,
+      "unit": "ns/op"
+    },
+    "pread4k_file": {
+      "value": 1426,
+      "unit": "ns/op"
+    },
+    "pwrite4k_file": {
+      "value": 1630,
+      "unit": "ns/op"
+    },
+    "open_close": {
+      "value": 3716,
+      "unit": "ns/op"
+    },
+    "fork_exit_wait": {
+      "value": 670336,
+      "unit": "ns/op"
+    },
+    "fork_exec_busybox_true": {
+      "value": 5465229,
+      "unit": "ns/op"
+    },
+    "alu_loop": {
+      "value": 5824,
+      "unit": "ms"
+    },
+    "fib32": {
+      "value": 262,
+      "unit": "ms"
+    },
+    "copy_1mib_x200": {
+      "value": 257,
+      "unit": "ms"
+    },
+    "byte_scan_1mib_x50": {
+      "value": 560,
+      "unit": "ms"
+    },
+    "sieve_2m_x10": {
+      "value": 909,
+      "unit": "ms"
+    },
+    "fp_madd": {
+      "value": 1618,
+      "unit": "ms"
+    },
+    "mulhu_loop": {
+      "value": 1010,
+      "unit": "ms"
+    }
+  }
+}
