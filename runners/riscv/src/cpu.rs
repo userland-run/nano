@@ -452,15 +452,10 @@ unsafe fn build_block(blk: &mut BlockEntry, start_pc: u64, base: u32) {
 // =====================================================================
 
 #[inline(always)]
-unsafe fn exec_block(
-    blk: &BlockEntry,
-    base: u32,
-    x: &mut [u64; 32],
-    f: &mut [u64; 32],
-    fcsr: &mut u32,
-    vm: &mut Vm,
-    remaining: &mut i32,
-) -> u64 {
+unsafe fn exec_block(blk: &BlockEntry, base: u32, f: &mut [u64; 32], fcsr: &mut u32, vm: &mut Vm, remaining: &mut i32) -> u64 {
+    // The integer registers are the Vm's own, used in place (a field borrow:
+    // an arm that hands `vm` on returns right after); see exec.
+    let x = &mut vm.x;
     BLOCK_HITS += 1; // C1: count block dispatches
     let mut pc = blk.start_pc;
 
@@ -773,8 +768,10 @@ unsafe fn exec_block(
                     pc = pc.wrapping_add(step);
                 }
                 OP_ECALL => {
-                    vm.x = *x; vm.pc = pc.wrapping_add(step);
-                    vm.f = *f; vm.fcsr = *fcsr;
+                    // The handler reads and writes x in place; f goes through vm.f.
+                    vm.f = *f;
+                    vm.fcsr = *fcsr;
+                    vm.pc = pc.wrapping_add(step);
                     clear_reservation();
                     syscall::handle(vm);
                     // Deliver a pending signal at the syscall boundary (unless the
@@ -783,9 +780,10 @@ unsafe fn exec_block(
                     if vm.status == STATUS_RUNNING || vm.status == STATUS_OK {
                         syscall::deliver_signals(vm);
                     }
-                    *x = vm.x; pc = vm.pc; *f = vm.f; *fcsr = vm.fcsr;
-                    x[0] = 0;
-                    return pc;
+                    vm.x[0] = 0; // a sigreturn restores x0 from the frame
+                    *f = vm.f;
+                    *fcsr = vm.fcsr;
+                    return vm.pc;
                 }
                 // A0: FP / AMO executed inline (raw insn carried in the imm slot).
                 // rd/f3/rs1/rs2 come from the packed word (same decode as the raw insn);
@@ -842,7 +840,11 @@ unsafe fn exec_block(
 // =====================================================================
 
 /// Monolithic RV64GC interpreter.
-/// Hot CPU state (registers, PC) kept in locals for performance.
+/// The integer registers are used in place (vm.x): a syscall, a signal and
+/// the host see them without a copy (512 bytes of memory.copy per ecall
+/// before, ~12 ns of a 46 ns getppid). The FP registers stay a local copy
+/// (f, fcsr), synced at an ecall and on exit: in place, they made integer
+/// loops 6-24% slower (measured, bench/sys/cpu.elf). The pc is a local.
 /// Compiles to a single large WASM function via #[inline(always)] + fat LTO.
 pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
     mem::set_page0_unmapped(vm.page0_unmapped != 0);
@@ -853,13 +855,10 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
     // that computes (parallel.mjs).
     vm.insn_budget = 0;
 
-    // Load registers into locals for hot path
-    let mut x = vm.x;
-    let mut f = vm.f;
-    let mut fcsr = vm.fcsr;
-
     // ram_base as local — avoids repeated struct access in mem functions
     let base = vm.ram_base;
+    let mut f_regs = vm.f;
+    let mut fcsr_reg = vm.fcsr;
 
     loop {
         if remaining <= 0 {
@@ -881,7 +880,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             build_block(&mut BLOCKS[bidx], pc, base);
         }
         if BLOCKS[bidx].len > 0 {
-            pc = exec_block(&mut BLOCKS[bidx], base, &mut x, &mut f, &mut fcsr, vm, &mut remaining);
+            pc = exec_block(&mut BLOCKS[bidx], base, &mut f_regs, &mut fcsr_reg, vm, &mut remaining);
             if vm.status != STATUS_OK && vm.status != STATUS_RUNNING {
                 vm.insn_budget = remaining.max(0);
                 remaining = 0;
@@ -933,18 +932,19 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             break;
         }
 
+        let (x, f, fcsr) = (&mut vm.x, &mut f_regs, &mut fcsr_reg);
         // Single dispatch point — all decoded fields are locals
         match opcode_5 {
             // LOAD
             0x00 => {
-                if !exec_load(base, &mut x, &mut pc, step, insn, rd, funct3, rs1) {
+                if !exec_load(base, x, &mut pc, step, insn, rd, funct3, rs1) {
                     mem_fault(vm, pc); // the helper left pc on the faulting instruction
                     break;
                 }
             }
             // LOAD-FP
             0x01 => {
-                if !exec_load_fp(base, &mut f, &mut x, &mut pc, step, insn, rd, funct3, rs1) {
+                if !exec_load_fp(base, f, x, &mut pc, step, insn, rd, funct3, rs1) {
                     mem_fault(vm, pc); // the helper left pc on the faulting instruction
                     break;
                 }
@@ -955,7 +955,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // OP-IMM
             0x04 => {
-                exec_op_imm(insn, &mut x, rd, funct3, rs1, rs2, funct7);
+                exec_op_imm(insn, x, rd, funct3, rs1, rs2, funct7);
                 pc = pc.wrapping_add(step);
             }
             // AUIPC
@@ -968,33 +968,33 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // OP-IMM-32
             0x06 => {
-                exec_op_imm_32(insn, &mut x, rd, funct3, rs1, funct7);
+                exec_op_imm_32(insn, x, rd, funct3, rs1, funct7);
                 pc = pc.wrapping_add(step);
             }
             // STORE
             0x08 => {
-                if !exec_store(base, &x, &mut pc, step, insn, funct3, rs1, rs2) {
+                if !exec_store(base, x, &mut pc, step, insn, funct3, rs1, rs2) {
                     mem_fault(vm, pc); // the helper left pc on the faulting instruction
                     break;
                 }
             }
             // STORE-FP
             0x09 => {
-                if !exec_store_fp(base, &f, &x, &mut pc, step, insn, funct3, rs1, rs2) {
+                if !exec_store_fp(base, f, x, &mut pc, step, insn, funct3, rs1, rs2) {
                     mem_fault(vm, pc); // the helper left pc on the faulting instruction
                     break;
                 }
             }
             // AMO
             0x0B => {
-                if !exec_amo(base, &mut x, &mut pc, step, insn, rd, funct3, rs1, rs2, funct7) {
+                if !exec_amo(base, x, &mut pc, step, insn, rd, funct3, rs1, rs2, funct7) {
                     mem_fault(vm, pc); // the helper left pc on the faulting instruction
                     break;
                 }
             }
             // OP
             0x0C => {
-                exec_op(insn, &mut x, rd, funct3, rs1, rs2, funct7);
+                exec_op(insn, x, rd, funct3, rs1, rs2, funct7);
                 pc = pc.wrapping_add(step);
             }
             // LUI
@@ -1007,12 +1007,12 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // OP-32
             0x0E => {
-                exec_op_32(insn, &mut x, rd, funct3, rs1, rs2, funct7);
+                exec_op_32(insn, x, rd, funct3, rs1, rs2, funct7);
                 pc = pc.wrapping_add(step);
             }
             // FMADD
             0x10 => {
-                if !exec_fma(insn, &mut f, &mut fcsr, false, false) {
+                if !exec_fma(insn, f, fcsr, false, false) {
                     fatal_signal(vm, SIGILL, pc);
                     break;
                 }
@@ -1020,7 +1020,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // FMSUB
             0x11 => {
-                if !exec_fma(insn, &mut f, &mut fcsr, true, false) {
+                if !exec_fma(insn, f, fcsr, true, false) {
                     fatal_signal(vm, SIGILL, pc);
                     break;
                 }
@@ -1028,7 +1028,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // FNMSUB
             0x12 => {
-                if !exec_fma(insn, &mut f, &mut fcsr, false, true) {
+                if !exec_fma(insn, f, fcsr, false, true) {
                     fatal_signal(vm, SIGILL, pc);
                     break;
                 }
@@ -1036,7 +1036,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // FNMADD
             0x13 => {
-                if !exec_fma(insn, &mut f, &mut fcsr, true, true) {
+                if !exec_fma(insn, f, fcsr, true, true) {
                     fatal_signal(vm, SIGILL, pc);
                     break;
                 }
@@ -1044,7 +1044,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // OP-FP
             0x14 => {
-                if !exec_op_fp(insn, &mut x, &mut f, &mut fcsr) {
+                if !exec_op_fp(insn, x, f, fcsr) {
                     fatal_signal(vm, SIGILL, pc);
                     break;
                 }
@@ -1052,7 +1052,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             }
             // BRANCH — block dispatch at the loop top runs the block at the target
             0x18 => {
-                if exec_branch(&x, funct3, rs1, rs2) {
+                if exec_branch(x, funct3, rs1, rs2) {
                     pc = pc.wrapping_add(imm_b(insn) as i64 as u64);
                 } else {
                     pc = pc.wrapping_add(step);
@@ -1078,23 +1078,21 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
             0x1C => {
                 if funct3 == 0 {
                     if insn == 0x00000073 {
-                        // ECALL
-                        vm.x = x;
+                        // ECALL (x in place; f through vm.f, as in exec_block)
+                        vm.f = f_regs;
+                        vm.fcsr = fcsr_reg;
                         vm.pc = pc.wrapping_add(step);
-                        vm.f = f;
-                        vm.fcsr = fcsr;
                         clear_reservation();
                         syscall::handle(vm);
-                        x = vm.x;
+                        f_regs = vm.f;
+                        fcsr_reg = vm.fcsr;
                         pc = vm.pc;
-                        f = vm.f;
-                        fcsr = vm.fcsr;
                         if vm.status != STATUS_OK && vm.status != STATUS_RUNNING {
                             vm.insn_budget = remaining.max(0);
                             remaining = 0;
                             break;
                         }
-                        x[0] = 0;
+                        vm.x[0] = 0;
                         continue;
                     } else if insn == 0x00100073 {
                         fatal_signal(vm, SIGTRAP, pc); // EBREAK
@@ -1105,7 +1103,7 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
                         break;
                     }
                 } else {
-                    if !exec_csr(&mut x, &mut fcsr, rd, funct3, rs1, insn) {
+                    if !exec_csr(x, fcsr, rd, funct3, rs1, insn) {
                         fatal_signal(vm, SIGILL, pc);
                         break;
                     }
@@ -1120,12 +1118,10 @@ pub unsafe fn exec(vm: &mut Vm, budget: i32) -> i32 {
 
     }
 
-    // Write back state
-    x[0] = 0;
-    vm.x = x;
+    vm.x[0] = 0;
     vm.pc = pc;
-    vm.f = f;
-    vm.fcsr = fcsr;
+    vm.f = f_regs;
+    vm.fcsr = fcsr_reg;
 
     remaining
 }

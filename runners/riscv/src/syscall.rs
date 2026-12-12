@@ -497,6 +497,10 @@ struct PTimer {
 const PT0: PTimer = PTimer { used: false, armed: false, clock: 0, notify: 0, signo: 0, value: 0, deadline: 0.0, interval: 0.0, overrun: 0 };
 const MAX_PTIMERS: usize = 32;
 static mut PTIMERS: [PTimer; MAX_PTIMERS] = [PT0; MAX_PTIMERS];
+/// Whether a POSIX timer may be armed: set when timer_settime arms one,
+/// cleared by a check_ptimers scan that finds none, so the check every
+/// syscall makes skips the table while no timer runs.
+static mut PTIMERS_LIVE: bool = false;
 
 /// A forked child: no timers, no CPU time yet (Linux doesn't inherit them).
 pub unsafe fn fork_child_reset() {
@@ -774,6 +778,10 @@ pub unsafe fn check_timers(vm: &mut Vm) {
 /// counts them as overruns, and so does one whose signal is still pending
 /// (Linux queues a timer's signal once).
 unsafe fn check_ptimers(vm: &mut Vm) {
+    if !PTIMERS_LIVE {
+        return;
+    }
+    let mut live = false;
     let mut i = 0;
     while i < MAX_PTIMERS {
         let t = PTIMERS[i];
@@ -803,8 +811,10 @@ unsafe fn check_ptimers(vm: &mut Vm) {
                 }
             }
         }
+        live |= PTIMERS[i].used && PTIMERS[i].armed;
         i += 1;
     }
+    PTIMERS_LIVE = live;
 }
 
 /// timer_create(clockid, sevp, timerid): SIGEV_SIGNAL (default: SIGALRM with
@@ -890,6 +900,7 @@ unsafe fn sys_timer_settime(vm: &mut Vm, id: u64, flags: u64, new: u64, old: u64
     } else {
         t.armed = true;
         t.deadline = if flags & 1 != 0 { value } else { clock_ms(t.clock).unwrap_or(0.0) + value };
+        PTIMERS_LIVE = true;
     }
     0
 }
