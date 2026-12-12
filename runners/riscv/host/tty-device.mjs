@@ -76,6 +76,7 @@ class TtyDevice {
     const X = this._expOf(t.proc);
     if (X.vm_raise_signal_info) X.vm_raise_signal_info(this._vmPtr, sig, code, from, 0);
     else if (X.vm_raise_signal) X.vm_raise_signal(this._vmPtr, sig);
+    this._wake?.(); // it may be blocked (a sleep, a read): the signal interrupts it
   }
 
   // ---- process groups and sessions ----

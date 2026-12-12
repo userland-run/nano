@@ -368,6 +368,15 @@ pub unsafe extern "C" fn vm_io_retry(vm_ptr: u32) -> i32 {
     crate::syscall::io_retry(&mut *(vm_ptr as *mut Vm))
 }
 
+/// Milliseconds until a blocked process can go on by itself (its sleep or
+/// timeout ends, a timer fires); infinity when only another process or a host
+/// event can wake it, zero or less when it is due now. The host sleeps this
+/// long while every process is blocked.
+#[no_mangle]
+pub unsafe extern "C" fn vm_wake_in_ms(vm_ptr: u32) -> f64 {
+    crate::syscall::wake_in_ms(&*(vm_ptr as *const Vm))
+}
+
 /// Set the process identity after a fork (or across execve): pid, ppid, and the
 /// running thread's tid (a process's main thread has tid == pid).
 #[no_mangle]

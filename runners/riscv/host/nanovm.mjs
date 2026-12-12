@@ -33,6 +33,13 @@ import { serializeSnapshot, deserializeSnapshot } from "./snapshot-format.mjs";
 
 /** How often a busy run loop lets the host's event loop run (ms of guest work). */
 const YIELD_EVERY_MS = 8;
+/**
+ * While every process is blocked, the longest the run loop sleeps before
+ * retrying them without a host event (_wake) or a deadline of their own
+ * (vm_wake_in_ms): a safety net for a wake-up that isn't wired, at the
+ * latency the terminal's fallback already has (_parkStdin).
+ */
+const IDLE_FALLBACK_MS = 50;
 /** performance.timeOrigin, read once: its getter is far slower than performance.now() (host_now_ms runs twice per vm_step). */
 const TIME_ORIGIN = performance.timeOrigin;
 
@@ -224,6 +231,7 @@ class NanoVM {
       const sig = typeof signal === "number" ? signal : SIGNAL_NUMBERS[String(signal).replace(/^SIG/, "")];
       if (!sig) throw new Error(`unknown signal ${signal}`);
       this._exports.vm_raise_signal?.(this._vmPtr, sig);
+      this._wake(); // it may be blocked: the signal interrupts the wait
     });
     this._seedFS();
 
@@ -809,6 +817,7 @@ class NanoVM {
     // A run parked on a bridged foreign-tier child (see _runBridgedExec): kill it
     // so the run loop wakes up and observes the cancellation.
     this._killBridged();
+    this._wake(); // …or one sleeping with every process blocked
   }
 
   // ============================================================
@@ -1516,7 +1525,7 @@ class NanoVM {
         if (bp.bridgedCode === undefined) {
           // Nothing else to run: wait for the bridged program (or a tick).
           iter--;
-          await Promise.race([bp.bridged, new Promise((r) => setTimeout(r, 1))]);
+          await this._idleSleep(IDLE_FALLBACK_MS); // its exit wakes it (_wake)
           continue;
         }
         this._exitGuest(bp.bridgedCode);
@@ -1555,6 +1564,8 @@ class NanoVM {
         this._releaseWorker(this._cur);
         this._shmExit(); // its MAP_SHARED stores reach the files
         this._procExit();
+        // Progress: the exit may unblock its parent (wait4) or a pipe's other end.
+        this._idleParks = 0;
         continue;
       }
       if (status === STATUS_FAULT) {
@@ -1630,11 +1641,10 @@ class NanoVM {
         // processes their turn; when every one of them is blocked in a row (no
         // process ran guest code or completed a request since), only the host
         // can unblock them: sleep until a host event (_wake), a Worker slice
-        // finishing, or the shortest retry tick any of them needs (timers and
-        // timeouts 1 ms; the terminal 50 ms, as _parkStdin).
+        // finishing, or the earliest deadline one of them has (_wakeTick).
         const stdinWait = this._blockedOnStdin && this._procs.length > 1;
         if (this._parked || this._blockedOnTimer || stdinWait) {
-          this._idleTick = Math.min(this._idleTick, this._parked || this._blockedOnTimer ? 1 : 50);
+          this._idleTick = Math.min(this._idleTick, this._wakeTick());
           this._parked = false;
           this._blockedOnTimer = false;
           this._blockedOnStdin = false;
@@ -1713,7 +1723,7 @@ class NanoVM {
           // Other processes may be runnable (one may write the pipe this epoll
           // waits on): a blocked process like any other. It re-polls on its next
           // turn (EINTR below; libuv retries with its remaining timeout).
-          this._idleTick = Math.min(this._idleTick, timeoutMs < 0 ? SERVER_IDLE_HEARTBEAT_MS : Math.max(1, timeoutMs));
+          this._idleTick = Math.min(this._idleTick, timeoutMs < 0 ? SERVER_IDLE_HEARTBEAT_MS : Math.max(1, timeoutMs), this._wakeTick(SERVER_IDLE_HEARTBEAT_MS));
           if (++this._idleParks >= this._procs.length) await this._idleRound();
         } else {
           await this._parkServer(timeoutMs);
@@ -1796,6 +1806,19 @@ class NanoVM {
       this._yieldQueue.push(resolve);
       this._yieldChannel.port2.postMessage(0);
     });
+  }
+
+  /**
+   * How long the current (blocked) process can sleep before it needs a retry:
+   * until its own deadline (a sleep or a timeout ends, a timer fires), at most
+   * `cap` (IDLE_FALLBACK_MS), at least 1 ms. A wasm without vm_wake_in_ms: 1 ms.
+   * @param {number} [cap]
+   */
+  _wakeTick(cap = IDLE_FALLBACK_MS) {
+    const X = this._exports;
+    if (!X.vm_wake_in_ms) return 1;
+    const ms = X.vm_wake_in_ms(this._vmPtr);
+    return ms >= cap ? cap : ms > 1 ? Math.floor(ms) : 1;
   }
 
   /**

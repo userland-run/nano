@@ -39,7 +39,7 @@ Provided by the JS host when instantiating the module (generated from `host.rs`)
 Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--check` in CI):
 
 <!-- GENERATED:exports -->
-98 exports, from `runners/riscv/src/*.rs`.
+99 exports, from `runners/riscv/src/*.rs`.
 
 ### Core (`vm_*`)
 
@@ -119,6 +119,7 @@ Generated from the `#[no_mangle]` functions (`node tools/gen-host-api.mjs`; `--c
 | `vm_tty_take_isig` | `() -> u32` | The signal the tty line discipline generated (^C → SIGINT, ^\ → SIGQUIT), for the host to send to the foreground process group; 0 if none. Taking it clears it. |
 | `vm_version_len` | `() -> u32` | — |
 | `vm_version_ptr` | `() -> u32` | — |
+| `vm_wake_in_ms` | `(vm_ptr: u32) -> f64` | Milliseconds until a blocked process can go on by itself (its sleep or timeout ends, a timer fires); infinity when only another process or a host event can wake it, zero or less when it is due now. The host sleeps this long while every process is blocked. |
 
 ### Terminal (`term_*`)
 

@@ -71,6 +71,13 @@ What changed, in order (each commit message has its own measurements):
   the integer registers stay in the Vm struct (no 512-byte copy each way per ecall).
 - **Guest stores** (c74a274): permissions and decoded-code marks share one page byte, so a
   store tests one table (memory copies -10%, calls -5%).
+- **Idle** (`vm_wake_in_ms`): while every process is blocked, the run loop sleeps until a
+  host event or the earliest deadline of a blocked process (its sleep or poll timeout ends,
+  a timer fires), 50 ms at most, instead of retrying them every millisecond. CPU use of an
+  idle shell session, before and after (4 runs each): `sleep 3 | cat` 2.7-5.2% and 0.3-0.4%
+  of a core, the shell waiting for `sleep 3` 1.4-3.5% and 0.2-0.3%, `cat | cat` 2.2-3.4% and
+  0.3-0.4%, the prompt 0.2-0.3% both. Sleeps still end on time (10 x `sleep 0.1`:
+  1,008-1,018 ms both).
 
 Tried and dropped, each measured and slower or no better:
 
@@ -90,10 +97,6 @@ workloads run 100% inside decoded blocks (14 instructions per dispatch on json-p
 most of each instruction's cost is loading and storing the register file, which a register
 indexed by the instruction keeps in memory: the next large step is compiling hot blocks to
 wasm, not a cheaper interpreter loop.
-
-Still open: when every process is blocked and one of them is parked (a pipe read, wait4), the
-run loop retries every millisecond (an idle `sleep 4 | cat` uses about 5% of a core; an idle
-prompt 0.2%).
 
 ## Current measurements (2026-11-29)
 

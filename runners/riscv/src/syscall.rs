@@ -4711,6 +4711,70 @@ pub unsafe fn io_retry(vm: &mut Vm) -> i32 {
     }
 }
 
+/// Milliseconds until this blocked process can go on without another process
+/// or a host event: its parked request's own deadline (a sleep, a ppoll,
+/// pselect6 or sigtimedwait timeout, a timerfd read), the next expiry of a
+/// timerfd, or the next timer that raises a signal (alarm/setitimer, POSIX
+/// timers); infinity when only an event can wake it (a pipe, a child, a lock,
+/// input). Zero or less: it is due now. While every process is blocked, the
+/// host sleeps this long instead of retrying them every millisecond.
+pub unsafe fn wake_in_ms(vm: &Vm) -> f64 {
+    let now = host::host_now_ms();
+    let mut at = f64::INFINITY;
+    if vm.status == STATUS_FS_PENDING {
+        match vm.fs_request.syscall_nr as u64 {
+            SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => at = SLEEP_UNTIL_MS,
+            SYS_PPOLL | SYS_PSELECT6 => at = PPOLL_UNTIL_MS,
+            SYS_RT_SIGTIMEDWAIT => at = SIGWAIT_UNTIL_MS,
+            SYS_READ => {
+                let fd = vm.fs_request.fd;
+                if fd >= 0 && (fd as usize) < MAX_FDS && vm.fd_table[fd as usize].fd_type == FD_TYPE_TIMERFD {
+                    let slot = vm.fd_table[fd as usize].host_fd as usize;
+                    if slot < MAX_TIMERFDS && TIMERFD_EXPIRY_MS[slot] > 0.0 {
+                        at = TIMERFD_EXPIRY_MS[slot];
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A timerfd in a ppoll / epoll set makes it ready when it expires. An
+    // expired one nobody has read stays expired: it counts for a moment only
+    // (the expiry may have passed between the retry and this call).
+    let mut i = 0;
+    while i < TIMERFD_ALLOC && i < MAX_TIMERFDS {
+        let e = TIMERFD_EXPIRY_MS[i];
+        if e > 0.0 && e > now - 1.0 && e < at {
+            at = e;
+        }
+        i += 1;
+    }
+    // Timers fire at the process's next syscall boundary, which for a
+    // blocked process is its next retry (check_timers).
+    if ITIMER_DEADLINE > 0.0 && ITIMER_DEADLINE < at {
+        at = ITIMER_DEADLINE;
+    }
+    if PTIMERS_LIVE {
+        let mut i = 0;
+        while i < MAX_PTIMERS {
+            let t = PTIMERS[i];
+            if t.used && t.armed {
+                // In host ms; a CPU-time clock doesn't advance while blocked.
+                let d = match t.clock {
+                    0 | 5 | 8 | 11 => t.deadline,
+                    1 | 4 | 6 | 7 | 9 => t.deadline + BOOT_MS,
+                    _ => f64::INFINITY,
+                };
+                if d < at {
+                    at = d;
+                }
+            }
+            i += 1;
+        }
+    }
+    at - now
+}
+
 unsafe fn sys_epoll_create1(vm: &mut Vm, flags: i32) -> i64 {
     let n = lowest_free_fd(vm, 0);
     if n >= 0 {

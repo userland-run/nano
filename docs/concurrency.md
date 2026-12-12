@@ -28,8 +28,12 @@ What it does, in the host (`runners/riscv/host/nanovm.mjs`, `fs-dispatch.mjs`):
   (`vm_fork_skip`). The child starts with an empty block cache. fork+exit+wait takes about
   0.3 ms, fork+exec of BusyBox `true` about 1.2 ms (`bench/sys`, Apple M3 Max, Node 24).
   **vfork** is handled as fork, with the parent waiting until the child execs or exits.
-- **The scheduler** gives each process one 100,000-instruction slice in turn. When every
-  process is parked, it sleeps 1 ms.
+- **The scheduler** runs the processes in turn, each for about 2 ms of 100,000-instruction
+  slices, or until it blocks. When every process is blocked, the host sleeps until one of
+  them can go on: a host event that may unblock one (terminal input or a resize, an
+  injected connection, a bridged program's output or exit, an inotify event, a kill through
+  the kernel, a Worker slice finishing), or the earliest deadline of a blocked one (a sleep
+  or a poll timeout ends, a timer fires: `vm_wake_in_ms`), and after 50 ms at most.
 - **Parking.** Reading an empty pipe that still has a writer, writing a full pipe (64 KiB)
   and `wait4` with a live child all park the request (it stays FS_PENDING). The request is
   retried on the process's next turn. A pending signal interrupts it with EINTR, or restarts
